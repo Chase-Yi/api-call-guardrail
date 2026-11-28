@@ -1,8 +1,26 @@
 # Guardrail code templates
 
-Every executable example for this skill lives in this folder. The agent should
-copy or adapt these templates for the project under guardrail; it should not
-inline a second implementation in `SKILL.md`.
+These templates target Python and TypeScript/JavaScript projects. Every
+executable example for this skill lives in this folder. The agent should copy or
+adapt these templates for the project under guardrail; it should not inline a
+second implementation in `SKILL.md`.
+
+## Discovery scanner
+
+```bash
+python scripts/api_call_scanner.py --root .
+python scripts/api_call_scanner.py --root . --json
+```
+
+The scanner combines a Python `ast` pass with a TypeScript/JavaScript regex pass.
+It reports env key names, candidate HTTP/SDK calls, enclosing functions, and
+confidence. It also lists `.env` names with their read sites, or `UNREAD` when
+no source read was found. It never prints or exports secret values and never
+prints source lines.
+
+Its output is only a candidate list. Read the enclosing function, follow its
+callers, and confirm the transport before grouping an API type or estimating
+calls. `UNREAD` does not prove a key is unused.
 
 ## Dashboard
 

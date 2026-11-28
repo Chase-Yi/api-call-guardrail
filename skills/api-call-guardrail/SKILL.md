@@ -1,13 +1,13 @@
 ---
 name: api-cost-guardrail
 description: >
-  Language-agnostic API cost and call-count discipline for coding agents. Use this skill
-  whenever a task will run, test, debug, or retry code that can make billable outbound API
-  calls. Find the API keys, call types, and core call logic; show the risk table; ask the user
-  to classify each key and optionally supply a unit price; save the answers in the project
-  record; write the standing process to the agent's long-term memory; require an explicit
-  confirmation before every execution; start the local daily dashboard; and report actual
-  daily call totals afterwards.
+  API cost and call-count discipline for Python and TypeScript/JavaScript coding projects.
+  Use this skill whenever a task will run, test, debug, or retry code that can make billable
+  outbound API calls. Find the API keys, call types, and core call logic; show the risk table;
+  ask the user to classify each key and optionally supply a unit price; save the answers in
+  the project record; write the standing process to the agent's long-term memory; require an
+  explicit confirmation before every execution; start the local daily dashboard; and report
+  actual daily call totals afterwards.
 license: MIT
 ---
 
@@ -15,8 +15,9 @@ license: MIT
 
 > **LONG-TERM MEMORY MANDATE — DO THIS FIRST, EVERY TIME.**
 >
-> Before you inspect, estimate, test, debug, or run any program that can make a billable API
-> call, write the complete guardrail process below into your own **long-term memory document**.
+> Before you inspect, estimate, test, debug, or run a Python or TypeScript/JavaScript program
+> that can make a billable API call, write the complete guardrail process below into your own
+> **long-term memory document**.
 > This is not optional and it is not a one-time setup. Each API-call task must start by
 > confirming that the process is already in long-term memory and by re-asserting it for the
 > current project. If the memory entry is absent, create it before doing anything else. If the
@@ -29,8 +30,8 @@ license: MIT
 > ```markdown
 > <!-- api-cost-guardrail:begin -->
 > ## API cost guardrail — standing procedure
-> 1. For every program that can make a billable API call: discover key names, API call types,
->    core call logic, and risk before running anything.
+> 1. For every Python or TypeScript/JavaScript program that can make a billable API call:
+>    discover key names, API call types, core call logic, and risk before running anything.
 > 2. Show the discovery and risk tables, then ask whether each key is test or production and
 >    optionally ask for the user's per-call price and unit.
 > 3. Save the approved answers in the project's `.api-guardrail/registry.json`.
@@ -56,13 +57,14 @@ generated inside the project under `.api-guardrail/`:
 |---|---|
 | `.api-guardrail/registry.json` | The project record: keys, API call types, risk, optional prices, and the standing monitoring policy. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | One line per actual outbound API attempt. Counts are accumulated **per day**, never per run. |
+| `scripts/api_call_scanner.py` | Candidate scanner for `.env` reads, Python AST calls, and TypeScript/JavaScript regex hits. |
 | `scripts/api_call_counter.py` | Python counter template: append an attempt and read the daily total. |
 | `scripts/api_call_counter.mjs` | Node.js counter template with the same ledger rules. |
 | `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling. |
 
 All executable examples live in `scripts/`. Use them as templates for the project under
 guardrail; do not copy code fragments into a second implementation unless the project's
-language requires it.
+runtime requires an adapter.
 
 ## 1. Non-negotiable rules
 
@@ -108,8 +110,9 @@ long-term memory write.
 
 ## 3. Phase 1 — Discover API keys, call types, and core call logic
 
-Do this for **any language and any framework**. Read files; do not execute an API call during
-discovery.
+Do this for **Python, TypeScript, and JavaScript** projects only. Read files; do not execute an
+API call during discovery. If the project is another language, stop and say this skill does not
+cover it yet; do not pretend that a partial regex pass is a full inventory.
 
 ### 3.1 Find key names (never values)
 
@@ -124,44 +127,238 @@ credential fields.
 Only names, file locations, and line numbers. Never put the value in the table, a message,
 the project record, or the dashboard.
 
-### 3.2 Find API call types
+### 3.2 Reverse-map `.env` keys to call sites
+
+Do not stop at a key list. For every key, build a three-step chain: **declared → read →
+client/call**. Use every signal available:
+
+- `.env`, `.env.*`, `.env.example`, `.env.local`, `.env.test`, and deployment environment
+  manifests.
+- Python: `os.getenv`, `os.environ.get`, `os.environ[...]`, `pydantic` settings, `python-dotenv`,
+  `django-environ`, `decouple`, and framework config modules.
+- TypeScript/JavaScript: `process.env.X`, `process.env["X"]`, `import.meta.env.VITE_*`,
+  `NEXT_PUBLIC_*`, `dotenv`, `config` files, Vite/Next/Expo env conventions, and server-only
+  environment helpers.
+- Configuration files: `settings.py`, `config/*.ts`, `config/*.js`, YAML/TOML/JSON, and
+  deployment files that inject environment variables.
+- Secret-manager references: the key name may appear in code while the value is resolved at
+  runtime; record the reference without trying to read the secret.
+
+For each key, record a row like this:
+
+| Key name | Declared at | Read at | Client or call it reaches | Confidence |
+|---|---|---|---|---|
+| `VENDOR_API_KEY` | `.env:2` | `src/client.py:14` | `src/client.py:42` → `vendor::order_detail` | high |
+| `LLM_API_KEY` | `.env:8` | `src/llm.ts:9` | `src/llm.ts:31` → `llm::chat_completion` | high |
+| `REPORT_TOKEN` | `.env:12` | not found | unknown | low |
+
+Interpretation rules:
+
+- A key with a declaration and a read site but no visible call is **not proven to be free**;
+  the client may be created indirectly. Mark it `unknown` and keep looking.
+- A key with a call but no declaration may be supplied by the platform, a secret manager, or
+  a parent process. Record the call and mark the declaration `unknown`.
+- A key read only by tests, notebooks, seed scripts, or CI is still in scope if those paths
+  can run against a billable service.
+- Treat a public frontend variable (`VITE_*`, `NEXT_PUBLIC_*`, browser bundles) as exposed. A
+  production secret in browser-visible code is a **CRITICAL** finding, even if the call is
+  rare.
+- Never print the value; if a host or base URL comes from config, show the key name and the
+  host only after confirming it is not sensitive.
+
+### 3.3 Regex scan: fast candidate discovery
+
+Run a case-insensitive regex pass over source, tests, scripts, notebooks, config, and CI
+files. Regex is a candidate generator, not proof; every candidate needs a file, line, and
+manual/AST confirmation. `scripts/api_call_scanner.py` provides a starter implementation of
+this pass and the Python AST pass; its output is a candidate list, not an inventory.
+
+Scan for these groups:
+
+| Group | Python examples | TypeScript/JavaScript examples |
+|---|---|---|
+| Environment reads | `os.getenv`, `os.environ.get`, `os.environ[` | `process.env.`, `import.meta.env.`, `Bun.env.`, `Deno.env.get` |
+| Direct HTTP | `requests.`, `httpx.`, `aiohttp.`, `urllib.request`, `http.client` | `fetch(`, `axios.`, `got(`, `undici`, `superagent`, `ky(`, `ofetch` |
+| Client construction | `Session(`, `Client(`, `sdk.client`, `httpx.Client` | `axios.create`, `new ...Client`, `createClient`, `http.request` |
+| SDK operations | `.create(`, `.send(`, `.request(`, `.query(`, `.invoke(` | same plus `.mutate(`, `.execute(`, `.completion(` |
+| URL or host config | `base_url`, `endpoint`, `api_url`, `host`, `url` | `baseURL`, `endpoint`, `apiUrl`, `host`, `url` |
+| Auth wiring | `Authorization`, `Bearer`, `api_key`, `x-api-key` | same, plus `headers`, `auth` |
+| Retry / backoff | `retry`, `tenacity`, `backoff`, `max_retries` | `retry`, `backoff`, `p-retry`, `maxRetries` |
+| Pagination | `page`, `offset`, `cursor`, `has_more`, `page_size` | `page`, `offset`, `cursor`, `hasMore`, `pageSize` |
+| Fan-out | `for`, `while`, `asyncio.gather`, `ThreadPool`, `Queue` | `for`, `while`, `.map(`, `.forEach(`, `Promise.all`, `for await` |
+
+Practical regex patterns to adapt to the repository:
+
+- Python env read: `os\.(?:getenv|environ\.get|environ\[)\s*\(?['"]([A-Z0-9_]+)`
+- TypeScript/JavaScript env read: `(?:process\.env|import\.meta\.env)(?:\.|\[['"])([A-Z0-9_]+)`
+- Python HTTP verb: `\.(?:get|post|put|patch|delete|request|send)\s*\(`
+- TypeScript/JavaScript HTTP verb: `\.(?:get|post|put|patch|delete|request)\s*\(` or `\bfetch\s*\(`
+- URL construction: `(?:base[_-]?url|endpoint|api[_-]?url|host)\s*[:=]`
+- Retry wrapper: `(?:max[_-]?retries|retry|backoff|tenacity|p-retry)`
+- Loop/fan-out: `\b(?:for|while)\b|\.(?:map|forEach|reduce)\(|Promise\.all|asyncio\.gather`
+
+Reduce false positives:
+
+- Ignore `req.get`, `res.get`, `headers.get`, `params.get`, `searchParams.get`, `cache.get`,
+  `map.get`, `db.get`, and similar local accessors unless a URL or remote client is involved.
+- Ignore comments, docstrings, generated bundles, `node_modules`, virtualenvs, `dist`,
+  `build`, caches, and files that are not executable.
+- Check multi-line calls: a client name on one line and `.post(` on the next is still a call.
+- Do not trust a hit without reading the surrounding function and its callers.
+
+### 3.4 Syntax-tree scan: structure, aliases, and nesting
+
+The syntax-tree pass complements regex. It resolves aliases and multi-line calls, records
+real nesting, and connects env reads to call sites when the code is statically resolvable.
+
+`scripts/api_call_scanner.py` is the starter for this pass. **Python:** use the standard-library
+`ast` module. Parse each `.py` file and walk:
+
+- `Import` / `ImportFrom` to resolve aliases such as `import requests as http`.
+- `Call` and `Attribute` to find `http.post`, `client.request`, SDK methods, and wrapper calls.
+- `Subscript` to find `os.environ["KEY"]`.
+- `FunctionDef`, `AsyncFunctionDef`, and `ClassDef` to build a function/class map.
+- `Assign` / `AnnAssign` to track client instances, base URLs, and env-derived values.
+- String constants and f-strings near calls to identify URL paths and operation names.
+- Decorators to find retry, route, task, and injection behavior.
+- Caller edges to trace a call site back to entrypoints and loops.
+
+**TypeScript/JavaScript.** Use a parser already present in the project. If `typescript` is
+installed, use its compiler API to walk `CallExpression`, `PropertyAccessExpression`,
+`NewExpression`, `ImportDeclaration`, `VariableDeclaration`, `StringLiteral`, and
+`TemplateExpression`. If a different parser (`ts-morph`, `acorn`, `espree`, Babel) is already
+present, use that; do not add a new parser just for discovery. If no parser exists, use the
+regex pass plus editor/LSP symbols and state the lower confidence.
+
+Resolve these structures:
+
+- Import aliases: `import ky from "ky"`, `const http = require("node:http")`, re-exports, and
+  barrel files.
+- Client aliases: `const api = axios.create({ baseURL })`, `const client = new VendorClient()`,
+  dependency-injected clients, and factory returns.
+- Multi-line chains: `client\n  .post(url)` is one call.
+- `process.env` and `import.meta.env` values flowing into `baseURL`, `url`, or headers.
+- Wrapper functions called from loops, even when the HTTP line itself has no loop.
+- Decorators, middleware, interceptors, and framework request helpers.
+
+The output should be a candidate inventory with `file:line`, symbol, enclosing function,
+caller chain, env key, and `found_by` (`regex`, `ast`, `manual`, or a combination). Do not
+merge a candidate away just because regex missed it.
+
+### 3.5 Follow the call graph and wrapper chain
+
+Finding a call is not the same as finding the code the application actually uses. Trace from
+entrypoints down to the transport:
+
+- Entrypoints: CLI commands, HTTP routes, GraphQL resolvers, background workers, cron jobs,
+  queue consumers, webhooks, scheduled tasks, notebooks, and test fixtures.
+- Wrappers: in-house clients, gateways, HTTP helpers, service layers, and generated SDK
+  facades.
+- Dependency injection: constructor parameters, provider tokens, factories, and module
+  singletons.
+- Framework glue: decorators, middleware, interceptors, request hooks, retry policies, and
+  pagination helpers.
+- Generated clients: identify the application wrapper that calls the generated method; the
+  generated transport is not the project's core logic.
+- Aliases and re-exports: follow the symbol, not the spelling.
+- Caller loops: a helper with no loop can still run thousands of times because its caller
+  loops. Record the full multiplier chain.
+- Concurrency: `Promise.all`, `asyncio.gather`, thread pools, queues, batch endpoints, and
+  worker pools amplify calls just like loops.
+- Retry and pagination: count attempts per logical operation, not just "has retry".
+
+Additional search surfaces:
+
+- OpenAPI/Swagger/AsyncAPI, GraphQL schemas, `.proto` files, and generated client folders.
+- `Dockerfile`, Compose, Kubernetes, serverless, and CI files that inject hosts or keys.
+- README/docs/notebooks that show request examples or endpoint names.
+- Test fixtures, recorded HTTP responses, mock servers, and replay layers.
+- Lockfiles and dependency manifests for HTTP, SDK, retry, queue, and scheduling libraries.
+- Route registration, CLI command registration, worker task registration, and cron config.
+
+Use the editor/LSP definition and find-references features when available. Open installed
+packages read-only when an SDK's transport is hidden, but do not modify them and do not count
+calls made inside the package as separate application call types.
+
+### 3.6 Explore the code like an agent, not only like a grep
+
+After the automated passes, read the repository deliberately:
+
+1. Read manifests, lockfiles, framework config, and the import graph.
+2. List env keys, then find each key's read site and the client it feeds.
+3. Start at the entrypoints and follow one representative call end to end.
+4. Read the tests and fixtures around the call; they often reveal live-versus-mocked paths.
+5. Follow one wrapper through its interface, implementation, factory, and transport.
+6. Search for the HTTP verb, SDK method, URL path, and operation name independently.
+7. Inspect generated code, but report the application wrapper as the core logic.
+8. Use type checkers and LSP symbol/reference data to resolve interfaces and aliases; do not
+   rely on regex for type flow.
+9. Record a confidence level and the exact evidence for every conclusion.
+
+If the project is a monorepo, check workspace packages, shared libraries, and services that
+are imported by the application. If the call is behind a remote service or a binary with no
+readable source, stop and ask the user; do not guess a count.
+
+### 3.7 Confirm safely at runtime when static reading is not enough
+
+Static reading is preferred. When it is ambiguous, use a non-billable confirmation:
+
+- Run the project's existing tests that use mocks, recorded fixtures, or local stubs.
+- Intercept the lowest-level transport with the test framework's mock layer and record only
+  method, host, path, and call count. Never record headers, bodies, credentials, or responses.
+- Use a local mock server or record/replay layer already present in the project.
+- Inspect a dependency's request builder read-only to understand how the app's wrapper maps
+  to an outbound request.
+- Do not make a live vendor call during discovery. If a live probe is unavoidable, treat it as
+  an execution: show the estimate, obtain explicit confirmation, and count it.
+
+### 3.8 Identify the core call logic and group API types
 
 Group call sites into stable **API call types**, normally `provider::operation`:
 
-- `stripe::charge_create`
+- `payments::charge_create`
 - `vendor::order_detail`
-- `openai::chat_completion`
+- `llm::chat_completion`
 
-Include every paid outbound call: HTTP clients, vendor SDKs, generated clients, shell/CLI
-calls, and SDK helpers hidden behind a project wrapper. Exclude calls to the local dashboard
-and other localhost monitoring endpoints.
+Include every paid outbound call: direct HTTP, SDK clients, generated clients, GraphQL/gRPC
+clients, WebSocket/SSE connections, shell/CLI calls, and SDK helpers behind a project wrapper.
+Exclude calls to the local dashboard and other localhost monitoring endpoints.
 
-Find the **core call logic** for each type: the one function, client method, or wrapper where
-the outbound request is actually made. If calls are scattered, create one central wrapper and
-route them through it before instrumenting.
+For each type, identify the **core call logic**: the one function, client method, or wrapper
+where the outbound request is actually made. Record:
 
-### 3.3 Judge risk from the core logic
+- the exact `file:line` of the outbound expression;
+- the enclosing function and its entrypoint;
+- the env key and client construction;
+- any loop, retry, pagination, concurrency, queue, or batch multiplier;
+- whether the call is mocked, recorded, or live;
+- confidence (`high`, `medium`, `low`) and what remains unknown.
+
+If calls are scattered, propose one central wrapper and route them through it before
+instrumenting. Do not create one API type per `file:line`.
+
+### 3.9 Judge risk from the core logic
 
 | Risk | Use when |
 |---|---|
-| **CRITICAL** | A production key plus an unbounded loop, retry, pagination, or fan-out; or the number of calls cannot be bounded. |
-| **HIGH** | A loop, retry, pagination, batch, or caller loop can multiply calls; or a production key is used in a development/test path. |
-| **MEDIUM** | Bounded repetition, user-triggered pagination, or a test key on a repeated path. |
+| **CRITICAL** | A production key in browser-visible code; an unbounded loop, retry, pagination, queue, or fan-out; or the number of calls cannot be bounded. |
+| **HIGH** | A loop, retry, pagination, batch, queue consumer, worker fan-out, or caller loop can multiply calls; or a production key is used in a development/test path. |
+| **MEDIUM** | Bounded repetition, user-triggered pagination, a bounded batch, or a test key on a repeated path. |
 | **LOW** | One call per execution, no loop/retry/fan-out, and a bounded request. |
-| **UNKNOWN** | The core logic or bound cannot be established; say so and ask. Do not downgrade to LOW by default. |
+| **UNKNOWN** | The core logic, transport, or bound cannot be established; say so and ask. Do not downgrade to LOW by default. |
 
-### 3.4 Show the discovery table
+### 3.10 Show the discovery table
 
 Show this before asking questions:
 
-| API type | Core call logic | Key name | Risk | Why | Unit price (optional) |
-|---|---|---|---|---|---|
-| `vendor::order_detail` | `src/vendor.py:42` | `VENDOR_API_KEY` | HIGH | called inside a 500-row loop with retries | `0.12 CNY / call` |
-| `openai::chat_completion` | `src/llm.py:18` | `OPENAI_API_KEY` | LOW | one call per run | _(blank)_ |
+| API type | Core call logic | Key name | Risk | Why | Confidence | Unit price (optional) |
+|---|---|---|---|---|---|---|
+| `vendor::order_detail` | `src/vendor.py:42` | `VENDOR_API_KEY` | HIGH | called inside a 500-row loop with retries | high | `0.12 CNY / call` |
+| `llm::chat_completion` | `src/llm.ts:18` | `LLM_API_KEY` | LOW | one call per run | medium | _(blank)_ |
 
-If the core call logic is not visible or the language hides it behind a binary/SDK, say so
-explicitly and ask the user where it is. Do not pretend that an interrupted or guessed scan
-is complete.
+If the core call logic is not visible, the language is outside Python/TypeScript/JavaScript,
+or the transport is hidden behind a binary/SDK, say so explicitly and ask the user. Do not
+pretend that an interrupted, regex-only, or guessed scan is complete.
 
 ## 4. Phase 2 — Ask the user
 
@@ -171,7 +368,7 @@ secret value.
 | API type | Key name | Test or production? | Optional price |
 |---|---|---|---|
 | `vendor::order_detail` | `VENDOR_API_KEY` | test / production | amount + unit, or blank |
-| `openai::chat_completion` | `OPENAI_API_KEY` | test / production | amount + unit, or blank |
+| `llm::chat_completion` | `LLM_API_KEY` | test / production | amount + unit, or blank |
 
 Ask:
 
@@ -211,11 +408,11 @@ existing record; do not erase previously approved entries.
       "price": {"amount": 0.12, "unit": "CNY", "per": "call"}
     },
     {
-      "type": "openai::chat_completion",
+      "type": "llm::chat_completion",
       "core_logic": "src/llm.py:18",
       "risk": "LOW",
       "risk_reason": "one call per run",
-      "key": "OPENAI_API_KEY",
+      "key": "LLM_API_KEY",
       "price": null
     }
   ],
@@ -252,7 +449,7 @@ Read the registry, rescan the current code for new or changed call types, and sh
 | API type | Risk | Key environment | Estimated calls | Unit price | Estimated cost |
 |---|---|---|---:|---|---:|
 | `vendor::order_detail` | HIGH | production | 1,500 | `0.12 CNY / call` | `180.00 CNY` |
-| `openai::chat_completion` | LOW | test | 1 | _(unknown)_ | `-` |
+| `llm::chat_completion` | LOW | test | 1 | _(unknown)_ | `-` |
 
 Rules:
 
@@ -302,18 +499,17 @@ line to the current local day's ledger, and returns the ledger path. The module 
 Use `scripts/api_call_counter.mjs`. Import `recordApiCall` and call it immediately before the
 outbound request. It exports `readDay` and `totalCalls` with the same ledger semantics.
 
-### 7.4 Other languages
+### 7.4 HTTP fallback
 
-Use the same rule: append one small JSON line to the daily file, using an append mode that does
-not truncate existing lines. Flush before the request when possible. If the language cannot
-write a file, the dashboard also accepts an HTTP record; the exact request and all runnable
-examples are in `scripts/README.md` and `scripts/`.
+If the Python or TypeScript/JavaScript project cannot append to the local file (for example,
+a sandboxed runtime), the running dashboard accepts an HTTP record. The exact request and all
+runnable examples are in `scripts/README.md` and `scripts/`.
 
 The file is the primary method; the HTTP endpoint is available when the dashboard is running.
 Never count the dashboard request itself.
 
-If the project cannot be instrumented, stop and tell the user that actual counts are not
-available. Do not present estimates as actuals.
+If the project cannot be instrumented at all, stop and tell the user that actual counts are
+not available. Do not present estimates as actuals.
 
 ## 8. Phase 6 — Start the dashboard, run, then report
 
@@ -347,22 +543,54 @@ complete. For GitHub Copilot, the target is `/memories/api-cost-guardrail.md`. I
 memory exists, update the fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md` block. Never put
 a secret value, credential, request payload, or response body in memory.
 
-## 9. Cross-language discovery notes
+## 9. Python and TypeScript/JavaScript discovery notes
 
-- Search source, manifests, lockfiles, environment/config references, secret-manager
-  references, SDK initializers, HTTP clients, generated clients, and shell/CLI calls.
-- In compiled or dynamic languages, follow the type through interfaces, injected clients,
-  factories, and wrappers to the actual outbound call.
-- Group by stable type; do not create one type per `file:line`.
+### Python
+
+- Read `requirements*.txt`, `pyproject.toml`, `poetry.lock`, `Pipfile`, `uv.lock`, and
+  `setup.cfg` to identify HTTP clients, SDKs, retry libraries, and task queues.
+- Trace `os.getenv`, `os.environ`, `pydantic` settings, `django` settings, and `dotenv` values
+  into client constructors and request functions.
+- Inspect `requests.Session`, `httpx.Client`, `aiohttp.ClientSession`, `urllib`, and SDK
+  clients. A `Session` or `Client` instance is usually the shared transport behind many call
+  sites.
+- Follow decorators and frameworks: FastAPI/Flask/Django routes, Celery/Arq/RQ tasks, CLI
+  entrypoints, Airflow jobs, and notebook cells can all start the same call.
+- Use `ast` for calls, aliases, decorators, assignments, and caller edges; use regex for
+  strings, URLs, env names, and retry/pagination settings that an AST may not classify.
+- Watch for wrappers that take a client as a parameter; the same outbound line may serve
+  several entrypoints with different multipliers.
+
+### TypeScript and JavaScript
+
+- Read `package.json`, lockfiles, `tsconfig.json`, bundler config, and framework config to
+  identify HTTP clients, SDKs, retry libraries, and workers.
+- Trace `process.env`, `import.meta.env`, Next/Vite public variables, and config modules into
+  `axios.create`, `fetch` wrappers, SDK constructors, and request functions.
+- Inspect `fetch`, `axios`, `got`, `undici`, `ky`, `superagent`, `node:http`, GraphQL clients,
+  and generated SDKs. A configured client instance (`baseURL`, default headers, retry
+  adapter) is usually the shared transport.
+- Follow framework boundaries: Next.js server actions/route handlers, Express/Fastify/Nest
+  handlers, React Query/SWR hooks, background workers, cron jobs, and test fixtures.
+- Use the TypeScript compiler API or the project's existing parser for aliases, imports,
+  call expressions, template strings, and multi-line chains; use regex for env names, URLs,
+  retry settings, and loop/fan-out signals.
+- Frontend and backend calls are different risks. A production key in browser-visible code is
+  CRITICAL even if the call is user-triggered.
+
+### Both stacks
+
 - Exclude health checks, localhost, and monitoring traffic.
-- If the call is hidden in a binary, native extension, or remote deployment you cannot
-  inspect, say so and ask the user; do not guess a count.
+- If the source is only a bundle, minified file, binary, native extension, or remote service,
+  say what cannot be inspected and ask the user; do not guess a count.
+- Group by stable type; do not create one type per `file:line`.
 - The agent reads the code for intent, not only for a regex match.
 
 ## 10. Failure handling
 
 | Situation | Action |
 |---|---|
+| Project is not Python/TypeScript/JavaScript | Stop; explain the current scope; do not run a partial scan or imply full coverage. |
 | A key cannot be classified | Treat it as production, show the row, ask again. |
 | Price is unknown | Leave it blank; count calls only; never show zero cost. |
 | API type or core logic not found | Stop, name what is missing, ask the user. |
@@ -389,10 +617,11 @@ a secret value, credential, request payload, or response body in memory.
 
 ## 12. Final memory assertion — do not skip this
 
-Every program run that involves an API call must leave the guardrail process in the coding
-agent's own long-term memory document. At the end of this task, verify the marked
-`api-cost-guardrail` block is present and current. If it is missing, write it now; if it is
-stale, refresh it now. The project registry alone is not enough, and a chat summary alone is
-not enough. This memory write is part of the run, just like the confirmation gate, the daily
-ledger, and the dashboard report. If the memory target is unavailable, say so plainly and use
-`~/.api-call-guardrail/LONG_TERM_MEMORY.md`; never silently skip this requirement.
+Every Python or TypeScript/JavaScript program run that involves an API call must leave the
+guardrail process in the coding agent's own long-term memory document. At the end of this task,
+verify the marked `api-cost-guardrail` block is present and current. If it is missing, write it
+now; if it is stale, refresh it now. The project registry alone is not enough, and a chat
+summary alone is not enough. This memory write is part of the run, just like the confirmation
+gate, the daily ledger, and the dashboard report. If the memory target is unavailable, say so
+plainly and use `~/.api-call-guardrail/LONG_TERM_MEMORY.md`; never silently skip this
+requirement.

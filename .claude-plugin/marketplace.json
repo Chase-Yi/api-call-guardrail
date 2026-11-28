@@ -4,16 +4,16 @@
     "name": "Chase Chen"
   },
   "metadata": {
-    "description": "Language-agnostic API cost and call-count discipline with a local daily dashboard.",
-    "version": "2.1.0"
+    "description": "API cost and call-count discipline for Python and TypeScript/JavaScript projects, with a local daily dashboard.",
+    "version": "2.2.0"
   },
   "plugins": [
     {
       "name": "api-cost-guardrail",
       "source": "./",
       "skills": ["./skills/api-call-guardrail"],
-      "description": "Find API keys and call types, assess risk, ask test/production and optional prices, persist the process to long-term memory, require confirmation, and report daily actual counts from a local dashboard.",
-      "version": "2.1.0",
+      "description": "Find API keys and call types in Python and TypeScript/JavaScript projects, assess risk, ask test/production and optional prices, persist the process to long-term memory, require confirmation, and report daily actual counts from a local dashboard.",
+      "version": "2.2.0",
       "author": {
         "name": "Chase Chen"
       },

@@ -1,8 +1,9 @@
 # api-cost-guardrail
 
-A language-agnostic skill that teaches a coding agent to find every billable API call, ask the
-user about keys and optional prices, require confirmation before running, and report daily
-call totals from a local dashboard.
+A guardrail for Python and TypeScript/JavaScript projects that teaches a coding agent to find
+billable API calls, ask the user about keys and optional prices, require confirmation before
+running, and report daily call totals from a local dashboard. Other languages are out of scope
+for now.
 
 The skill is **one instruction file plus code templates in `scripts/`**. It has no runtime SDK,
 no package install step, and no external network dependency.
@@ -11,7 +12,9 @@ no package install step, and no external network dependency.
 
 1. **Persist the process** in its own long-term memory document before discovery, and refresh
    that entry after the run. The project registry is separate from long-term memory.
-2. **Discover** API key names, API call types, and the core call logic in any language.
+2. **Discover** API key names, API call types, and the core call logic in Python and
+   TypeScript/JavaScript code using `.env` reverse mapping, regex scans, AST/parser scans,
+   call-graph tracing, and manual code exploration.
 3. **Show a table** of API types, call sites, risk level, and the related key names.
 4. **Ask** whether each key is a test key or a production key, and optionally ask for a
    per-call price and unit.
@@ -29,6 +32,7 @@ skills/api-call-guardrail/
   SKILL.md                       the complete instructions for the coding agent
   scripts/
     README.md                    usage examples and the ledger contract
+    api_call_scanner.py          Python AST + TypeScript/JavaScript regex scanner
     api_call_counter.py          Python counter and daily-total template
     api_call_counter.mjs         Node.js counter and daily-total template
     dashboard_template.py        EPAM-style liquid-glass daily dashboard

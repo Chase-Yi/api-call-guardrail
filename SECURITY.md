@@ -2,10 +2,11 @@
 
 ## What this skill does
 
-The skill is instructions for a coding agent plus local code templates in `scripts/`. It reads
-the project's source and configuration to identify API key **names**, call types, and core call
-locations. Project data is written only inside `.api-guardrail/`. The agent also writes the
-standing procedure to its own long-term memory document, as required by the skill.
+The skill is instructions for a coding agent plus local code templates in `scripts/`, currently
+for Python and TypeScript/JavaScript projects. It reads the project's source and configuration
+to identify API key **names**, call types, and core call locations. Project data is written only
+inside `.api-guardrail/`. The agent also writes the standing procedure to its own long-term
+memory document, as required by the skill.
 
 ## What it never does
 
