@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Local daily API-call dashboard template.
+
+This is one of the code templates shipped in the skill's ``scripts/`` folder. It
+uses the Python standard library only and binds to 127.0.0.1. The coding agent may
+change the HTML or add columns for a project, but should keep the daily
+aggregation and the registry fields.
+
+Data read:
+  .api-guardrail/registry.json
+  .api-guardrail/daily/YYYY-MM-DD.jsonl
+
+Run:
+  python scripts/dashboard_template.py --root . [--port 8787] [--no-open]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+import threading
+import webbrowser
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+DEFAULT_PORT = 8787
+MAX_BODY = 64 * 1024
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+RISK_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
+WRITE_LOCK = threading.Lock()
+
+
+def today_local() -> str:
+    return datetime.now().date().isoformat()
+
+
+def read_json(path: Path, default: Any) -> Any:
+    try:
+        with path.open("r", encoding="utf-8-sig") as handle:
+            value = json.load(handle)
+        return value
+    except (OSError, ValueError, TypeError):
+        return default
+
+
+def finite_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def valid_day(value: Any) -> bool:
+    if not isinstance(value, str) or not DAY_RE.fullmatch(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def registry_path(root: Path) -> Path:
+    return root / ".api-guardrail" / "registry.json"
+
+
+def ledger_path(root: Path, day: str) -> Path:
+    return root / ".api-guardrail" / "daily" / f"{day}.jsonl"
+
+
+def load_registry(root: Path) -> Dict[str, Any]:
+    raw = read_json(registry_path(root), {})
+    if not isinstance(raw, dict):
+        raw = {}
+    key_map: Dict[str, Dict[str, Any]] = {}
+    raw_keys = raw.get("keys")
+    if isinstance(raw_keys, list):
+        for item in raw_keys:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            key_map[name.strip()] = {
+                "environment": str(item.get("environment") or "unknown").strip().lower(),
+                "declared_at": str(item.get("declared_at") or ""),
+            }
+    api_map: Dict[str, Dict[str, Any]] = {}
+    raw_calls = raw.get("api_calls")
+    if isinstance(raw_calls, list):
+        for item in raw_calls:
+            if not isinstance(item, dict):
+                continue
+            api_type = item.get("type")
+            if not isinstance(api_type, str) or not api_type.strip():
+                continue
+            api_type = api_type.strip()
+            price_raw = item.get("price")
+            price: Optional[Dict[str, Any]] = None
+            if isinstance(price_raw, dict):
+                amount = finite_number(price_raw.get("amount"))
+                unit = price_raw.get("unit")
+                if amount is not None and isinstance(unit, str) and unit.strip():
+                    price = {
+                        "amount": amount,
+                        "unit": " ".join(unit.split())[:40],
+                        "per": str(price_raw.get("per") or "call")[:40],
+                    }
+            api_map[api_type] = {
+                "type": api_type,
+                "core_logic": str(item.get("core_logic") or ""),
+                "risk": str(item.get("risk") or "UNKNOWN").strip().upper(),
+                "risk_reason": str(item.get("risk_reason") or ""),
+                "key": str(item.get("key") or ""),
+                "price": price,
+            }
+    policy = raw.get("policy")
+    if not isinstance(policy, dict):
+        policy = {}
+    return {
+        "present": registry_path(root).is_file(),
+        "keys": key_map,
+        "api_calls": api_map,
+        "policy": policy,
+    }
+
+
+def read_counts(root: Path, day: str) -> Dict[str, int]:
+    """Sum actual attempts from one day's JSONL ledger.
+
+    Only ``type``/``api_type`` and integer ``n``/``count`` fields are used.
+    Malformed lines are ignored rather than taking down the dashboard.
+    """
+    path = ledger_path(root, day)
+    counts: Dict[str, int] = {}
+    if not path.is_file():
+        return counts
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                api_type = row.get("type", row.get("api_type"))
+                if not isinstance(api_type, str) or not api_type.strip():
+                    continue
+                api_type = api_type.strip()[:200]
+                raw_n = row.get("n", row.get("count", 1))
+                try:
+                    amount = float(raw_n)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(amount) or amount <= 0:
+                    continue
+                # API attempts are whole calls. Accept integral JSON numbers only.
+                if not amount.is_integer() or amount > 1_000_000_000:
+                    continue
+                counts[api_type] = counts.get(api_type, 0) + int(amount)
+    except OSError:
+        return counts
+    return counts
+
+
+def build_state(root: Path, day: str) -> Dict[str, Any]:
+    registry = load_registry(root)
+    counts = read_counts(root, day)
+    api_calls: Dict[str, Dict[str, Any]] = registry["api_calls"]
+    keys: Dict[str, Dict[str, Any]] = registry["keys"]
+    types = sorted(set(api_calls) | set(counts))
+    rows: List[Dict[str, Any]] = []
+    for api_type in types:
+        api = api_calls.get(api_type, {})
+        price = api.get("price")
+        amount = finite_number(price.get("amount")) if isinstance(price, dict) else None
+        unit = price.get("unit", "") if isinstance(price, dict) else ""
+        calls = counts.get(api_type, 0)
+        cost = round(amount * calls, 6) if amount is not None else None
+        key_name = str(api.get("key") or "")
+        key_info = keys.get(key_name, {})
+        rows.append({
+            "type": api_type,
+            "core_logic": str(api.get("core_logic") or ""),
+            "risk": str(api.get("risk") or "UNKNOWN").upper(),
+            "risk_reason": str(api.get("risk_reason") or ""),
+            "key": key_name,
+            "key_environment": str(key_info.get("environment") or "unknown"),
+            "declared_at": str(key_info.get("declared_at") or ""),
+            "calls": calls,
+            "price_amount": amount,
+            "price_unit": str(unit or ""),
+            "price_per": str(price.get("per") or "call") if isinstance(price, dict) else "call",
+            "cost": cost,
+            "priced": amount is not None,
+        })
+    rows.sort(key=lambda item: (
+        RISK_ORDER.get(item["risk"], RISK_ORDER["UNKNOWN"]),
+        -item["calls"],
+        item["type"],
+    ))
+    total_calls = sum(item["calls"] for item in rows)
+    active = [item for item in rows if item["calls"] > 0]
+    units = {item["price_unit"] for item in active if item["priced"]}
+    if not active:
+        cost_note = "no calls recorded for this day"
+    elif any(item["cost"] is None for item in active):
+        cost_note = "some active types have no price"
+    elif len(units) != 1:
+        cost_note = "active types use different price units; no combined total"
+    else:
+        cost_note = "all active types are priced in the same unit"
+    cost_complete = bool(active) and all(item["cost"] is not None for item in active) and len(units) == 1
+    total_cost = round(sum(item["cost"] or 0.0 for item in active), 6) if cost_complete else None
+    total_unit = next(iter(units)) if cost_complete else ""
+    return {
+        "day": day,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "registry_present": registry["present"],
+        "ledger_present": ledger_path(root, day).is_file(),
+        "rows": rows,
+        "total_calls": total_calls,
+        "total_cost": total_cost,
+        "cost_complete": cost_complete,
+        "cost_note": cost_note,
+        "total_unit": total_unit,
+        "policy": registry["policy"],
+    }
+
+
+def append_record(root: Path, api_type: Any, amount: Any) -> Tuple[bool, str]:
+    if not isinstance(api_type, str) or not api_type.strip():
+        return False, "type is required"
+    api_type = api_type.strip()
+    if len(api_type) > 200 or "\n" in api_type or "\r" in api_type:
+        return False, "type is invalid"
+    if isinstance(amount, bool):
+        return False, "n must be an integer"
+    if isinstance(amount, int):
+        n = amount
+    elif isinstance(amount, float) and amount.is_integer():
+        n = int(amount)
+    elif isinstance(amount, str) and amount.strip().isdigit():
+        n = int(amount.strip())
+    else:
+        return False, "n must be an integer"
+    if n < 1 or n > 1_000_000:
+        return False, "n must be between 1 and 1000000"
+    day = today_local()
+    path = ledger_path(root, day)
+    row = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "type": api_type,
+        "n": n,
+    }
+    try:
+        with WRITE_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(row, separators=(",", ":")) + "\n")
+                handle.flush()
+    except OSError as exc:
+        return False, f"cannot write ledger: {exc}"
+    return True, "recorded"
+
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API call guardrail — daily totals</title>
+<style>
+  :root{
+    --bg:#0a0a0b; --bg2:#141011; --panel:#231f20; --panel2:#1a1617;
+    --line:rgba(0,246,255,.13); --line2:rgba(0,246,255,.28);
+    --fg:#f2fafb; --fg2:#a0a0a0; --fg3:#6f7175;
+    --accent:#00f6ff; --accent2:#00fff0; --accent3:#76cdd8;
+    --ok:#00f6ff; --warn:#ffb020; --bad:#ff4d6d;
+    --glow:0 0 22px rgba(0,246,255,.35);
+    --glass-blur:blur(24px) saturate(170%);
+    --glass-line:rgba(255,255,255,.14);
+    --glass-shadow:inset 0 1px 0 rgba(255,255,255,.22), inset 0 -1px 0 rgba(255,255,255,.05),
+                   0 20px 50px rgba(0,0,0,.45), 0 0 40px rgba(0,246,255,.05);
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:
+         radial-gradient(980px 460px at 10% -12%, rgba(0,246,255,.13), transparent 62%),
+         radial-gradient(760px 420px at 92% -6%, rgba(0,255,240,.08), transparent 64%),
+         linear-gradient(180deg,#0c0b0c 0%,var(--bg) 60%);
+       color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+       min-height:100vh;padding:22px 26px 60px;position:relative;overflow-x:hidden}
+  body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+       background-image:linear-gradient(rgba(0,246,255,.045) 1px,transparent 1px),
+                        linear-gradient(90deg,rgba(0,246,255,.045) 1px,transparent 1px);
+       background-size:46px 46px;
+       -webkit-mask-image:radial-gradient(1100px 560px at 50% -4%,#000 0%,transparent 76%);
+       mask-image:radial-gradient(1100px 560px at 50% -4%,#000 0%,transparent 76%)}
+  body>*{position:relative;z-index:1}
+  h1{font-size:19px;margin:0;letter-spacing:.3px;font-weight:650}
+  .sub{color:var(--fg2);font-size:12.5px;margin-top:3px}
+  header{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;
+         flex-wrap:wrap;padding:16px 20px;margin-bottom:20px;border-radius:20px;
+         background:
+           radial-gradient(130% 120% at 6% -40%, rgba(255,255,255,.16), transparent 48%),
+           linear-gradient(160deg, rgba(255,255,255,.06), rgba(20,16,17,.58));
+         border:1px solid var(--glass-line);
+         -webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
+         box-shadow:var(--glass-shadow);position:relative;overflow:hidden}
+  header::after{content:"";position:absolute;left:12%;right:12%;top:0;height:1px;
+         background:linear-gradient(90deg,transparent,rgba(255,255,255,.65),transparent);
+         opacity:.5;pointer-events:none}
+  .brand{display:flex;gap:12px;align-items:center}
+  .brandmark{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;flex:none;
+         background:linear-gradient(140deg,var(--accent2),var(--accent) 55%,#0e6d72);
+         box-shadow:0 0 18px rgba(0,246,255,.45);color:#04211f;font-weight:800;font-size:11px;
+         font-family:var(--mono)}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--accent2);flex:none;
+       box-shadow:0 0 0 4px rgba(0,246,255,.14), 0 0 14px rgba(0,246,255,.6)}
+  .dot.live{animation:pulse 2s infinite}
+  @keyframes pulse{0%,100%{opacity:1;box-shadow:0 0 0 4px rgba(0,246,255,.14),0 0 14px rgba(0,246,255,.6)}
+                   50%{opacity:.45;box-shadow:0 0 0 7px rgba(0,246,255,.06),0 0 6px rgba(0,246,255,.25)}}
+  .controls{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+  input,select,button{background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.03));
+        -webkit-backdrop-filter:blur(14px) saturate(160%);backdrop-filter:blur(14px) saturate(160%);
+        color:var(--fg);border:1px solid rgba(255,255,255,.18);
+        border-radius:12px;padding:7px 12px;font-size:13px;font-family:inherit;
+        box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 6px 18px rgba(0,0,0,.35);
+        max-width:100%;color-scheme:dark;transition:box-shadow .2s ease,border-color .2s ease}
+  button{cursor:pointer}
+  input:hover,select:hover,button:hover{border-color:var(--accent);
+        box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 0 18px rgba(0,246,255,.28)}
+  input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:20px}
+  .card{background:
+          radial-gradient(140% 110% at 6% -40%, rgba(255,255,255,.20), transparent 46%),
+          radial-gradient(90% 80% at 100% 130%, rgba(0,246,255,.10), transparent 58%),
+          linear-gradient(160deg, rgba(255,255,255,.055), rgba(20,16,17,.60));
+        border:1px solid var(--glass-line);border-radius:20px;padding:16px 18px;
+        -webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
+        box-shadow:var(--glass-shadow);position:relative;overflow:hidden;
+        transition:transform .25s ease,box-shadow .25s ease}
+  .card::after{content:"";position:absolute;left:14%;right:14%;top:0;height:1px;
+        background:linear-gradient(90deg,transparent,rgba(255,255,255,.7),transparent);
+        opacity:.55;pointer-events:none}
+  .card:hover{transform:translateY(-2px);
+        box-shadow:inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.06),
+                   0 26px 60px rgba(0,0,0,.5),0 0 46px rgba(0,246,255,.10)}
+  @media (prefers-reduced-motion: reduce){.card{transition:none}.card:hover{transform:none}}
+  .card .k{color:var(--accent3);font-size:11px;text-transform:uppercase;letter-spacing:.9px;font-weight:600}
+  .card .v{font:600 25px/1.2 var(--mono);margin-top:7px;font-variant-numeric:tabular-nums;
+        color:#fff;text-shadow:var(--glow)}
+  .card .m{color:var(--fg2);font-size:11.5px;margin-top:5px}
+  .panel{background:
+           radial-gradient(140% 120% at 4% -50%, rgba(255,255,255,.14), transparent 46%),
+           linear-gradient(165deg, rgba(255,255,255,.045), rgba(20,16,17,.62));
+         border:1px solid var(--glass-line);border-radius:20px;padding:18px 20px;
+         margin-bottom:18px;min-width:0;position:relative;
+         -webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
+         box-shadow:var(--glass-shadow)}
+  .tablewrap{overflow-x:auto;min-width:0}
+  h2{font-size:13px;margin:0 0 14px;color:var(--accent3);text-transform:uppercase;letter-spacing:.9px;font-weight:600}
+  table{width:100%;border-collapse:collapse;font-size:13px;min-width:980px}
+  th{text-align:left;color:var(--fg2);font-weight:600;font-size:11px;text-transform:uppercase;
+     letter-spacing:.7px;padding:7px 9px;border-bottom:1px solid var(--line2);white-space:nowrap}
+  td{padding:8px 9px;border-bottom:1px solid rgba(0,246,255,.08);font-variant-numeric:tabular-nums;
+     text-align:left;vertical-align:top}
+  td:first-child{font-family:var(--mono);font-size:12.5px;color:#dff9fb}
+  tr:last-child td{border-bottom:none}
+  tr:hover td{background:rgba(0,246,255,.055)}
+  .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .price{white-space:nowrap;padding-right:26px}
+  .cost{padding-left:18px}
+  .mono{font-family:var(--mono);font-size:12px;color:#cfe9ee}
+  .pill{display:inline-block;border-radius:999px;padding:2px 8px;font-size:10.5px;font-weight:700;
+        letter-spacing:.3px;white-space:nowrap}
+  .pill.ok,.pill.low{background:rgba(0,246,255,.12);color:var(--accent);border:1px solid rgba(0,246,255,.3)}
+  .pill.medium{background:rgba(255,176,32,.14);color:#ffd36e;border:1px solid rgba(255,176,32,.3)}
+  .pill.high{background:rgba(255,150,80,.13);color:#ffc08a;border:1px solid rgba(255,150,80,.3)}
+  .pill.critical{background:rgba(255,77,109,.14);color:#ff9aaa;border:1px solid rgba(255,77,109,.4)}
+  .pill.unknown{background:rgba(255,255,255,.06);color:var(--fg2);border:1px solid var(--glass-line)}
+  .env{color:var(--fg2);font-size:11px}.env.production{color:#ff9aaa}.env.test{color:var(--accent3)}
+  .empty{color:var(--fg3);text-align:center;padding:34px 10px;font-size:13px}
+  .banner{border-radius:12px;padding:11px 14px;margin-bottom:18px;font-size:12.5px;
+          border:1px solid rgba(255,176,32,.3);background:rgba(255,176,32,.08);color:#f5d58a;
+          -webkit-backdrop-filter:blur(14px) saturate(150%);backdrop-filter:blur(14px) saturate(150%)}
+  .banner.bad{border-color:rgba(255,77,109,.38);background:rgba(255,77,109,.09);color:#ffc2cd}
+  footer{color:var(--fg3);font-size:11.5px;margin-top:26px;border-top:1px solid var(--line);padding-top:14px}
+  @supports not ((backdrop-filter: blur(4px)) or (-webkit-backdrop-filter: blur(4px))){
+    .card,.panel,header,.banner{background:#231f20}
+    input,select,button{background:#2b2627}
+  }
+  @media(max-width:980px){
+    header{align-items:stretch}
+    .controls{width:100%}
+  }
+  @media(max-width:700px){
+    body{padding:16px 14px 48px}
+    h1{font-size:17px}
+    th,td{padding:7px 6px;font-size:12px}
+    .card .v{font-size:22px}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brandmark">AC</span>
+    <span class="dot live" aria-hidden="true"></span>
+    <div>
+      <h1>API cost guardrail <span class="pill ok">daily totals</span></h1>
+      <div class="sub" id="sub">loading the project record…</div>
+    </div>
+  </div>
+  <div class="controls">
+    <label class="sub" for="day">Day</label>
+    <input id="day" type="date">
+    <button id="refresh" type="button">Refresh</button>
+    <span class="pill low" id="live">local</span>
+  </div>
+</header>
+<div id="banner"></div>
+<div class="grid">
+  <div class="card"><div class="k" id="callsLabel">calls · selected day</div><div class="v" id="calls">—</div><div class="m" id="callsNote">actual attempts in the daily ledger</div></div>
+  <div class="card"><div class="k" id="costLabel">estimated cost · selected day</div><div class="v" id="cost">—</div><div class="m" id="costNote">only when every active type has a price</div></div>
+  <div class="card"><div class="k">API types in view</div><div class="v" id="types">—</div><div class="m">registered types plus any ledger type</div></div>
+  <div class="card"><div class="k">dashboard</div><div class="v" id="clock">—</div><div class="m">127.0.0.1 only · no external requests</div></div>
+</div>
+<div class="panel">
+  <h2>Daily API call totals</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>API type</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th>unit price</th><th class="num" id="costHead">estimated cost · selected day</th><th>core call logic</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="7" class="empty">waiting for the first record…</td></tr></tbody>
+    </table>
+  </div>
+</div>
+<footer>Daily cumulative counts, not per-run totals. The dashboard reads only the local ledger; it does not call vendors or send data anywhere.</footer>
+<script>
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const params = new URLSearchParams(location.search);
+let selectedDay = params.get("day") || "";
+const dayInput = document.getElementById("day");
+const live = document.getElementById("live");
+function localDay(){const d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");}
+if(!DAY_RE.test(selectedDay)) selectedDay = localDay();
+dayInput.value = selectedDay;
+function esc(s){return String(s===undefined||s===null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function num(n){return (n===null||n===undefined)?"—":Number(n).toLocaleString();}
+function amount(n){return (n===null||n===undefined)?"—":Number(n).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:6});}
+function money(n,unit){if(n===null||n===undefined)return "—";return `${unit?esc(unit)+" ":""}${amount(n)}`;}
+function riskClass(risk){const r=String(risk||"UNKNOWN").toLowerCase();return ["critical","high","medium","low"].includes(r)?r:"unknown";}
+function envClass(env){const e=String(env||"").toLowerCase();return e==="production"?"production":e==="test"?"test":"";}
+function render(d){
+  const suffix = d.day === localDay() ? "today" : d.day;
+  document.getElementById("callsLabel").textContent = `calls · ${suffix}`;
+  document.getElementById("costLabel").textContent = `estimated cost · ${suffix}`;
+  document.getElementById("callsHead").textContent = `calls · ${suffix}`;
+  document.getElementById("costHead").textContent = `estimated cost · ${suffix}`;
+  document.getElementById("calls").textContent = num(d.total_calls);
+  document.getElementById("types").textContent = num(d.rows.length);
+  if(d.total_cost===null){document.getElementById("cost").textContent="—";}
+  else{document.getElementById("cost").textContent=money(d.total_cost,d.total_unit);}
+  document.getElementById("costNote").textContent = d.cost_note || "cost is shown only when the unit is known";
+  document.getElementById("clock").textContent = d.day;
+  const sub = `day ${d.day} · ${d.total_calls.toLocaleString()} actual attempts`;
+  document.getElementById("sub").textContent = d.registry_present ? sub : sub + " · registry.json not found";
+  const banners=[];
+  if(!d.registry_present) banners.push("The project record is missing. Run the guardrail onboarding before using counts.");
+  if(!d.ledger_present) banners.push("No ledger for this day yet. Instrumented calls will create it.");
+  document.getElementById("banner").innerHTML = banners.length ? `<div class="banner">${banners.map(esc).join("<br>")}</div>` : "";
+  const body=document.getElementById("rows");
+  if(!d.rows.length){body.innerHTML='<tr><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
+  body.innerHTML=d.rows.map(r=>`<tr>
+    <td class="mono">${esc(r.type)}</td>
+    <td><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env">${esc(r.risk_reason)}</div>`:""}</td>
+    <td>${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
+    <td class="num">${num(r.calls)}</td>
+    <td class="price">${r.priced?`${esc(r.price_unit)} ${amount(r.price_amount)} / ${esc(r.price_per)}`:"—"}</td>
+    <td class="num cost">${r.cost===null?"—":money(r.cost,r.price_unit)}</td>
+    <td class="mono">${esc(r.core_logic||"—")}</td>
+  </tr>`).join("");
+}
+async function load(){
+  try{
+    const response=await fetch(`/api/state?day=${encodeURIComponent(selectedDay)}`,{cache:"no-store"});
+    if(!response.ok) throw new Error(`HTTP ${response.status}`);
+    const d=await response.json();
+    render(d);
+    live.textContent="live";live.className="pill low";
+  }catch(err){
+    live.textContent="unavailable";live.className="pill high";
+    document.getElementById("banner").innerHTML=`<div class="banner">Could not read the dashboard state: ${esc(err.message)}</div>`;
+  }
+}
+dayInput.addEventListener("change",()=>{selectedDay=dayInput.value;load();});
+document.getElementById("refresh").addEventListener("click",load);
+load();
+setInterval(load,3000);
+</script>
+</body>
+</html>
+"""
+
+
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: Tuple[str, int], root: Path):
+        self.root = root
+        super().__init__(address, DashboardHandler)
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    server_version = "api-cost-guardrail/2.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+    @property
+    def root(self) -> Path:
+        return self.server.root  # type: ignore[attr-defined]
+
+    def _send(self, code: int, body: bytes, content_type: str) -> None:
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, code: int, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send(code, body, "application/json; charset=utf-8")
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            self._send(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/api/health":
+            self._json(200, {"ok": True, "day": today_local()})
+            return
+        if parsed.path == "/api/state":
+            query = parse_qs(parsed.query)
+            day = (query.get("day") or [today_local()])[0]
+            if not valid_day(day):
+                self._json(400, {"error": "day must be a valid YYYY-MM-DD date"})
+                return
+            self._json(200, build_state(self.root, day))
+            return
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/record":
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            length = -1
+        if length < 1 or length > MAX_BODY:
+            self._json(413, {"error": "request body is too large or empty"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._json(400, {"error": "body must be JSON"})
+            return
+        if not isinstance(payload, dict):
+            self._json(400, {"error": "body must be a JSON object"})
+            return
+        ok, message = append_record(self.root, payload.get("type"), payload.get("n", 1))
+        self._json(200 if ok else 400, {"ok": ok, "message": message, "day": today_local()})
+
+
+def make_server(root: Path, port: int) -> DashboardServer:
+    last: Optional[OSError] = None
+    for candidate in range(port, port + 40):
+        try:
+            return DashboardServer(("127.0.0.1", candidate), root)
+        except OSError as exc:
+            last = exc
+    raise last if last is not None else OSError("no free port on 127.0.0.1")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Local daily API call dashboard template")
+    parser.add_argument("--root", default=".", help="project root (default: current directory)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--no-open", action="store_true", help="do not open a browser")
+    args = parser.parse_args(argv)
+    root = Path(args.root).resolve()
+    try:
+        server = make_server(root, args.port)
+    except OSError as exc:
+        print(f"cannot bind 127.0.0.1: {exc}", file=sys.stderr)
+        return 1
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/"
+    print(f"API guardrail dashboard: {url}")
+    print("Press Ctrl+C to stop. Daily totals only; no data leaves this machine.")
+    if not args.no_open:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

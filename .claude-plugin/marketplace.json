@@ -4,26 +4,26 @@
     "name": "Chase Chen"
   },
   "metadata": {
-    "description": "Guardrails for coding agents that spend money on APIs.",
-    "version": "1.19.3"
+    "description": "Language-agnostic API cost and call-count discipline with a local daily dashboard.",
+    "version": "2.1.0"
   },
   "plugins": [
     {
       "name": "api-cost-guardrail",
       "source": "./",
-      "description": "Count and price every paid API call, flag loop and retry code that multiplies them, gate runs behind an approval and a spend ceiling, and warn about production API keys.",
-      "version": "1.19.3",
+      "skills": ["./skills/api-call-guardrail"],
+      "description": "Find API keys and call types, assess risk, ask test/production and optional prices, persist the process to long-term memory, require confirmation, and report daily actual counts from a local dashboard.",
+      "version": "2.1.0",
       "author": {
         "name": "Chase Chen"
       },
-      "homepage": "https://github.com/Chase-Yi/api-cost-guardrail",
-      "repository": "https://github.com/Chase-Yi/api-cost-guardrail",
       "license": "MIT",
       "keywords": [
         "api-cost",
+        "call-count",
         "budget-guardrail",
         "cost-control",
-        "recost"
+        "daily-dashboard"
       ]
     }
   ]
