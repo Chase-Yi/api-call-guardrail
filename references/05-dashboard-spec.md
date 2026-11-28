@@ -1,0 +1,156 @@
+# 05 — Dashboard spec
+
+`scripts/guardrail_dashboard.py` is the reference implementation. This document specifies
+it so it can be rebuilt, extended, or reimplemented in another language without losing
+behaviour.
+
+## 1. Requirements
+
+| Requirement | Why |
+|---|---|
+| Runs offline on `127.0.0.1` | vendor and customer data must not leave the machine |
+| No CDN, no external fonts, no analytics | must work on an air-gapped laptop |
+| No dependency outside the standard library | `pip install` is not always possible |
+| Auto-opens after a run | law 6: no dashboard, no "done" |
+| Shows **calls** and **cost**, per endpoint | the only two numbers that matter |
+| Shows the approved ceiling next to actual spend | turns "how much" into "how much of what we allowed" |
+| Shows today's daily allowance per endpoint | turns "this run" into "this day", which is where re-runs accumulate |
+| Refreshes live during a run | a runaway loop is visible while it is running |
+| Survives a missing or corrupt artifact | the UI must never be the thing that fails |
+
+## 2. Data sources
+
+Exactly three, all local:
+
+### 2.1 recost local telemetry
+
+`$RECOST_LOCAL_DIR/{project_id}.jsonl`, default `~/.recost/local-telemetry/{project_id}.jsonl`.
+NDJSON, one `WindowSummary` per line, `protocolVersion: "1.0"`. Fields used:
+
+```
+environment                     -> "run:<run_id>" for run attribution
+windowStart, windowEnd          -> timeline buckets
+metrics[].provider, .endpoint
+metrics[].requestCount          -> calls
+metrics[].errorCount
+metrics[].estimatedCostCents
+metrics[].p95LatencyMs
+```
+
+Cost is **recomputed** as `requestCount × catalog_price` when `pricing.json` has a price,
+otherwise `estimatedCostCents / 100` is used. This keeps the dashboard consistent with the
+number the human approved. Each row carries a `usd_source` so the origin is visible.
+
+### 2.2 Guardrail run artifacts
+
+```
+logs/paid_api_runs/<run_id>/approval.json   -> predicted scope + budget
+logs/paid_api_runs/<run_id>/actual.json     -> reconciliation + child exit code
+logs/paid_api_runs/<run_id>/manifest.json   -> command, start time
+logs/paid_api_runs/<run_id>/runtime.json    -> per-endpoint attempts from the breaker
+logs/paid_api_runs/<run_id>/breach.json     -> present only on a breach
+```
+
+`runtime.json` is the fallback when recost produced no telemetry (SDK missing, transport
+not intercepted). The dashboard prefers NDJSON and falls back to runtime counters.
+
+### 2.3 Price catalog
+
+`.api-guardrail/pricing.json` — overrides, custom rules, and the currency.
+
+### 2.4 Daily ledger
+
+`.api-guardrail/ledger/daily-<YYYY-MM-DD>.jsonl` — one line per accepted call, replayed to
+build today's per-endpoint usage. This is the only source for the daily-allowance panel; it
+is not derived from recost telemetry, because the ledger must also count calls made through
+`guardrail.track()` and must survive a process that died before flushing.
+
+## 3. HTTP contract
+
+| Route | Response |
+|---|---|
+| `GET /` | the single-page app (HTML embedded in the Python module) |
+| `GET /api/state?run=<run_id>` | JSON snapshot, see §4 |
+| `GET /api/runs` | `{"runs": [{run_id, started_at, breached, calls, usd, predicted_calls}]}` |
+
+Bind to `127.0.0.1` only. No auth: a localhost-only dashboard with read-only JSON is the
+correct trade-off for developer tooling; do not expose it on `0.0.0.0`.
+
+Port: `8787` by default, incrementing up to 40 times if busy, so a second dashboard does
+not fail. `guardrail.py run` picks a free port automatically.
+
+## 4. `/api/state` payload
+
+```json
+{
+  "generated_at": "2026-11-28T10:20:03Z",
+  "project_id": "api-call-guardrail",
+  "run_id": "run-20261128-101500-ab12",
+  "telemetry_dir": "C:/Users/x/.recost/local-telemetry",
+  "actual": {
+    "calls": 4500, "errors": 12, "usd": 540.00,
+    "started_at": "...", "ended_at": "...",
+    "by_endpoint": [
+      {"provider":"vendor","endpoint":"drug_detail","calls":4500,"errors":12,
+       "usd":540.00,"p95_max":812.9,"avg_latency":301.4,"usd_source":"pricing.json"}
+    ]
+  },
+  "predicted": {"calls": 4500, "usd_expected": 540.00, "usd_high": 810.00},
+  "budget": {"max_calls": 4950, "max_usd": 810.00},
+  "approval": {"approved_by":"yipeng","confirmation_method":"typed-amount","expires_at":"..."},
+  "breach": null,
+  "unpriced_calls": 0,
+  "runtime": {"attempts": 4500, "usd": 540.00, "recost_available": true},
+  "child": {"exit_code": 0, "elapsed_s": 91.2},
+  "timeline": [{"window_start":"...","window_end":"...","calls":100,"usd":12.0,"run_id":"..."}],
+  "catalog": {"overrides": 1, "custom_rules": 1}
+}
+```
+
+Every field is optional from the UI's point of view — the page degrades to "no telemetry
+yet" rather than erroring.
+
+## 5. UI requirements
+
+1. **Header** — project, run, window count, start time, a live indicator.
+2. **KPI cards** — calls (vs predicted), cost (vs predicted), errors (as % of calls), mean
+   latency.
+3. **Cost by endpoint** — `provider/endpoint`, calls, cost, share bar, errors, p95.
+   Sorted by cost descending: the expensive thing must be the first thing seen.
+4. **Budget panel** — spent vs ceiling (USD), calls vs ceiling, both as gauges that turn
+   red when exceeded.
+5. **Calls per window** — inline bar chart (a div per window, height ∝ calls), with a
+   tooltip showing timestamp, calls, and cost. No charting library.
+6. **Daily allowance** — one row per endpoint from the ledger: calls today, cap, remaining,
+   spent today, cap, remaining, and a usage bar that turns red at the cap. Header states the
+   day and the local-midnight reset.
+7. **Banners** — a breach banner (reason, timestamp, counters, and whether it was a run
+   budget or a daily allowance), an unpriced-calls banner, and an empty-telemetry hint that
+   names the three things to check.
+8. **Run selector** — "all runs" plus each `run_id`, marking breached runs.
+9. **Auto-refresh** every 3 s while the page is open.
+
+## 6. Extending
+
+- **New provider** — nothing to change here; add a `custom_rules` entry to `pricing.json`.
+- **Currency** — the dashboard prints `$`. For another currency, format from
+  `pricing.json.currency` and pre-convert prices in that file; do not convert at display
+  time, or the number stops matching the approval.
+- **Persistent history** — the NDJSON files are the history. To keep more than one
+  project, point `RECOST_LOCAL_DIR` at a shared directory and use distinct `project_id`s.
+- **Alerting** — read `breach.json` from your CI/agent loop; do not add network calls to
+  the dashboard.
+
+## 7. Rebuilding it from scratch
+
+If the dashboard is lost and must be regenerated, the minimum viable version is:
+
+1. `http.server.ThreadingHTTPServer` on `127.0.0.1`.
+2. Read every `*.jsonl` under `recost_local_dir()`, parse, filter by
+   `environment == "run:<id>"`.
+3. Sum `requestCount` and `requestCount × price` per `(provider, endpoint)`.
+4. Serve one HTML page that `fetch`es `/api/state` every 3 s and renders a table.
+5. `webbrowser.open(...)` on start.
+
+Everything else — gauges, sparkline, banners — is presentation. The two non-negotiables are
+**calls** and **cost**, per endpoint, compared against the approved ceiling.

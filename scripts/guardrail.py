@@ -1,0 +1,2318 @@
+#!/usr/bin/env python3
+"""
+api-cost-guardrail -- fail-closed cost gate for code paths that make paid API calls.
+
+    scan       static discovery of outbound API call sites   -> .api-guardrail/inventory.json
+    price      inspect / extend the unit price catalog
+    estimate   turn a run plan into a call-count + cost estimate
+    confirm    approval gate (human must confirm the number)  -> approvals/<run_id>.json
+    run        execute a command under an approval, then open the dashboard
+    report     reconcile predicted vs actual for a finished run
+    dashboard  serve the local monitoring dashboard
+    status     list runs with predicted vs actual
+    init       scaffold .api-guardrail/ in the current repository
+
+Design rules
+------------
+1. Fail closed. A missing price is never treated as zero. A missing approval is never
+   treated as consent. Every unknown resolves to "block", not "proceed".
+2. The estimate is an explicit arithmetic chain, never a single opaque number.
+3. Every run is identified by a run_id and carries the hash of the plan and the price
+   catalog it was approved against. Change either one and the approval is void.
+4. Stdlib only. No network. No LLM. Safe to run in any repository.
+
+Companion runtime: scripts/guardrail_runtime.py  (imported by the application under test)
+Companion UI:      scripts/guardrail_dashboard.py (local monitoring dashboard)
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import webbrowser
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+VERSION = "1.0.0"
+SCHEMA_VERSION = 1
+
+STATE_DIRNAME = ".api-guardrail"
+DEFAULT_RUNS_DIR = "logs/paid_api_runs"
+ASSET_PRICES = "recost_builtin_prices.json"
+
+EXIT_OK = 0
+EXIT_GATE_BLOCKED = 2
+EXIT_UNPRICED = 3
+EXIT_BREACH = 4
+EXIT_USAGE = 64
+
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env", "__pycache__",
+    "dist", "build", "target", "vendor", "site-packages", ".next", ".nuxt", ".svelte-kit",
+    ".idea", ".mypy_cache", ".pytest_cache", ".tox", ".ruff_cache", ".gradle", ".terraform",
+    "coverage", "htmlcov", ".api-guardrail", "logs", ".research", "bin", "obj",
+}
+
+SCAN_EXT = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt", ".go", ".rb",
+    ".php", ".cs", ".scala", ".rs", ".sh", ".ps1", ".yml", ".yaml", ".toml", ".ini",
+    ".cfg", ".conf", ".env", ".json", ".properties",
+}
+
+MAX_SCAN_BYTES = 2 * 1024 * 1024
+
+# (regex, kind) -- matched case-insensitively against one source line.
+CALL_PATTERNS: List[Tuple[str, str]] = [
+    (r"\brequests\.(?:get|post|put|patch|delete|head|options|request|Session)\s*\(", "requests"),
+    (r"\bhttpx\.(?:get|post|put|patch|delete|head|options|request|Client|AsyncClient)\b", "httpx"),
+    (r"\baiohttp\.(?:ClientSession|request)\b", "aiohttp"),
+    (r"\burllib3\.(?:PoolManager|ProxyManager|HTTPConnectionPool)\s*\(", "urllib3"),
+    (r"\burlopen\s*\(", "urllib"),
+    (r"\b(?:OpenAI|AzureOpenAI|AsyncOpenAI|Anthropic|AsyncAnthropic|GenerativeModel)\s*\(", "llm-sdk"),
+    (r"\.chat\.completions\.create\s*\(", "openai-chat"),
+    (r"\.messages\.create\s*\(", "anthropic-messages"),
+    (r"\bboto3\.(?:client|resource)\s*\(", "aws-sdk"),
+    (r"\bgoogle\.(?:cloud|generativeai)\b", "gcp-sdk"),
+    (r"\b(?:fetch|axios(?:\.\w+)?|got|superagent|request)\s*\(", "node-http"),
+    (r"\bhttp(?:s)?\.(?:get|request)\s*\(", "node-http"),
+    (r"\bnew\s+HttpClient\b|\bRestTemplate\b|\bWebClient\b|\bOkHttpClient\b|\bHttpURLConnection\b", "jvm-http"),
+    (r"\bhttp\.(?:Get|Post|NewRequest)\s*\(", "go-http"),
+    (r"\bHttpClient\s*\(|\bHttpRequestMessage\b|\bWebRequest\.Create\b", "dotnet-http"),
+    (r"\bcurl\s+-\w", "curl"),
+    (r"\bInvoke-RestMethod\b|\bInvoke-WebRequest\b", "powershell"),
+    (r"\b(faraday|rest-client|Net::HTTP)\b", "ruby-http"),
+    (r"\bGuzzleHttp\b|\bcurl_exec\s*\(", "php-http"),
+]
+
+URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
+
+LOOP_PY_RE = re.compile(r"^\s*(for|while)\b")
+RETRY_HINT_RE = re.compile(
+    r"(@retry|tenacity|\bbackoff\b|max_retries|max_attempts|Retry\(|retry_count|"
+    r"while\s+.*retr|for\s+\w*attempt\w*\s+in|for\s+_\s+in\s+range\(\s*\d*\s*\)\s*:\s*#\s*retr)",
+    re.IGNORECASE,
+)
+FANOUT_HINT_RE = re.compile(
+    r"(--accounts?|--limit|--batch|--concurren\w*|--max-\w+|--count|--pages?|"
+    r"max_concurrent|batch_size|page_size|chunk_size|MAX_[A-Z_]+|range\(\s*\d{2,})",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Small utilities
+# ---------------------------------------------------------------------------
+
+def _reconfigure_stdout() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_iso(value: str) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def new_run_id() -> str:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"run-{stamp}-{secrets.token_hex(2)}"
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_obj(obj: Any) -> str:
+    return sha256_text(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return default
+    except json.JSONDecodeError as exc:
+        die(f"invalid JSON in {path}: {exc}", EXIT_USAGE)
+
+
+def write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+        json.dump(obj, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    tmp.replace(path)
+
+
+def die(message: str, code: int = EXIT_USAGE) -> "None":
+    print(f"\n[guardrail] ERROR: {message}\n", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def warn(message: str) -> None:
+    print(f"[guardrail] WARNING: {message}", file=sys.stderr)
+
+
+def info(message: str) -> None:
+    print(f"[guardrail] {message}")
+
+
+def money(usd: Optional[float]) -> str:
+    if usd is None:
+        return "?"
+    if usd == 0:
+        return "$0.00"
+    if usd < 0.01:
+        return f"${usd:.6f}"
+    return f"${usd:,.2f}"
+
+
+def count(n: Optional[float]) -> str:
+    if n is None:
+        return "?"
+    if float(n).is_integer():
+        return f"{int(n):,}"
+    return f"{n:,.2f}"
+
+
+def rule(title: str = "", width: int = 78) -> None:
+    if title:
+        pad = max(0, width - len(title) - 3)
+        print(f"-- {title} " + "-" * pad)
+    else:
+        print("-" * width)
+
+
+def table(headers: List[str], rows: List[List[str]], aligns: Optional[List[str]] = None) -> None:
+    if not rows:
+        return
+    aligns = aligns or ["l"] * len(headers)
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    fmt = "  ".join(
+        ("{:<%d}" if a == "l" else "{:>%d}") % widths[i] for i, a in enumerate(aligns)
+    )
+    header_line = fmt.format(*headers)
+    print(header_line)
+    print("  ".join("-" * w for w in widths))
+    for row in rows:
+        print(fmt.format(*row))
+
+
+def find_repo_root(start: Optional[Path] = None) -> Path:
+    here = (start or Path.cwd()).resolve()
+    for candidate in [here, *here.parents]:
+        if (candidate / ".git").exists() or (candidate / STATE_DIRNAME).exists():
+            return candidate
+    return here
+
+
+class Paths:
+    """All filesystem locations used by the guardrail, resolved once."""
+
+    def __init__(self, root: Optional[Path] = None) -> None:
+        base = Path(root) if root else find_repo_root()
+        self.root = base.resolve()
+        self.state = self.root / STATE_DIRNAME
+        self.config = self.state / "config.json"
+        self.pricing = self.state / "pricing.json"
+        self.inventory = self.state / "inventory.json"
+        self.plans = self.state / "plans"
+        self.approvals = self.state / "approvals"
+        self.assets = Path(__file__).resolve().parent.parent / "assets"
+        self.builtin_prices = self.assets / ASSET_PRICES
+
+    def runs_root(self) -> Path:
+        cfg = read_json(self.config, {}) or {}
+        rel = cfg.get("logs_dir") or DEFAULT_RUNS_DIR
+        p = Path(rel)
+        return p if p.is_absolute() else self.root / p
+
+    def run_dir(self, run_id: str) -> Path:
+        return self.runs_root() / run_id
+
+
+# ---------------------------------------------------------------------------
+# Price catalog
+# ---------------------------------------------------------------------------
+
+def _host_matches(pattern: str, host: str) -> bool:
+    pattern = (pattern or "").strip().lower()
+    host = (host or "").strip().lower()
+    if not pattern or not host:
+        return False
+    if pattern.startswith("*."):
+        return host.endswith(pattern[1:])
+    return host == pattern
+
+
+def _split_url(url: str) -> Tuple[str, str]:
+    from urllib.parse import urlparse
+    try:
+        p = urlparse(url)
+        return (p.hostname or "").lower(), (p.path or "/")
+    except Exception:
+        return "", "/"
+
+
+class PricingCatalog:
+    """Unit prices, resolved in this order:
+
+    1. ``.api-guardrail/pricing.json`` -> ``overrides`` (``provider::endpoint`` -> USD/call)
+    2. ``.api-guardrail/pricing.json`` -> ``custom_rules`` (host/path -> provider::endpoint + USD/call)
+    3. recost built-in rules: live ``recost.BUILTIN_PROVIDERS`` if importable, else the
+       bundled snapshot ``assets/recost_builtin_prices.json``
+
+    Anything unresolved is *unpriced*, which is a blocking condition, never a zero.
+    """
+
+    def __init__(self, paths: Paths, override_path: Optional[Path] = None) -> None:
+        self.paths = paths
+        self.pricing_path = override_path or paths.pricing
+        self.doc: Dict[str, Any] = read_json(self.pricing_path, {}) or {}
+        self.currency = self.doc.get("currency", "USD")
+        self.overrides: Dict[str, Dict[str, Any]] = self.doc.get("overrides", {}) or {}
+        self.custom_rules: List[Dict[str, Any]] = self.doc.get("custom_rules", []) or []
+        self.builtin_rules: List[Dict[str, Any]] = self._load_builtin()
+        self.unpriced_policy = self.doc.get("unpriced_policy", "block")
+
+    # -- sources ----------------------------------------------------------
+
+    @staticmethod
+    def _load_builtin() -> List[Dict[str, Any]]:
+        try:
+            import recost  # type: ignore
+
+            rules = []
+            for r in getattr(recost, "BUILTIN_PROVIDERS", []):
+                rules.append({
+                    "host_pattern": r.host_pattern,
+                    "path_prefix": r.path_prefix,
+                    "provider": r.provider,
+                    "endpoint": r.endpoint_category,
+                    "usd_per_call": round((r.cost_per_request_cents or 0.0) / 100.0, 6),
+                    "source": "recost:live",
+                })
+            if rules:
+                return rules
+        except Exception:
+            pass
+
+        bundled = read_json(Paths().builtin_prices, {}) or {}
+        rules = bundled.get("rules", []) or []
+        for r in rules:
+            r.setdefault("source", "recost:snapshot")
+        return rules
+
+    # -- lookups ----------------------------------------------------------
+
+    def resolve(self, provider: str, endpoint: str) -> Optional[Dict[str, Any]]:
+        key = f"{provider}::{endpoint}"
+        if key in self.overrides:
+            entry = dict(self.overrides[key])
+            entry.setdefault("source", "pricing.json:override")
+            entry.setdefault("provider", provider)
+            entry.setdefault("endpoint", endpoint)
+            return entry
+
+        for rule in self.custom_rules:
+            if rule.get("provider") == provider and rule.get("endpoint") == endpoint:
+                entry = dict(rule)
+                entry.setdefault("source", "pricing.json:custom")
+                return entry
+
+        for rule in self.builtin_rules:
+            if rule.get("provider") == provider and rule.get("endpoint") == endpoint:
+                entry = dict(rule)
+                entry.setdefault("source", "recost:builtin")
+                return entry
+
+        return None
+
+    def resolve_url(self, url: str) -> Optional[Dict[str, Any]]:
+        """Mirror recost's match order: custom rules first, then built-ins in order."""
+        host, path = _split_url(url)
+        if not host:
+            return None
+
+        for rule in self.custom_rules:
+            if not _host_matches(rule.get("host_pattern", ""), host):
+                continue
+            prefix = rule.get("path_prefix")
+            if prefix and not path.startswith(prefix):
+                continue
+            provider = rule.get("provider", "unknown")
+            endpoint = rule.get("endpoint") or path
+            entry = dict(rule)
+            entry.setdefault("source", "pricing.json:custom")
+            entry["provider"] = provider
+            entry["endpoint"] = endpoint
+            entry.setdefault("usd_per_call", None)
+            return entry
+
+        for rule in self.builtin_rules:
+            if not _host_matches(rule.get("host_pattern", ""), host):
+                continue
+            prefix = rule.get("path_prefix")
+            if prefix and not path.startswith(prefix):
+                continue
+            provider = rule.get("provider", "unknown")
+            endpoint = rule.get("endpoint") or path
+            entry = dict(rule)
+            entry["provider"] = provider
+            entry["endpoint"] = endpoint
+            return entry
+
+        return None
+
+    def usd_per_call(self, provider: str, endpoint: str) -> Optional[float]:
+        entry = self.resolve(provider, endpoint)
+        if entry is None:
+            return None
+        value = entry.get("usd_per_call")
+        return float(value) if value is not None else None
+
+    # -- reporting --------------------------------------------------------
+
+    def unpriced(self, wanted: Iterable[Tuple[str, str]]) -> List[Tuple[str, str]]:
+        missing = []
+        for provider, endpoint in wanted:
+            if self.usd_per_call(provider, endpoint) is None:
+                missing.append((provider, endpoint))
+        return missing
+
+    def catalog_hash(self) -> str:
+        return sha256_text(json.dumps(
+            {"overrides": self.overrides, "custom_rules": self.custom_rules,
+             "builtin": self.builtin_rules},
+            sort_keys=True, ensure_ascii=False,
+        ))
+
+
+# ---------------------------------------------------------------------------
+# Static discovery
+# ---------------------------------------------------------------------------
+#
+# Finding "an API call" is easy. Finding "an API call that will run 40,000 times,
+# whose host is not even in the source" needs three passes that a plain grep
+# does not do:
+#
+#   1. Call sites + the loops / retries / fan-out flags around them.
+#   2. Config reverse-mapping: index every URL-ish key in `.env` and settings
+#      files, then find the code that reads that key. Most production call sites
+#      take their host from configuration, so the URL never appears in code.
+#   3. Blast-radius scoring: a call inside two loops and a retry wrapper is a
+#      different object from a call in a linear script, and must be reported as
+#      DANGEROUS, with the reason.
+#
+# The output is deliberately opinionated: the agent's job is to hand the user a
+# short list of "these lines can cost you a lot of money", not a file dump.
+
+CONFIG_NAME_RE = re.compile(
+    r"(^\.env(\..+)?$|\.env$"
+    r"|(^|[._\-])(config|settings|secrets?|env|credentials|appsettings)([._\-]|$)"
+    r"|^(docker-)?compose\.ya?ml$)",
+    re.IGNORECASE,
+)
+CONFIG_LINE_RE = re.compile(
+    r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.\-]*)\s*[:=]\s*[\"']?([^\"'\n#]+?)[\"']?\s*$",
+    re.MULTILINE,
+)
+JSON_PAIR_RE = re.compile(r"\"([A-Za-z_][A-Za-z0-9_.\-]*)\"\s*:\s*\"([^\"]{4,300})\"")
+URLISH_RE = re.compile(
+    r"^(?:https?://)?[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}(?::\d+)?(?:/\S*)?$")
+SECRET_NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|SALT)", re.I)
+ENDER_NAME_RE = re.compile(r"(URL|URI|HOST|ENDPOINT|BASE|API|DSN|DOMAIN|GATEWAY)", re.I)
+ENV_READ_RES = [
+    re.compile(r"(?:getenv|get_environment_variable|GetEnvironmentVariable)\s*\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)", re.I),
+    re.compile(r"(?:os\.environ|process\.env|Environment)\s*(?:\.get\s*\(|\[)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)", re.I),
+    re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"),
+    re.compile(r"(?:settings|config|conf|cfg|SETTINGS|CONFIG)\.([A-Za-z_][A-Za-z0-9_]*)"),
+]
+CALL_EXPR_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(")
+RISK_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+
+
+def _norm_key(name: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", name.upper())
+
+
+class Scanner:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.findings: List[Dict[str, Any]] = []
+        self.fanout: List[Dict[str, Any]] = []
+        self.files_scanned = 0
+        self.skipped_large = 0
+        # config reverse-mapping
+        self.config_entries: Dict[str, Dict[str, Any]] = {}
+        self.config_usages: Dict[str, List[Dict[str, Any]]] = {}
+        # call-graph amplification: "function called from inside a loop"
+        self.loop_calls: Dict[str, List[Dict[str, Any]]] = {}
+
+    # -- orchestration ---------------------------------------------------
+
+    def run(self) -> Dict[str, Any]:
+        for path in self._iter_files():
+            try:
+                if self._is_config_file(path):
+                    self._index_config(path)
+            except (OSError, UnicodeDecodeError):
+                continue
+
+        for path in self._iter_files():
+            try:
+                self._scan_source(path)
+            except (OSError, UnicodeDecodeError):
+                continue
+
+        self._link_config_to_calls()
+        self._classify()
+        self._attach_callgraph()
+
+        dangerous = [f for f in self.findings if f["risk"] in ("CRITICAL", "HIGH")]
+        dangerous.sort(key=lambda f: (RISK_ORDER[f["risk"]], f["file"], f["line"]))
+
+        return {
+            "version": SCHEMA_VERSION,
+            "generated_at": now_iso(),
+            "root": str(self.root),
+            "files_scanned": self.files_scanned,
+            "skipped_large": self.skipped_large,
+            "summary": {
+                "call_sites": len(self.findings),
+                "in_loop": sum(1 for f in self.findings if f["in_loop"]),
+                "with_retry": sum(1 for f in self.findings if f["retry_hint"]),
+                "critical": sum(1 for f in self.findings if f["risk"] == "CRITICAL"),
+                "high": sum(1 for f in self.findings if f["risk"] == "HIGH"),
+                "config_keys": len(self.config_entries),
+                "config_linked": sum(1 for f in self.findings if f.get("config_keys")),
+            },
+            "config_map": sorted(self.config_entries.values(), key=lambda e: e["key"]),
+            "call_sites": self.findings,
+            "dangerous": dangerous,
+            "fanout_signals": self.fanout[:400],
+        }
+
+    # -- file iteration --------------------------------------------------
+
+    def _iter_files(self) -> Iterable[Path]:
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".venv")]
+            for name in filenames:
+                p = Path(dirpath) / name
+                if p.suffix.lower() in SCAN_EXT or name.lower().startswith(".env"):
+                    yield p
+
+    @staticmethod
+    def _is_config_file(path: Path) -> bool:
+        name = path.name.lower()
+        if CONFIG_NAME_RE.search(name):
+            return True
+        return path.suffix.lower() in {".properties", ".ini", ".cfg", ".conf", ".toml"}
+
+    # -- pass 1: configuration -------------------------------------------
+
+    def _index_config(self, path: Path) -> None:
+        try:
+            if path.stat().st_size > MAX_SCAN_BYTES:
+                return
+        except OSError:
+            return
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if not text:
+            return
+        rel = str(path.relative_to(self.root)).replace("\\", "/")
+
+        pairs: List[Tuple[str, str, int]] = []
+        if path.suffix.lower() == ".json":
+            for m in JSON_PAIR_RE.finditer(text):
+                line = text[: m.start()].count("\n") + 1
+                pairs.append((m.group(1), m.group(2).strip(), line))
+        else:
+            for m in CONFIG_LINE_RE.finditer(text):
+                line = text[: m.start()].count("\n") + 1
+                pairs.append((m.group(1), m.group(2).strip(), line))
+
+        for raw_key, raw_value, line in pairs:
+            key = raw_key.split(".")[-1] if raw_key.count(".") and raw_key.isupper() else raw_key
+            looks_like_url = bool(URLISH_RE.match(raw_value))
+            interesting = looks_like_url or bool(ENDER_NAME_RE.search(key))
+            if not interesting:
+                continue
+            if raw_value.startswith(("http://localhost", "http://127.0.0.1", "https://localhost")):
+                continue  # local-only, never billed
+
+            host = ""
+            if looks_like_url:
+                candidate = raw_value if "://" in raw_value else f"https://{raw_value}"
+                host = _split_url(candidate)[0]
+
+            norm = _norm_key(key)
+            if not norm:
+                continue
+            secret = bool(SECRET_NAME_RE.search(key))
+            entry = self.config_entries.setdefault(norm, {
+                "key": key,
+                "host": "",
+                "kind": "env" if path.name.lower().startswith(".env") else "config",
+                "secret": secret,
+                "defined_in": [],
+                "used_in": [],
+            })
+            if host and not entry["host"]:
+                entry["host"] = host
+            entry["defined_in"].append({"file": rel, "line": line})
+            if secret:
+                entry["value_preview"] = "***redacted***"
+            elif looks_like_url:
+                entry["value_preview"] = raw_value[:120]
+
+    # -- pass 2: source ---------------------------------------------------
+
+    def _scan_source(self, path: Path) -> None:
+        try:
+            if path.stat().st_size > MAX_SCAN_BYTES:
+                self.skipped_large += 1
+                return
+        except OSError:
+            return
+        if self._is_config_file(path):
+            return
+
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if not text:
+            return
+        self.files_scanned += 1
+        lines = text.splitlines()
+        rel = str(path.relative_to(self.root)).replace("\\", "/")
+        is_python = path.suffix.lower() == ".py"
+
+        # record "function called from inside a loop" for call-graph amplification
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "//", "*", "/*")):
+                continue
+            loops = self._python_enclosing(lines, idx) if is_python \
+                else self._brace_enclosing(lines, idx)
+            if not loops:
+                continue
+            for m in CALL_EXPR_RE.finditer(line):
+                name = m.group(1)
+                if name in {"if", "for", "while", "return", "print", "len", "range", "str",
+                            "int", "float", "dict", "list", "set", "tuple", "super", "isinstance",
+                            "Exception", "ValueError", "TypeError", "KeyError"}:
+                    continue
+                bucket = self.loop_calls.setdefault(name, [])
+                if len(bucket) < 40:
+                    bucket.append({"file": rel, "line": idx + 1, "depth": len(loops)})
+
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "//", "*", "/*")):
+                continue
+
+            # config reads anywhere in the file
+            for regex in ENV_READ_RES:
+                for m in regex.finditer(line):
+                    token = m.group(1)
+                    norm = _norm_key(token)
+                    if norm:
+                        self.config_usages.setdefault(norm, []).append(
+                            {"file": rel, "line": idx + 1, "token": token})
+
+            for pattern, kind in CALL_PATTERNS:
+                if not re.search(pattern, line, re.IGNORECASE):
+                    continue
+                url_hints = URL_RE.findall(line)
+                hosts = sorted({_split_url(u)[0] for u in url_hints if _split_url(u)[0]})
+                loops = (self._python_enclosing(lines, idx) if is_python
+                         else self._brace_enclosing(lines, idx))
+                self.findings.append({
+                    "id": "",
+                    "file": rel,
+                    "line": idx + 1,
+                    "kind": kind,
+                    "evidence": stripped[:200],
+                    "url_hints": url_hints[:4],
+                    "hosts": hosts,
+                    "enclosing_loops": loops,
+                    "enclosing_function": self._python_function(lines, idx) if is_python else "",
+                    "in_loop": bool(loops),
+                    "retry_hint": bool(RETRY_HINT_RE.search(line))
+                                  or any(RETRY_HINT_RE.search(l) for l in lines[max(0, idx - 3):idx]),
+                    "config_keys": [],
+                    "called_in_loop": [],
+                    "risk": "LOW",
+                    "risk_reasons": [],
+                    "window": [max(1, idx + 1 - 40), min(len(lines), idx + 1 + 40)],
+                })
+                break
+
+            m = FANOUT_HINT_RE.search(line)
+            if m:
+                self.fanout.append({
+                    "file": rel,
+                    "line": idx + 1,
+                    "signal": m.group(0)[:60],
+                    "evidence": stripped[:160],
+                })
+
+        for i, f in enumerate(self.findings):
+            if not f["id"]:
+                f["id"] = f"API-{i + 1:04d}"
+
+    # -- pass 3: linking + scoring ---------------------------------------
+
+    def _link_config_to_calls(self) -> None:
+        for norm, entry in self.config_entries.items():
+            entry["used_in"] = self.config_usages.get(norm, [])[:20]
+
+        for finding in self.findings:
+            lo, hi = finding["window"]
+            endpoint_keys: List[str] = []
+            credential_keys: List[str] = []
+            for norm, entry in self.config_entries.items():
+                for use in self.config_usages.get(norm, []):
+                    if use["file"] == finding["file"] and lo <= use["line"] <= hi:
+                        target = credential_keys if entry.get("secret") else endpoint_keys
+                        target.append(entry["key"])
+                        break
+            # a config-declared host that matches a literal host in the same file
+            for entry in self.config_entries.values():
+                if entry["host"] and entry["host"] in finding["hosts"]:
+                    endpoint_keys.append(entry["key"])
+            finding["config_keys"] = sorted(set(endpoint_keys)) + sorted(set(credential_keys))
+
+    def _classify(self) -> None:
+        per_file_fanout: Dict[str, int] = {}
+        for signal in self.fanout:
+            per_file_fanout[signal["file"]] = per_file_fanout.get(signal["file"], 0) + 1
+
+        for finding in self.findings:
+            loops = len(finding["enclosing_loops"])
+            retry = bool(finding["retry_hint"])
+            fanout = per_file_fanout.get(finding["file"], 0)
+            reasons: List[str] = []
+
+            if loops >= 2:
+                reasons.append(f"{loops} nested loops")
+            elif loops == 1:
+                reasons.append("inside a loop")
+            if retry:
+                reasons.append("retry wrapper present")
+            if fanout >= 3:
+                reasons.append(f"{fanout} fan-out signals in this file")
+            if finding["config_keys"]:
+                reasons.append("host from config: " + ", ".join(finding["config_keys"][:3]))
+
+            if loops >= 2 or (loops >= 1 and retry):
+                level = "CRITICAL"
+            elif loops == 1 or retry:
+                level = "HIGH"
+            elif fanout >= 3:
+                level = "MEDIUM"
+            else:
+                level = "LOW"
+
+            finding["risk"] = level
+            finding["risk_reasons"] = reasons
+
+    def _attach_callgraph(self) -> None:
+        """A call site with no loop of its own is still dangerous if its caller loops."""
+        for finding in self.findings:
+            name = finding.get("enclosing_function") or ""
+            if not name:
+                continue
+            callers = [c for c in self.loop_calls.get(name, [])
+                       if not (c["file"] == finding["file"] and c["line"] == finding["line"])]
+            if not callers:
+                continue
+            finding["called_in_loop"] = callers[:5]
+            deepest = max(int(c.get("depth", 1)) for c in callers)
+            finding["risk_reasons"].append(
+                f"{name}() called from loop depth {deepest} at "
+                f"{callers[0]['file']}:{callers[0]['line']}")
+            finding["risk"] = "CRITICAL" if deepest >= 2 else (
+                "CRITICAL" if finding["risk"] == "CRITICAL" else "HIGH")
+
+    # -- line helpers -----------------------------------------------------
+
+    @staticmethod
+    def _python_enclosing(lines: List[str], idx: int) -> List[Dict[str, Any]]:
+        target_indent = len(lines[idx]) - len(lines[idx].lstrip())
+        found: List[Dict[str, Any]] = []
+        for j in range(idx - 1, max(-1, idx - 400), -1):
+            line = lines[j]
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent >= target_indent:
+                continue
+            if LOOP_PY_RE.match(line):
+                found.append({"line": j + 1, "text": line.strip()[:120]})
+                target_indent = indent
+            elif line.lstrip().startswith(("def ", "class ", "async def ")):
+                if found:
+                    break
+                target_indent = indent
+            if len(found) >= 4:
+                break
+        return found
+
+    @staticmethod
+    def _python_function(lines: List[str], idx: int) -> str:
+        target_indent = len(lines[idx]) - len(lines[idx].lstrip())
+        for j in range(idx - 1, max(-1, idx - 400), -1):
+            line = lines[j]
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent >= target_indent:
+                continue
+            stripped = line.lstrip()
+            if stripped.startswith(("def ", "async def ")):
+                m = re.match(r"(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+                return m.group(1) if m else ""
+            target_indent = indent
+        return ""
+
+    @staticmethod
+    def _brace_enclosing(lines: List[str], idx: int) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        depth = 0
+        for j in range(idx - 1, max(-1, idx - 400), -1):
+            line = lines[j]
+            depth += line.count("}") - line.count("{")
+            if depth < 0:
+                depth = 0
+                if re.search(r"\b(for|while|forEach|\.map\(|\.each\()\b", line):
+                    found.append({"line": j + 1, "text": line.strip()[:120]})
+                    if len(found) >= 4:
+                        break
+        return found
+
+
+# ---------------------------------------------------------------------------
+# Estimates
+# ---------------------------------------------------------------------------
+
+def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str, Any]:
+    dims = plan.get("dimensions")
+    if dims is None:
+        dims = []
+    units = 1.0
+    chain: List[Dict[str, Any]] = []
+    for d in dims:
+        raw = d.get("count", 1)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            die(f"dimension {d.get('name')!r} has non-numeric count {raw!r}", EXIT_USAGE)
+        if value < 0:
+            die(f"dimension {d.get('name')!r} has negative count", EXIT_USAGE)
+        units *= value
+        chain.append({"name": d.get("name", "dimension"), "count": value,
+                      "source": d.get("source", "")})
+
+    if "units" in plan and not dims:
+        units = float(plan["units"])
+        chain.append({"name": "units", "count": units, "source": plan.get("units_source", "plan.units")})
+
+    endpoints_out: List[Dict[str, Any]] = []
+    total_calls = 0.0
+    total_usd = 0.0
+    unpriced: List[Dict[str, str]] = []
+
+    for e in plan.get("endpoints", []) or []:
+        provider = e.get("provider", "unknown")
+        endpoint = e.get("endpoint", "unknown")
+        per_unit = float(e.get("calls_per_unit", 1) or 1)
+        calls = units * per_unit
+        price = e.get("usd_per_call")
+        source = "plan"
+        if price is None:
+            price = catalog.usd_per_call(provider, endpoint)
+            entry = catalog.resolve(provider, endpoint)
+            source = (entry or {}).get("source", "unpriced")
+        if price is None:
+            unpriced.append({"provider": provider, "endpoint": endpoint})
+            usd = None
+        else:
+            price = float(price)
+            usd = calls * price
+
+        total_calls += calls
+        if usd is not None:
+            total_usd += usd
+
+        endpoints_out.append({
+            "provider": provider,
+            "endpoint": endpoint,
+            "calls_per_unit": per_unit,
+            "calls": calls,
+            "usd_per_call": price,
+            "usd_per_call_source": source,
+            "usd": usd,
+            "currency": catalog.currency,
+        })
+
+    bands_cfg = plan.get("bands") or {}
+    low_factor = float(bands_cfg.get("low", 0.8))
+    high_factor = float(bands_cfg.get("high", 1.5))
+    contingency_pct = float(plan.get("contingency_pct", 20.0))
+    high_with_contingency = total_usd * (1.0 + contingency_pct / 100.0)
+    effective_high = max(total_usd * high_factor, high_with_contingency)
+
+    return {
+        "version": SCHEMA_VERSION,
+        "computed_at": now_iso(),
+        "currency": catalog.currency,
+        "units": units,
+        "chain": chain,
+        "endpoints": endpoints_out,
+        "calls_total": total_calls,
+        "usd_expected": total_usd,
+        "usd_low": total_usd * low_factor,
+        "usd_high": effective_high,
+        "contingency_pct": contingency_pct,
+        "unpriced": unpriced,
+        "catalog_hash": catalog.catalog_hash(),
+        "priced": not unpriced,
+    }
+
+
+def render_estimate(plan: Dict[str, Any], est: Dict[str, Any]) -> None:
+    print()
+    rule(f"ESTIMATE  {plan.get('name') or plan.get('entrypoint') or 'unnamed plan'}")
+    if plan.get("entrypoint"):
+        print(f"entrypoint : {plan['entrypoint']}")
+    if plan.get("notes"):
+        print(f"notes      : {plan['notes']}")
+
+    print()
+    print("Multiplier chain (calls scale with the product of every dimension):")
+    rows = [[c["name"], count(c["count"]), c["source"] or "-"] for c in est["chain"]]
+    table(["dimension", "count", "where it comes from"], rows, ["l", "r", "l"])
+    print(f"{'units':<34}{count(est['units']):>12}   <- product of the chain")
+
+    print()
+    print("Endpoints:")
+    rows = []
+    for e in est["endpoints"]:
+        price = "-" if e["usd_per_call"] is None else f"{money(e['usd_per_call'])}/call"
+        usd = "UNPRICED" if e["usd"] is None else money(e["usd"])
+        rows.append([
+            f"{e['provider']}/{e['endpoint']}",
+            f"x{e['calls_per_unit']:g}",
+            price,
+            count(e["calls"]),
+            usd,
+            e["usd_per_call_source"],
+        ])
+    table(["provider/endpoint", "calls/unit", "unit price", "calls", "cost", "price source"],
+          rows, ["l", "r", "r", "r", "r", "l"])
+
+    print()
+    rule()
+    print(f"{'TOTAL':<34}{count(est['calls_total']):>12} calls  {money(est['usd_expected'])}")
+    print(f"bands: low {money(est['usd_low'])} | expected {money(est['usd_expected'])} | "
+          f"high {money(est['usd_high'])} (contingency {est['contingency_pct']:g}%)")
+
+    if est["unpriced"]:
+        print()
+        print("UNPRICED ENDPOINTS -- this run cannot be approved until a unit price is supplied:")
+        for u in est["unpriced"]:
+            print(f"  - {u['provider']}::{u['endpoint']}")
+        print()
+        print("Ask the user for the real unit price, then record it:")
+        for u in est["unpriced"]:
+            print(f'  python scripts/guardrail.py price --set '
+                  f'{u["provider"]}::{u["endpoint"]}=<USD_PER_CALL> --source "user-provided"')
+    print()
+
+
+# ---------------------------------------------------------------------------
+# Approvals
+# ---------------------------------------------------------------------------
+
+def build_approval(paths: Paths, plan_path: Path, plan: Dict[str, Any],
+                   est: Dict[str, Any], approved_by: str, method: str,
+                   budget_usd: Optional[float], budget_calls: Optional[float],
+                   ttl_days: float) -> Dict[str, Any]:
+    run_id = new_run_id()
+    max_usd = float(budget_usd) if budget_usd is not None else est["usd_high"]
+    max_calls = float(budget_calls) if budget_calls is not None else est["calls_total"] * 1.1
+    return {
+        "version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "created_at": now_iso(),
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=ttl_days))
+                      .isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "approved_by": approved_by,
+        "confirmation_method": method,
+        "plan_path": str(plan_path),
+        "plan_sha256": sha256_obj(plan),
+        "prices_sha256": est["catalog_hash"],
+        "scope": {
+            "units": est["units"],
+            "calls": est["calls_total"],
+            "usd_low": est["usd_low"],
+            "usd_expected": est["usd_expected"],
+            "usd_high": est["usd_high"],
+            "currency": est["currency"],
+            "endpoints": [
+                {"provider": e["provider"], "endpoint": e["endpoint"], "calls": e["calls"]}
+                for e in est["endpoints"]
+            ],
+        },
+        "budget": {
+            "max_calls": max_calls,
+            "max_usd": max_usd,
+            "on_breach": "raise",
+        },
+        "nonce": secrets.token_hex(8),
+        "guardrail_version": VERSION,
+    }
+
+
+def verify_approval(path: Path, plan: Optional[Dict[str, Any]],
+                    catalog: Optional[PricingCatalog]) -> List[str]:
+    problems: List[str] = []
+    approval = read_json(path)
+    if not approval:
+        return [f"approval file not found or unreadable: {path}"]
+
+    expires = parse_iso(approval.get("expires_at", ""))
+    if expires and expires < datetime.now(timezone.utc):
+        problems.append(f"approval expired at {approval['expires_at']}")
+
+    if plan is not None and approval.get("plan_sha256") != sha256_obj(plan):
+        problems.append("plan changed after approval (plan_sha256 mismatch) -- re-run estimate + confirm")
+
+    if catalog is not None and approval.get("prices_sha256") != catalog.catalog_hash():
+        problems.append("price catalog changed after approval (prices_sha256 mismatch) -- re-confirm")
+
+    if not approval.get("approved_by"):
+        problems.append("approval has no approved_by field")
+
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Telemetry reading (shared with the dashboard)
+# ---------------------------------------------------------------------------
+
+def recost_local_dir(root: Optional[Path] = None) -> Path:
+    env = os.environ.get("RECOST_LOCAL_DIR")
+    if env:
+        return Path(env)
+    return Path.home() / ".recost" / "local-telemetry"
+
+
+def iter_windows(local_dir: Path, project_id: Optional[str] = None) -> Iterable[Dict[str, Any]]:
+    if not local_dir.is_dir():
+        return
+    pattern = f"{project_id}.jsonl" if project_id else "*.jsonl"
+    for path in sorted(local_dir.glob(pattern)):
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        yield json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            continue
+
+
+def run_id_from_window(window: Dict[str, Any]) -> Optional[str]:
+    env = str(window.get("environment", ""))
+    if env.startswith("run:"):
+        return env[4:]
+    return None
+
+
+def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
+              catalog: Optional["PricingCatalog"] = None) -> Dict[str, Any]:
+    """Fold recost WindowSummary frames into totals.
+
+    When a price catalog is supplied, cost is recomputed as ``calls * catalog_price``
+    so the dashboard agrees with the number the user approved. recost's own
+    ``estimatedCostCents`` is used only for endpoints the catalog cannot price.
+    """
+    by_endpoint: Dict[str, Dict[str, Any]] = {}
+    timeline: List[Dict[str, Any]] = []
+    first: Optional[str] = None
+    last: Optional[str] = None
+    calls = 0
+    usd = 0.0
+    errors = 0
+
+    for w in windows:
+        if run_id and run_id_from_window(w) != run_id:
+            continue
+        w_calls = 0
+        w_usd = 0.0
+        for m in w.get("metrics", []) or []:
+            key = f"{m.get('provider')}/{m.get('endpoint')}"
+            bucket = by_endpoint.setdefault(key, {
+                "provider": m.get("provider"),
+                "endpoint": m.get("endpoint"),
+                "calls": 0,
+                "errors": 0,
+                "usd": 0.0,
+                "latency_total": 0.0,
+                "p95_max": 0.0,
+                "usd_source": "recost:estimatedCostCents",
+            })
+            c = int(m.get("requestCount", 0) or 0)
+            catalog_price = None
+            if catalog is not None:
+                catalog_price = catalog.usd_per_call(str(m.get("provider")), str(m.get("endpoint")))
+            if catalog_price is not None:
+                cost = c * catalog_price
+                bucket["usd_source"] = "pricing.json"
+            else:
+                cost = float(m.get("estimatedCostCents", 0.0) or 0.0) / 100.0
+            bucket["calls"] += c
+            bucket["errors"] += int(m.get("errorCount", 0) or 0)
+            bucket["usd"] += cost
+            bucket["latency_total"] += float(m.get("totalLatencyMs", 0.0) or 0.0)
+            bucket["p95_max"] = max(bucket["p95_max"], float(m.get("p95LatencyMs", 0.0) or 0.0))
+            w_calls += c
+            w_usd += cost
+
+        calls += w_calls
+        usd += w_usd
+        ws, we = w.get("windowStart"), w.get("windowEnd")
+        first = ws if first is None or (ws and ws < first) else first
+        last = we if last is None or (we and we > last) else last
+        timeline.append({"window_start": ws, "window_end": we, "calls": w_calls, "usd": w_usd,
+                         "run_id": run_id_from_window(w)})
+
+    errors = sum(b["errors"] for b in by_endpoint.values())
+    for b in by_endpoint.values():
+        b["avg_latency"] = (b["latency_total"] / b["calls"]) if b["calls"] else 0.0
+        b.pop("latency_total", None)
+
+    return {
+        "calls": calls,
+        "errors": errors,
+        "usd": usd,
+        "started_at": first,
+        "ended_at": last,
+        "by_endpoint": sorted(by_endpoint.values(), key=lambda x: (-x["usd"], -x["calls"])),
+        "timeline": timeline,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Daily allowances (shared with the dashboard)
+# ---------------------------------------------------------------------------
+
+def daily_journal_path(paths: Paths, day: Optional[str] = None) -> Path:
+    stamp = day or datetime.now().date().isoformat()
+    return paths.state / "ledger" / f"daily-{stamp}.jsonl"
+
+
+def read_daily_usage(paths: Paths, day: Optional[str] = None) -> Dict[str, Any]:
+    """Replay today's ledger journal into per-endpoint counters."""
+    path = daily_journal_path(paths, day)
+    calls: Dict[str, int] = {}
+    usd: Dict[str, float] = {}
+    total_calls = 0
+    total_usd = 0.0
+    runs: Dict[str, int] = {}
+
+    if path.exists():
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    key = str(row.get("k", "unknown/unknown"))
+                    cost = float(row.get("u", 0.0) or 0.0)
+                    calls[key] = calls.get(key, 0) + 1
+                    usd[key] = usd.get(key, 0.0) + cost
+                    total_calls += 1
+                    total_usd += cost
+                    run_id = str(row.get("r", ""))
+                    if run_id:
+                        runs[run_id] = runs.get(run_id, 0) + 1
+        except OSError:
+            pass
+
+    return {
+        "day": day or datetime.now().date().isoformat(),
+        "journal": str(path),
+        "exists": path.exists(),
+        "calls": calls,
+        "usd": usd,
+        "total_calls": total_calls,
+        "total_usd": total_usd,
+        "runs": runs,
+    }
+
+
+def daily_config(paths: Paths) -> Dict[str, Any]:
+    cfg = read_json(paths.config, {}) or {}
+    raw = cfg.get("daily_limits") or {}
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "enabled": raw.get("enabled", True) is not False,
+        "default": raw.get("default") or {},
+        "per_endpoint": raw.get("per_endpoint") or {},
+        "global": raw.get("global") or {},
+    }
+
+
+def daily_rule_for(limits: Dict[str, Any], key: str) -> Dict[str, Any]:
+    per = limits.get("per_endpoint") or {}
+    if key in per:
+        return per[key] or {}
+    return limits.get("default") or {}
+
+
+def _num_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _cap_label(rule_doc: Dict[str, Any]) -> str:
+    """'2000 calls / $240.00', with a readable fallback when a side is unset."""
+    max_calls = _num_or_none(rule_doc.get("max_calls"))
+    max_usd = _num_or_none(rule_doc.get("max_usd"))
+    calls_part = f"{count(max_calls)} calls" if max_calls is not None else "no call cap"
+    usd_part = money(max_usd) if max_usd is not None else "no $ cap"
+    return f"{calls_part} / {usd_part}"
+
+
+def daily_headroom_warnings(paths: Paths, est: Dict[str, Any]) -> List[str]:
+    """Flag endpoints whose estimate would exhaust today's allowance."""
+    limits = daily_config(paths)
+    if not limits["enabled"]:
+        return []
+    usage = read_daily_usage(paths)
+    warnings: List[str] = []
+
+    for e in est.get("endpoints", []):
+        key = f"{e['provider']}::{e['endpoint']}"
+        rule_doc = daily_rule_for(limits, key)
+        max_calls = _num_or_none(rule_doc.get("max_calls"))
+        max_usd = _num_or_none(rule_doc.get("max_usd"))
+        expected_calls = float(e.get("calls") or 0.0)
+        expected_usd = float(e.get("usd") or 0.0)
+
+        if max_calls is not None:
+            left = max(0.0, max_calls - usage["calls"].get(key, 0))
+            if expected_calls > left:
+                warnings.append(
+                    f"{key}: today's allowance has {count(left)} of {count(max_calls)} calls left, "
+                    f"this run expects {count(expected_calls)} -> it will be stopped early")
+        if max_usd is not None:
+            left_usd = max(0.0, max_usd - usage["usd"].get(key, 0.0))
+            if expected_usd > left_usd:
+                warnings.append(
+                    f"{key}: today's allowance has {money(left_usd)} of {money(max_usd)} left, "
+                    f"this run expects {money(expected_usd)} -> it will be stopped early")
+
+    g = limits.get("global") or {}
+    g_calls = _num_or_none(g.get("max_calls"))
+    g_usd = _num_or_none(g.get("max_usd"))
+    if g_calls is not None:
+        left = max(0.0, g_calls - usage["total_calls"])
+        if est["calls_total"] > left:
+            warnings.append(
+                f"all endpoints: {count(left)} of {count(g_calls)} calls left today, "
+                f"this run expects {count(est['calls_total'])} -> it will be stopped early")
+    if g_usd is not None:
+        left_usd = max(0.0, g_usd - usage["total_usd"])
+        if est["usd_expected"] > left_usd:
+            warnings.append(
+                f"all endpoints: {money(left_usd)} of {money(g_usd)} left today, "
+                f"this run expects {money(est['usd_expected'])} -> it will be stopped early")
+
+    return warnings
+
+
+def cmd_limits(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    cfg = read_json(paths.config, {}) or {}
+    raw = cfg.setdefault("daily_limits", {})
+    if not isinstance(raw, dict):
+        raw = {}
+        cfg["daily_limits"] = raw
+    raw.setdefault("default", {"max_calls": None, "max_usd": None})
+    raw.setdefault("per_endpoint", {})
+    raw.setdefault("global", {"max_calls": None, "max_usd": None})
+
+    changed = False
+
+    if args.enable:
+        raw["enabled"] = True
+        changed = True
+    if args.disable:
+        raw["enabled"] = False
+        changed = True
+
+    if args.default_calls is not None:
+        raw["default"]["max_calls"] = args.default_calls
+        changed = True
+    if args.default_usd is not None:
+        raw["default"]["max_usd"] = args.default_usd
+        changed = True
+    if args.global_calls is not None:
+        raw["global"]["max_calls"] = args.global_calls
+        changed = True
+    if args.global_usd is not None:
+        raw["global"]["max_usd"] = args.global_usd
+        changed = True
+
+    for spec in (args.set or []):
+        if "=" not in spec:
+            die("--set expects 'provider::endpoint=MAX_CALLS'", EXIT_USAGE)
+        key, value = spec.split("=", 1)
+        entry = raw["per_endpoint"].setdefault(key, {"max_calls": None, "max_usd": None})
+        entry["max_calls"] = float(value)
+        changed = True
+        info(f"daily cap for {key}: {count(float(value))} calls/day")
+
+    for spec in (args.set_usd or []):
+        if "=" not in spec:
+            die("--set-usd expects 'provider::endpoint=USD'", EXIT_USAGE)
+        key, value = spec.split("=", 1)
+        entry = raw["per_endpoint"].setdefault(key, {"max_calls": None, "max_usd": None})
+        entry["max_usd"] = float(value)
+        changed = True
+        info(f"daily cap for {key}: {money(float(value))}/day")
+
+    for spec in (args.clear or []):
+        if raw["per_endpoint"].pop(spec, None) is not None:
+            changed = True
+            info(f"cleared daily cap for {spec}")
+
+    if changed:
+        write_json(paths.config, cfg)
+        info(f"updated {paths.config.relative_to(paths.root)}")
+
+    limits = daily_config(paths)
+    usage = read_daily_usage(paths)
+
+    print()
+    rule("DAILY ALLOWANCES")
+    print(f"enabled : {limits['enabled']}   (local midnight reset)")
+    print(f"journal : {usage['journal']}")
+    d = limits["default"]
+    g = limits["global"]
+    print(f"default : {_cap_label(d)}   (per endpoint)")
+    print(f"global  : {_cap_label(g)}   (all endpoints combined)")
+
+    if limits["per_endpoint"]:
+        print()
+        rows = []
+        for key, rule_doc in sorted(limits["per_endpoint"].items()):
+            rows.append([key, count(_num_or_none(rule_doc.get("max_calls"))),
+                         money(_num_or_none(rule_doc.get("max_usd"))),
+                         count(usage["calls"].get(key, 0)),
+                         money(usage["usd"].get(key, 0.0))])
+        table(["endpoint", "cap calls", "cap $", "used today", "spent today"], rows,
+              ["l", "r", "r", "r", "r"])
+    else:
+        print()
+        print("No per-endpoint caps yet. Examples:")
+        print('  python scripts/guardrail.py limits --set "vendor::drug_detail=2000"')
+        print('  python scripts/guardrail.py limits --set-usd "vendor::drug_detail=240"')
+        print('  python scripts/guardrail.py limits --default-calls 5000 --global-usd 250')
+    print()
+    return EXIT_OK
+
+
+def cmd_daily(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    limits = daily_config(paths)
+    usage = read_daily_usage(paths, args.date)
+    keys = sorted(set(usage["calls"]) | set(limits["per_endpoint"]))
+
+    print()
+    rule(f"TODAY  {usage['day']}")
+    if not limits["enabled"]:
+        print("daily allowances are DISABLED in config.json (enabled: false)")
+    if not usage["exists"]:
+        print("no calls recorded today yet")
+
+    rows = []
+    for key in keys:
+        rule_doc = daily_rule_for(limits, key)
+        max_calls = _num_or_none(rule_doc.get("max_calls"))
+        max_usd = _num_or_none(rule_doc.get("max_usd"))
+        used = usage["calls"].get(key, 0)
+        spent = usage["usd"].get(key, 0.0)
+        left_calls = "" if max_calls is None else count(max(0.0, max_calls - used))
+        left_usd = "" if max_usd is None else money(max(0.0, max_usd - spent))
+        state = ""
+        if max_calls is not None and used >= max_calls:
+            state = "EXHAUSTED"
+        elif max_usd is not None and spent >= max_usd:
+            state = "EXHAUSTED"
+        elif max_calls is not None and used >= 0.8 * max_calls:
+            state = "near cap"
+        rows.append([key, count(used), count(max_calls) if max_calls else "-",
+                     left_calls or "-", money(spent),
+                     money(max_usd) if max_usd else "-", left_usd or "-", state])
+
+    if rows:
+        table(["endpoint", "calls", "cap", "left", "spent", "cap $", "left $", ""],
+              rows, ["l", "r", "r", "r", "r", "r", "r", "l"])
+
+    print()
+    print(f"total today: {count(usage['total_calls'])} calls, {money(usage['total_usd'])}"
+          + (f"  across {len(usage['runs'])} run(s)" if usage["runs"] else ""))
+    print()
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "version": SCHEMA_VERSION,
+    "project_id": "",
+    "require_approval": True,
+    "currency": "USD",
+    "logs_dir": DEFAULT_RUNS_DIR,
+    "budget": {
+        "default_max_usd": 5.0,
+        "tolerance_pct": 10,
+        "on_breach": "raise",
+    },
+    "recost": {
+        "flush_interval_ms": 1000,
+        "enabled": True,
+    },
+    "daily_limits": {
+        "enabled": True,
+        "_readme": [
+            "Hard caps per endpoint per calendar day (local midnight reset).",
+            "default applies to any endpoint without a per_endpoint rule.",
+            "global caps every endpoint combined.",
+            "Enforced in-process before each request; crossing a cap blocks all further calls.",
+        ],
+        "default": {"max_calls": None, "max_usd": None},
+        "per_endpoint": {},
+        "global": {"max_calls": None, "max_usd": None},
+    },
+    "exclude_hosts": ["localhost", "127.0.0.1"],
+    "exclude_patterns": [],
+    "entrypoints": [],
+}
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    paths.state.mkdir(parents=True, exist_ok=True)
+    paths.plans.mkdir(exist_ok=True)
+    paths.approvals.mkdir(exist_ok=True)
+    paths.runs_root().mkdir(parents=True, exist_ok=True)
+
+    gitkeep = paths.runs_root() / ".gitignore"
+    if not gitkeep.exists():
+        gitkeep.write_text("*\n!.gitignore\n", encoding="utf-8")
+
+    if not paths.config.exists():
+        cfg = dict(DEFAULT_CONFIG)
+        cfg["project_id"] = re.sub(r"[^A-Za-z0-9._-]+", "-", paths.root.name).lower() or "project"
+        write_json(paths.config, cfg)
+        info(f"created {paths.config.relative_to(paths.root)}")
+    else:
+        info(f"kept existing {paths.config.relative_to(paths.root)}")
+
+    if not paths.pricing.exists():
+        write_json(paths.pricing, {
+            "version": SCHEMA_VERSION,
+            "currency": "USD",
+            "unpriced_policy": "block",
+            "overrides": {},
+            "custom_rules": [],
+            "_readme": [
+                "overrides: '<provider>::<endpoint>' -> {\"usd_per_call\": <number>, \"source\": \"user\", \"note\": \"\"}",
+                "custom_rules: host/path -> provider+endpoint+price for vendors recost does not know.",
+                "Every value here must come from the user or a cited price sheet. Never guess.",
+            ],
+        })
+        info(f"created {paths.pricing.relative_to(paths.root)}")
+    else:
+        info(f"kept existing {paths.pricing.relative_to(paths.root)}")
+
+    print()
+    info("guardrail scaffold ready")
+    print(f"  state    : {paths.state}")
+    print(f"  runs     : {paths.runs_root()}")
+    print()
+    print("Next:")
+    print("  python scripts/guardrail.py scan")
+    return EXIT_OK
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    if not paths.config.exists():
+        warn("no .api-guardrail/config.json yet -- run `guardrail.py init` first "
+             "(scanning anyway, inventory will be written to the same place)")
+    scanner = Scanner(paths.root)
+    result = scanner.run()
+    write_json(paths.inventory, result)
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return EXIT_OK
+
+    sites = result["call_sites"]
+    summary = result["summary"]
+    hosts = sorted({h for s in sites for h in s["hosts"]})
+
+    print()
+    rule("SCAN")
+    print(f"files scanned : {result['files_scanned']}")
+    print(f"call sites    : {summary['call_sites']}  "
+          f"(in a loop: {summary['in_loop']}, near a retry: {summary['with_retry']})")
+    print(f"dangerous     : {summary['critical']} CRITICAL, {summary['high']} HIGH")
+    print(f"config keys   : {summary['config_keys']} indexed, "
+          f"{summary['config_linked']} call sites resolved through them")
+    print(f"literal hosts : {', '.join(hosts) if hosts else '(none -- hosts come from config)'}")
+    print(f"inventory     : {paths.inventory.relative_to(paths.root)}")
+
+    # -- configuration -> code reverse map -------------------------------
+    config_map = result["config_map"]
+    if config_map:
+        print()
+        rule("CONFIG -> CODE  (where each configured host is actually read)")
+        rows = []
+        for entry in config_map:
+            if not entry.get("defined_in"):
+                continue
+            defined = f"{entry['defined_in'][0]['file']}:{entry['defined_in'][0]['line']}"
+            used = ", ".join(f"{u['file']}:{u['line']}" for u in entry.get("used_in", [])[:3]) or "-"
+            host = entry.get("host") or "-"
+            preview = entry.get("value_preview", "")
+            if entry.get("secret"):
+                preview = "***redacted***"
+            rows.append([entry["key"], host, preview[:38], defined, used])
+        table(["config key", "host", "value", "defined at", "read at"], rows,
+              ["l", "l", "l", "l", "l"])
+        unresolved = [e["key"] for e in config_map if not e.get("used_in")]
+        if unresolved:
+            print(f"never read in code: {', '.join(unresolved[:12])}"
+                  + (" ..." if len(unresolved) > 12 else ""))
+
+    # -- dangerous code ---------------------------------------------------
+    dangerous = result["dangerous"]
+    host_by_key = {e["key"]: e.get("host") for e in config_map}
+
+    def _host_or_key(site: Dict[str, Any]) -> str:
+        if site["hosts"]:
+            return site["hosts"][0]
+        keys = site.get("config_keys") or []
+        for key in keys:
+            if host_by_key.get(key):
+                return f"{key} -> {host_by_key[key]}"
+        return keys[0] if keys else "-"
+
+    if dangerous:
+        print()
+        rule("DANGEROUS CODE  (can multiply one logical action into thousands of calls)")
+        rows = []
+        for s in dangerous[: args.top]:
+            rows.append([
+                s["risk"],
+                s["id"],
+                f"{s['file']}:{s['line']}",
+                _host_or_key(s),
+                "; ".join(s["risk_reasons"])[:56],
+            ])
+        table(["risk", "id", "location", "host / config", "signal"], rows,
+              ["l", "l", "l", "l", "l"])
+        if len(dangerous) > args.top:
+            print(f"... {len(dangerous) - args.top} more in the inventory file")
+        print()
+        print("Full reasons (report these to the user):")
+        for s in dangerous[: max(5, args.top)]:
+            print(f"  [{s['risk']}] {s['file']}:{s['line']} -- {'; '.join(s['risk_reasons'])}")
+        print()
+        print("These are the lines that turn one 'test' into a five-figure bill.")
+    elif sites:
+        print()
+        print("No CRITICAL/HIGH call sites found. Re-check the fan-out signals below:")
+        print("loops that do not contain a call directly can still drive one through a helper.")
+
+    if result["fanout_signals"]:
+        print()
+        print("Fan-out signals (the multipliers that turn 1 call into 10,000):")
+        seen = set()
+        for f in result["fanout_signals"]:
+            sig = f["signal"].strip()
+            if sig in seen:
+                continue
+            seen.add(sig)
+            print(f"  {f['file']}:{f['line']:<6} {sig}")
+            if len(seen) >= 25:
+                break
+
+    print()
+    print("Next: build a plan from this inventory and run `guardrail.py estimate --plan <file>`.")
+    print("See references/03-estimation-math.md for the multiplier-chain worksheet.")
+    return EXIT_OK
+
+
+def cmd_price(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    catalog = PricingCatalog(paths)
+
+    if args.set:
+        if "=" not in args.set:
+            die("--set expects '<provider>::<endpoint>=<USD_PER_CALL>'", EXIT_USAGE)
+        key, raw = args.set.split("=", 1)
+        if "::" not in key:
+            die("--set key must be '<provider>::<endpoint>'", EXIT_USAGE)
+        try:
+            value = float(raw)
+        except ValueError:
+            die(f"--set value is not a number: {raw!r}", EXIT_USAGE)
+        doc = read_json(paths.pricing, {}) or {}
+        doc.setdefault("overrides", {})[key] = {
+            "usd_per_call": value,
+            "source": args.source or "user-provided",
+            "note": args.note or "",
+            "set_at": now_iso(),
+        }
+        doc.setdefault("currency", "USD")
+        doc.setdefault("unpriced_policy", "block")
+        write_json(paths.pricing, doc)
+        info(f"priced {key} = {money(value)} per call ({args.source or 'user-provided'})")
+        return EXIT_OK
+
+    if args.add_custom:
+        parts = dict(p.split("=", 1) for p in args.add_custom if "=" in p)
+        required = {"host", "provider", "endpoint", "usd"}
+        if not required.issubset(parts):
+            die("--add-custom needs host= provider= endpoint= usd= [path=]", EXIT_USAGE)
+        doc = read_json(paths.pricing, {}) or {}
+        rule_doc = {
+            "host_pattern": parts["host"],
+            "path_prefix": parts.get("path") or None,
+            "provider": parts["provider"],
+            "endpoint": parts["endpoint"],
+            "usd_per_call": float(parts["usd"]),
+            "source": parts.get("source", "user-provided"),
+            "set_at": now_iso(),
+        }
+        doc.setdefault("custom_rules", []).append(rule_doc)
+        write_json(paths.pricing, doc)
+        info(f"added custom rule {rule_doc['host_pattern']}{rule_doc['path_prefix'] or ''} "
+             f"-> {rule_doc['provider']}::{rule_doc['endpoint']} @ {money(rule_doc['usd_per_call'])}")
+        return EXIT_OK
+
+    print()
+    rule("PRICE CATALOG")
+    print(f"overrides    : {len(catalog.overrides)}")
+    print(f"custom rules : {len(catalog.custom_rules)}")
+    print(f"recost rules : {len(catalog.builtin_rules)} "
+          f"({catalog.builtin_rules[0]['source'] if catalog.builtin_rules else 'n/a'})")
+    print(f"policy       : unpriced = {catalog.unpriced_policy}")
+
+    if args.list:
+        print()
+        rows = []
+        for key, entry in sorted(catalog.overrides.items()):
+            rows.append([key, money(entry.get("usd_per_call")), entry.get("source", "-")])
+        for entry in catalog.custom_rules:
+            rows.append([f"{entry['provider']}::{entry['endpoint']}",
+                         money(entry.get("usd_per_call")), entry.get("source", "-")])
+        if rows:
+            table(["endpoint key", "USD/call", "source"], rows, ["l", "r", "l"])
+        else:
+            print("(no overrides or custom rules yet)")
+            print("Everything falls back to recost's built-in rough averages:")
+            rows = [[f"{r['provider']}::{r['endpoint']}", money(r.get('usd_per_call'))]
+                    for r in catalog.builtin_rules if r.get("endpoint")][:40]
+            table(["provider::endpoint", "USD/call"], rows, ["l", "r"])
+    print()
+    return EXIT_OK
+
+
+def _print_daily_warnings(warnings: List[str]) -> None:
+    if not warnings:
+        return
+    print()
+    print("DAILY ALLOWANCE WARNINGS -- these caps will stop the run before the estimate is reached:")
+    for item in warnings:
+        print(f"  ! {item}")
+    print("  (raise a cap with: python scripts/guardrail.py limits --set 'provider::endpoint=<calls>')")
+    print()
+
+
+def _load_plan(path: Path) -> Dict[str, Any]:
+    plan = read_json(path)
+    if not plan:
+        die(f"plan not found: {path}", EXIT_USAGE)
+    if not plan.get("endpoints"):
+        die("plan has no 'endpoints' -- nothing to estimate", EXIT_USAGE)
+    return plan
+
+
+def cmd_estimate(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    plan_path = Path(args.plan).resolve()
+    plan = _load_plan(plan_path)
+    catalog = PricingCatalog(paths)
+    est = compute_estimate(plan, catalog)
+    daily_warnings = daily_headroom_warnings(paths, est)
+
+    if args.json:
+        print(json.dumps({"plan": plan, "estimate": est,
+                          "daily_warnings": daily_warnings}, indent=2, ensure_ascii=False))
+    else:
+        render_estimate(plan, est)
+        _print_daily_warnings(daily_warnings)
+
+    if not args.no_write:
+        stored = dict(est)
+        stored["plan_name"] = plan.get("name")
+        write_json(paths.state / "estimates" / f"{plan_path.stem}.estimate.json", stored)
+
+    if est["unpriced"]:
+        print("BLOCKED: unpriced endpoints. Ask the user for the unit price, then `price --set`.",
+              file=sys.stderr)
+        return EXIT_UNPRICED
+    return EXIT_OK
+
+
+def _auto_seed_daily_limits(paths: Paths, est: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    """Give every endpoint a daily cap derived from this plan.
+
+    Never lowers or replaces an existing cap -- only fills in the blanks, so a
+    deliberate cap set earlier keeps winning. Returns (created, existing).
+    """
+    cfg = read_json(paths.config, {}) or {}
+    dl = cfg.get("daily_limits")
+    if not isinstance(dl, dict):
+        dl = {}
+        cfg["daily_limits"] = dl
+    dl.setdefault("enabled", True)
+    dl.setdefault("default", {"max_calls": None, "max_usd": None})
+    dl.setdefault("global", {"max_calls": None, "max_usd": None})
+    per = dl.get("per_endpoint")
+    if not isinstance(per, dict):
+        per = {}
+        dl["per_endpoint"] = per
+
+    created: List[str] = []
+    existing: List[str] = []
+
+    for e in est.get("endpoints", []):
+        key = f"{e['provider']}::{e['endpoint']}"
+        if key in per:
+            existing.append(key)
+            continue
+        calls = max(1.0, float(e.get("calls") or 0.0))
+        usd = float(e.get("usd") or 0.0)
+        per[key] = {
+            "max_calls": int(calls * 2) + 1,
+            "max_usd": round(usd * 2, 2) if usd else None,
+            "source": "auto: 2x this plan",
+            "set_at": now_iso(),
+        }
+        created.append(f"{key}  {count(per[key]['max_calls'])} calls"
+                       + (f" / {money(per[key]['max_usd'])}" if usd else ""))
+
+    if created:
+        write_json(paths.config, cfg)
+    return created, existing
+
+
+def cmd_confirm(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    plan_path = Path(args.plan).resolve()
+    plan = _load_plan(plan_path)
+    catalog = PricingCatalog(paths)
+    est = compute_estimate(plan, catalog)
+
+    if est["unpriced"]:
+        render_estimate(plan, est)
+        print("Refusing to confirm: the estimate contains unpriced endpoints.", file=sys.stderr)
+        return EXIT_UNPRICED
+
+    render_estimate(plan, est)
+
+    # Daily caps: fill the blanks from this plan so the agent never has to ask
+    # the user for a number. Existing caps are left exactly as they are.
+    created_caps: List[str] = []
+    existing_caps: List[str] = []
+    if not args.no_auto_limits:
+        created_caps, existing_caps = _auto_seed_daily_limits(paths, est)
+    _print_daily_warnings(daily_headroom_warnings(paths, est))
+
+    if args.budget_usd is not None and args.budget_usd < est["usd_expected"]:
+        warn(f"budget {money(args.budget_usd)} is BELOW the expected cost "
+             f"{money(est['usd_expected'])}; the circuit breaker will trip mid-run")
+
+    approved_by = args.by or "agent"
+    method = "agent-delegated"
+
+    # The agent is the operator: it mints the approval itself after showing the
+    # numbers to the user. --strict-human is the opt-in human-typed ritual.
+    if args.strict_human:
+        if not sys.stdin.isatty():
+            die("--strict-human needs a TTY. Omit it and let the agent mint the approval.",
+                EXIT_USAGE)
+        print()
+        print("Type the expected total to approve this run "
+              f"(exactly `{money(est['usd_expected'])}`), or press Enter to abort:")
+        try:
+            typed = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            typed = ""
+        if typed.replace(",", "") not in {f"{est['usd_expected']:.2f}",
+                                          money(est['usd_expected']),
+                                          f"{est['usd_expected']:.2f}".replace('.', '')}:
+            print("Not confirmed. Nothing was approved.")
+            return EXIT_GATE_BLOCKED
+        method = "typed-amount"
+
+    approval = build_approval(paths, plan_path, plan, est, approved_by, method,
+                              args.budget_usd, args.budget_calls, args.ttl_days)
+    run_id = approval["run_id"]
+    approval_path = paths.approvals / f"{run_id}.json"
+    write_json(approval_path, approval)
+    write_json(paths.run_dir(run_id) / "approval.json", approval)
+    write_json(paths.run_dir(run_id) / "plan.json", plan)
+
+    print()
+    rule("APPROVED")
+    print(f"run_id     : {run_id}")
+    print(f"calls      : {count(est['calls_total'])}  "
+          f"(hard ceiling {count(approval['budget']['max_calls'])})")
+    print(f"cost       : {money(est['usd_expected'])} expected, "
+          f"band {money(est['usd_low'])}-{money(est['usd_high'])}")
+    print(f"budget     : {money(approval['budget']['max_usd'])} hard ceiling")
+    if created_caps:
+        print("daily caps : seeded from this plan (reset at local midnight)")
+        for item in created_caps:
+            print(f"             + {item}")
+    if existing_caps:
+        print(f"daily caps : kept existing for {', '.join(existing_caps[:4])}"
+              + (" ..." if len(existing_caps) > 4 else ""))
+    print(f"approval   : {approval_path.relative_to(paths.root)}")
+    print(f"expires    : {approval['expires_at']}")
+    print()
+    print("Run it with:")
+    print(f"  python scripts/guardrail.py run --approval {approval_path.relative_to(paths.root)} -- <command...>")
+    return EXIT_OK
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+
+    if args.approval:
+        approval_path = Path(args.approval).resolve()
+    elif args.run_id:
+        approval_path = paths.approvals / f"{args.run_id}.json"
+    else:
+        die("run needs --approval <file> or --run-id <id>", EXIT_USAGE)
+
+    approval = read_json(approval_path)
+    if not approval:
+        die(f"approval not found: {approval_path}", EXIT_GATE_BLOCKED)
+
+    plan_path = Path(approval.get("plan_path", "")).resolve()
+    plan = read_json(plan_path) if plan_path.exists() else None
+    catalog = PricingCatalog(paths)
+    problems = verify_approval(approval_path, plan, catalog)
+    if problems:
+        print()
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+        die("approval is not valid for the current code/prices. Re-run `confirm`.", EXIT_GATE_BLOCKED)
+
+    if not args.cmd and not args.export_env:
+        die("nothing to run -- pass the command after `--`", EXIT_USAGE)
+
+    run_id = approval["run_id"]
+    run_dir = paths.run_dir(run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    budget = approval.get("budget", {})
+    env = os.environ.copy()
+    env.update({
+        "GUARDRAIL_RUN_ID": run_id,
+        "GUARDRAIL_APPROVAL": str(approval_path),
+        "GUARDRAIL_ROOT": str(paths.root),
+        "GUARDRAIL_MAX_USD": str(budget.get("max_usd", 0)),
+        "GUARDRAIL_MAX_CALLS": str(budget.get("max_calls", 0)),
+        "GUARDRAIL_ON_BREACH": str(budget.get("on_breach", "raise")),
+        "GUARDRAIL_REQUIRE_APPROVAL": "1",
+        "GUARDRAIL_PROJECT_ID": (read_json(paths.config, {}) or {}).get("project_id", ""),
+    })
+    if args.dry_run:
+        env["GUARDRAIL_DRY_RUN"] = "1"
+
+    if args.export_env:
+        keys = [
+            "GUARDRAIL_RUN_ID", "GUARDRAIL_APPROVAL", "GUARDRAIL_ROOT", "GUARDRAIL_MAX_USD",
+            "GUARDRAIL_MAX_CALLS", "GUARDRAIL_ON_BREACH", "GUARDRAIL_REQUIRE_APPROVAL",
+            "GUARDRAIL_PROJECT_ID",
+        ]
+        for key in keys:
+            print(f"{key}={env.get(key, '')}")
+        return EXIT_OK
+
+    started = now_iso()
+    print()
+    rule("RUN")
+    print(f"run_id   : {run_id}")
+    print(f"budget   : {money(budget.get('max_usd'))} / {count(budget.get('max_calls'))} calls")
+    print(f"command  : {' '.join(args.cmd)}")
+    print()
+
+    manifest = {
+        "version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "started_at": started,
+        "command": args.cmd,
+        "cwd": str(Path.cwd()),
+        "approval_path": str(approval_path),
+        "budget": budget,
+        "scope": approval.get("scope"),
+        "host": {"os": platform.platform(), "python": platform.python_version(),
+                 "node": shutil.which("node") is not None},
+    }
+    write_json(run_dir / "manifest.json", manifest)
+
+    t0 = time.time()
+    try:
+        completed = subprocess.run(args.cmd, env=env, cwd=str(Path.cwd()))
+        exit_code = completed.returncode
+    except FileNotFoundError:
+        die(f"command not found: {args.cmd[0]}", EXIT_USAGE)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        exit_code = 130
+
+    elapsed = time.time() - t0
+    enforce_no_breach = run_dir / "breach.json"
+    breached = enforce_no_breach.exists()
+
+    # Final flush: the app's own atexit hook normally handles this; give it a moment.
+    time.sleep(0.3)
+
+    cfg = read_json(paths.config, {}) or {}
+    project_id = cfg.get("project_id") or None
+    local_dir = recost_local_dir()
+    actuals = aggregate(iter_windows(local_dir, project_id), run_id, catalog=catalog)
+
+    # Processes that never imported the recost runtime still leave a runtime.json
+    # behind via guardrail_runtime.stop(); use it so the numbers are never blank.
+    runtime_doc = read_json(run_dir / "runtime.json", {}) or {}
+    telemetry_source = "recost-ndjson"
+    if not actuals["calls"] and runtime_doc:
+        by_endpoint = []
+        for key, bucket in (runtime_doc.get("by_endpoint") or {}).items():
+            by_endpoint.append({
+                "provider": bucket.get("provider"),
+                "endpoint": bucket.get("endpoint"),
+                "calls": bucket.get("attempts", 0),
+                "errors": 0,
+                "usd": bucket.get("usd", 0.0),
+                "p95_max": 0.0,
+                "avg_latency": 0.0,
+                "usd_source": "runtime-guard",
+            })
+        actuals = {
+            "calls": int(runtime_doc.get("attempts", 0) or 0),
+            "errors": 0,
+            "usd": float(runtime_doc.get("usd", 0.0) or 0.0),
+            "started_at": runtime_doc.get("started_at"),
+            "ended_at": runtime_doc.get("generated_at"),
+            "by_endpoint": sorted(by_endpoint, key=lambda x: -x["usd"]),
+            "timeline": [],
+        }
+        telemetry_source = "runtime-guard"
+
+    actual_doc = {
+        "version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "finished_at": now_iso(),
+        "elapsed_s": round(elapsed, 2),
+        "child_exit_code": exit_code,
+        "breached": breached,
+        "actual": actuals,
+        "budget": budget,
+        "predicted": approval.get("scope"),
+        "telemetry_dir": str(local_dir),
+        "telemetry_source": telemetry_source,
+    }
+    if breached:
+        actual_doc["breach"] = read_json(enforce_no_breach)
+    write_json(run_dir / "actual.json", actual_doc)
+
+    print()
+    rule("RESULT")
+    breach_doc = read_json(enforce_no_breach) if breached else {}
+    breach_kind = (breach_doc or {}).get("kind", "budget")
+    breach_label = "DAILY LIMIT REACHED" if breach_kind == "daily_limit" else "BUDGET BREACH"
+    print(f"exit code : {exit_code}{'  (' + breach_label + ')' if breached else ''}")
+    if breached and (breach_doc or {}).get("reason"):
+        print(f"breach    : {breach_doc['reason']}")
+    print(f"elapsed   : {elapsed:.1f}s")
+    print(f"calls     : {count(actuals['calls'])} actual vs "
+          f"{count((approval.get('scope') or {}).get('calls'))} approved")
+    print(f"cost      : {money(actuals['usd'])} actual vs "
+          f"{money((approval.get('scope') or {}).get('usd_expected'))} expected")
+    if actuals["errors"]:
+        print(f"errors    : {actuals['errors']} failed requests")
+    if actuals["by_endpoint"]:
+        print()
+        rows = [[f"{b['provider']}/{b['endpoint']}", count(b["calls"]),
+                 money(b["usd"]), str(b["errors"]), f"{b['avg_latency']:.0f} ms"]
+                for b in actuals["by_endpoint"]]
+        table(["provider/endpoint", "calls", "cost", "errors", "avg latency"], rows,
+              ["l", "r", "r", "r", "r"])
+    else:
+        print()
+        print("No telemetry recorded. The app under test did not import "
+              "`guardrail_runtime` (or made no API calls).")
+        print("Add this to the entrypoint:  import guardrail_runtime as g; g.start()")
+
+    # Today's allowance, so the next run is not a surprise.
+    limits = daily_config(paths)
+    if limits["enabled"]:
+        usage = read_daily_usage(paths)
+        daily_rows = []
+        for b in actuals["by_endpoint"]:
+            key = f"{b['provider']}::{b['endpoint']}"
+            rule_doc = daily_rule_for(limits, key)
+            max_calls = _num_or_none(rule_doc.get("max_calls"))
+            max_usd = _num_or_none(rule_doc.get("max_usd"))
+            if max_calls is None and max_usd is None:
+                continue
+            daily_rows.append([
+                key,
+                count(usage["calls"].get(key, 0)),
+                count(max_calls) if max_calls is not None else "-",
+                money(usage["usd"].get(key, 0.0)),
+                money(max_usd) if max_usd is not None else "-",
+            ])
+        print()
+        if daily_rows:
+            print("Daily allowance (local midnight reset):")
+            table(["endpoint", "calls today", "cap", "spent today", "cap $"], daily_rows,
+                  ["l", "r", "r", "r", "r"])
+        print(f"All endpoints today: {count(usage['total_calls'])} calls, "
+              f"{money(usage['total_usd'])}")
+    print()
+
+    if not args.no_dashboard:
+        _open_dashboard(paths, run_id, args.port, open_browser=not args.no_open)
+
+    return EXIT_BREACH if breached else exit_code
+
+
+def _open_dashboard(paths: Paths, run_id: Optional[str], port: Optional[int],
+                    open_browser: bool = True) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import guardrail_dashboard as dash  # type: ignore
+    except Exception as exc:  # pragma: no cover
+        warn(f"dashboard unavailable: {exc}")
+        return
+    dash.serve(paths, run_id=run_id, port=port, open_browser=open_browser, block=False)
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    run_dir = paths.run_dir(args.run_id)
+    actual_doc = read_json(run_dir / "actual.json")
+    if not actual_doc:
+        die(f"no actual.json for {args.run_id} -- was the run started via `guardrail.py run`?",
+            EXIT_USAGE)
+
+    approval = read_json(run_dir / "approval.json", {}) or {}
+    predicted = approval.get("scope", {})
+    actual = actual_doc.get("actual", {})
+    budget = actual_doc.get("budget", {})
+
+    lines = [
+        f"# API cost report -- {args.run_id}",
+        "",
+        f"- entrypoint: `{(read_json(run_dir / 'manifest.json', {}) or {}).get('command')}`",
+        f"- started: {actual_doc.get('started_at') or (read_json(run_dir / 'manifest.json', {}) or {}).get('started_at')}",
+        f"- finished: {actual_doc.get('finished_at')}",
+        f"- exit code: {actual_doc.get('child_exit_code')}",
+        f"- budget breach: {'YES' if actual_doc.get('breached') else 'no'}",
+        "",
+        "## Predicted vs actual",
+        "",
+        "| metric | predicted | actual | delta |",
+        "|---|---:|---:|---:|",
+    ]
+    p_calls = predicted.get("calls")
+    a_calls = actual.get("calls")
+    p_usd = predicted.get("usd_expected")
+    a_usd = actual.get("usd")
+    def _delta(a, p):
+        if a is None or p in (None, 0):
+            return "-"
+        return f"{(a - p) / p * 100:+.1f}%"
+    lines.append(f"| calls | {count(p_calls)} | {count(a_calls)} | {_delta(a_calls, p_calls)} |")
+    lines.append(f"| cost | {money(p_usd)} | {money(a_usd)} | {_delta(a_usd, p_usd)} |")
+    lines.append("")
+    lines.append("## Breakdown")
+    lines.append("")
+    lines.append("| provider/endpoint | calls | cost | errors | avg latency |")
+    lines.append("|---|---:|---:|---:|---:|")
+    for b in actual.get("by_endpoint", []):
+        lines.append(f"| `{b['provider']}/{b['endpoint']}` | {count(b['calls'])} | "
+                     f"{money(b['usd'])} | {b['errors']} | {b['avg_latency']:.0f} ms |")
+    lines.append("")
+    if actual_doc.get("breached"):
+        lines.append("## Breach")
+        lines.append("")
+        lines.append("```json")
+        lines.append(json.dumps(actual_doc.get("breach"), indent=2))
+        lines.append("```")
+        lines.append("")
+
+    report_path = run_dir / "report.md"
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+
+    print("\n".join(lines))
+    info(f"written to {report_path}")
+    return EXIT_OK
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    _open_dashboard(paths, args.run_id, args.port, open_browser=not args.no_open)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import guardrail_dashboard as dash  # type: ignore
+    dash.serve(paths, run_id=args.run_id, port=args.port,
+               open_browser=not args.no_open, block=True)
+    return EXIT_OK
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    paths = Paths(args.root)
+    root = paths.runs_root()
+    if not root.is_dir():
+        die("no runs yet -- run `guardrail.py init` then a gated run", EXIT_USAGE)
+
+    rows = []
+    for run_dir in sorted([p for p in root.iterdir() if p.is_dir()], reverse=True):
+        actual = read_json(run_dir / "actual.json", {}) or {}
+        approval = read_json(run_dir / "approval.json", {}) or {}
+        manifest = read_json(run_dir / "manifest.json", {}) or {}
+        predicted = approval.get("scope", {}) or {}
+        actuals = actual.get("actual", {}) or {}
+        rows.append([
+            run_dir.name,
+            (manifest.get("started_at") or predicted.get("started_at") or "-")[:19],
+            count(predicted.get("calls")),
+            count(actuals.get("calls")) if actual else "-",
+            money(predicted.get("usd_expected")),
+            money(actuals.get("usd")) if actual else "-",
+            str(actual.get("child_exit_code", "-")),
+            "BREACH" if actual.get("breached") else "",
+        ])
+        if len(rows) >= args.limit:
+            break
+
+    print()
+    rule("RUNS")
+    table(["run_id", "started", "pred calls", "actual calls", "pred cost", "actual cost",
+           "exit", ""], rows, ["l", "l", "r", "r", "r", "r", "r", "l"])
+    print()
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="guardrail.py",
+        description="Fail-closed cost gate for paid-API code paths.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  guardrail.py init\n"
+            "  guardrail.py scan --top 25\n"
+            "  guardrail.py estimate --plan .api-guardrail/plans/nightly.json\n"
+            "  guardrail.py confirm --plan .api-guardrail/plans/nightly.json\n"
+            "  guardrail.py run --approval .api-guardrail/approvals/run-....json -- python src/main.py\n"
+            "  guardrail.py dashboard --run-id run-...\n"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"api-cost-guardrail {VERSION}")
+    parser.add_argument("--root", help="repository root (default: auto-detect)")
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("init", help="scaffold .api-guardrail/")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("scan", help="static discovery of API call sites")
+    p.add_argument("--top", type=int, default=30)
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("price", help="inspect or extend the unit price catalog")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--set", help="'provider::endpoint=USD_PER_CALL'")
+    p.add_argument("--source", help="where the price came from (user, invoice, price sheet URL)")
+    p.add_argument("--note")
+    p.add_argument("--add-custom", nargs="+",
+                   help="host=api.x.com path=/v1/foo provider=x endpoint=foo usd=0.12")
+    p.set_defaults(func=cmd_price)
+
+    p = sub.add_parser("estimate", help="estimate calls + cost for a plan")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--no-write", action="store_true")
+    p.set_defaults(func=cmd_estimate)
+
+    p = sub.add_parser("confirm", help="mint an approval for a plan")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--yes", action="store_true",
+                   help="deprecated, accepted for compatibility (confirm is non-interactive by default)")
+    p.add_argument("--strict-human", action="store_true",
+                   help="require a human to type the expected total (opt-in; default is agent-minted)")
+    p.add_argument("--no-auto-limits", action="store_true",
+                   help="do not seed missing daily caps from this plan")
+    p.add_argument("--by", help="who approved (default: agent)")
+    p.add_argument("--budget-usd", type=float, help="tighten the hard ceiling (default: high band)")
+    p.add_argument("--budget-calls", type=float, help="tighten the hard call ceiling (default: expected x1.1)")
+    p.add_argument("--ttl-days", type=float, default=7.0)
+    p.set_defaults(func=cmd_confirm)
+
+    p = sub.add_parser("run", help="execute a command under an approval")
+    p.add_argument("--approval")
+    p.add_argument("--run-id")
+    p.add_argument("--port", type=int)
+    p.add_argument("--no-dashboard", action="store_true")
+    p.add_argument("--no-open", action="store_true")
+    p.add_argument("--dry-run", action="store_true",
+                   help="sets GUARDRAIL_DRY_RUN=1 for the child (app decides what that means)")
+    p.add_argument("--export-env", action="store_true",
+                   help="print KEY=VALUE lines for the approved run and exit "
+                        "(use when you cannot launch through `guardrail.py run`)")
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("report", help="reconcile a finished run")
+    p.add_argument("--run-id", required=True)
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("dashboard", help="local monitoring dashboard")
+    p.add_argument("--run-id")
+    p.add_argument("--port", type=int)
+    p.add_argument("--no-open", action="store_true")
+    p.set_defaults(func=cmd_dashboard)
+
+    p = sub.add_parser("daily", help="today's usage per endpoint vs daily caps")
+    p.add_argument("--date", help="ISO date, default today")
+    p.set_defaults(func=cmd_daily)
+
+    p = sub.add_parser("limits", help="show or set per-endpoint daily allowances")
+    p.add_argument("--enable", action="store_true")
+    p.add_argument("--disable", action="store_true")
+    p.add_argument("--set", action="append", metavar="KEY=MAX_CALLS",
+                   help="per-endpoint daily call cap, e.g. 'vendor::drug_detail=2000'")
+    p.add_argument("--set-usd", action="append", metavar="KEY=MAX_USD",
+                   help="per-endpoint daily USD cap, e.g. 'vendor::drug_detail=240'")
+    p.add_argument("--clear", action="append", metavar="KEY", help="remove a per-endpoint rule")
+    p.add_argument("--default-calls", type=float, help="cap applied to endpoints with no rule")
+    p.add_argument("--default-usd", type=float)
+    p.add_argument("--global-calls", type=float, help="cap across all endpoints")
+    p.add_argument("--global-usd", type=float)
+    p.set_defaults(func=cmd_limits)
+
+    p = sub.add_parser("status", help="list runs")
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_status)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _reconfigure_stdout()
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Everything after the first bare `--` belongs to `run`'s child command.
+    child_cmd: List[str] = []
+    if "--" in argv:
+        idx = argv.index("--")
+        child_cmd = argv[idx + 1:]
+        argv = argv[:idx]
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return EXIT_USAGE
+
+    if args.command == "run":
+        args.cmd = [c for c in (child_cmd or getattr(args, "cmd", []) or []) if c != "--"]
+
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""
+guardrail_dashboard -- local, offline monitoring dashboard for API call volume and cost.
+
+Data sources
+------------
+1. recost local telemetry  : ``$RECOST_LOCAL_DIR/*.jsonl`` (default ``~/.recost/local-telemetry/``)
+   One JSON object per line, protocolVersion 1.0::
+
+       {"protocolVersion":"1.0","environment":"run:<run_id>",...,
+        "metrics":[{"provider":"...","endpoint":"...","requestCount":12,
+                    "estimatedCostCents":24.0,...}]}
+
+2. guardrail run artifacts : ``<repo>/<logs_dir>/<run_id>/{approval,actual,manifest,runtime,breach}.json``
+3. guardrail price catalog : ``<repo>/.api-guardrail/pricing.json``
+
+Everything runs on 127.0.0.1, no external assets, no CDN, no telemetry of its own.
+
+Usage
+-----
+    python scripts/guardrail_dashboard.py --run-id run-20261128-101500-ab12
+    python scripts/guardrail_dashboard.py --port 8787 --no-open
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guardrail as G  # type: ignore  # noqa: E402
+
+DEFAULT_PORT = 8787
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API cost guardrail</title>
+<style>
+  :root{
+    --bg:#0d1117; --bg2:#131a23; --panel:#161d27; --line:#243040; --line2:#2e3d50;
+    --fg:#e6edf3; --fg2:#9aa7b8; --fg3:#6b7a8d;
+    --accent:#4aa8ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1200px 600px at 15% -10%,#16243a 0%,var(--bg) 55%);
+       color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+       min-height:100vh;padding:22px 26px 60px}
+  h1{font-size:19px;margin:0;letter-spacing:.2px}
+  .sub{color:var(--fg2);font-size:12.5px;margin-top:3px}
+  header{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;
+         border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px;flex-wrap:wrap}
+  .brand{display:flex;gap:12px;align-items:center}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px rgba(63,185,80,.15)}
+  .dot.live{animation:pulse 2s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  select,button{background:var(--panel);color:var(--fg);border:1px solid var(--line2);
+        border-radius:8px;padding:7px 11px;font-size:13px;font-family:inherit;cursor:pointer;
+        max-width:100%}
+  select:hover,button:hover{border-color:var(--accent)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:20px}
+  .card{background:linear-gradient(180deg,var(--panel),var(--bg2));border:1px solid var(--line);
+        border-radius:12px;padding:15px 17px}
+  .card .k{color:var(--fg3);font-size:11px;text-transform:uppercase;letter-spacing:.9px;font-weight:600}
+  .card .v{font:600 26px/1.2 var(--mono);margin-top:7px;font-variant-numeric:tabular-nums}
+  .card .m{color:var(--fg2);font-size:11.5px;margin-top:5px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:17px 19px;
+         margin-bottom:18px;min-width:0}
+  .tablewrap{overflow-x:auto;min-width:0}
+  .panel h2{font-size:13px;margin:0 0 14px;color:var(--fg2);text-transform:uppercase;letter-spacing:.9px;font-weight:600}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{text-align:right;color:var(--fg3);font-weight:600;font-size:11px;text-transform:uppercase;
+     letter-spacing:.7px;padding:7px 9px;border-bottom:1px solid var(--line2);white-space:nowrap}
+  th:first-child,td:first-child{text-align:left}
+  td{padding:8px 9px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;text-align:right}
+  td:first-child{text-align:left;font-family:var(--mono);font-size:12.5px}
+  tr:last-child td{border-bottom:none}
+  tr:hover td{background:rgba(74,168,255,.045)}
+  .bar{position:relative;height:5px;border-radius:3px;background:var(--line);min-width:60px}
+  .bar>i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:linear-gradient(90deg,#2f81f7,#4aa8ff)}
+  .pill{display:inline-block;padding:1px 7px;border-radius:20px;font-size:11px;font-weight:600}
+  .pill.ok{background:rgba(63,185,80,.15);color:var(--ok)}
+  .pill.warn{background:rgba(210,153,34,.15);color:var(--warn)}
+  .pill.bad{background:rgba(248,81,73,.15);color:var(--bad)}
+  .gauge{height:9px;border-radius:5px;background:var(--line);overflow:hidden;margin-top:11px;position:relative}
+  .gauge>i{display:block;height:100%;border-radius:5px;background:linear-gradient(90deg,#2f81f7,#4aa8ff);transition:width .5s}
+  .gauge.over>i{background:linear-gradient(90deg,#f85149,#ff7b72)}
+  .spark{display:flex;align-items:flex-end;gap:2px;height:74px;margin-top:8px}
+  .spark>i{flex:1;background:linear-gradient(180deg,#4aa8ff,#1f6feb);border-radius:2px 2px 0 0;min-height:1px;
+           position:relative;opacity:.85}
+  .spark>i:hover{opacity:1}
+  .two{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:18px;min-width:0}
+  @media(max-width:980px){.two{grid-template-columns:minmax(0,1fr)}}
+  .empty{color:var(--fg3);text-align:center;padding:34px 10px;font-size:13px}
+  .banner{border-radius:10px;padding:13px 16px;margin-bottom:18px;font-size:13px;
+          display:flex;gap:12px;align-items:flex-start;border:1px solid}
+  .banner.bad{background:rgba(248,81,73,.09);border-color:rgba(248,81,73,.35);color:#ffb4ae}
+  .banner.bad b{color:#ff7b72}
+  .mono{font-family:var(--mono)}
+  footer{color:var(--fg3);font-size:11.5px;margin-top:26px;border-top:1px solid var(--line);padding-top:14px}
+  a{color:var(--accent)}
+  .selwrap{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+  @media(max-width:620px){
+    body{padding:16px 14px 48px}
+    h1{font-size:17px}
+    th,td{padding:7px 6px;font-size:12px}
+    .card .v{font-size:22px}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot live" id="liveness"></span>
+    <div>
+      <h1>API cost guardrail <span class="pill ok" id="mode">listening</span></h1>
+      <div class="sub" id="subline">loading...</div>
+    </div>
+  </div>
+  <div class="selwrap">
+    <select id="runsel" title="filter by run"></select>
+    <button id="refresh">Refresh</button>
+  </div>
+</header>
+
+<div id="banners"></div>
+<div class="grid" id="kpis"></div>
+
+<div class="two">
+  <div class="panel">
+    <h2>Cost by endpoint</h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr>
+          <th>provider / endpoint</th><th>calls</th><th>cost</th><th>share</th><th>errors</th><th>p95</th>
+        </tr></thead>
+        <tbody id="rows"><tr><td colspan="6" class="empty">no telemetry yet</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Budget</h2>
+    <div id="budget"></div>
+    <h2 style="margin-top:22px">Calls per window</h2>
+    <div class="spark" id="spark"></div>
+    <div class="sub" id="sparknote" style="margin-top:6px"></div>
+  </div>
+</div>
+
+<div class="panel" id="dailyPanel">
+  <h2>Daily allowance <span class="sub" id="dailyDay" style="text-transform:none;letter-spacing:0"></span></h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr>
+        <th>endpoint</th><th>calls today</th><th>cap</th><th>left</th>
+        <th>spent today</th><th>cap $</th><th>left $</th><th>usage</th>
+      </tr></thead>
+      <tbody id="dailyRows">
+        <tr><td colspan="8" class="empty">no daily caps configured</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<footer>
+  Local only &middot; reads recost NDJSON + <span class="mono">logs/paid_api_runs</span> &middot;
+  prices from recost registry and <span class="mono">.api-guardrail/pricing.json</span>
+</footer>
+
+<script>
+const CFG = __CFG__;
+let currentRun = CFG.run_id || "";
+let timer = null;
+
+const money = n => (n === null || n === undefined) ? "?" :
+  (n < 0.01 && n > 0 ? "$" + n.toFixed(6) : "$" + n.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}));
+const num = n => (n === null || n === undefined) ? "?" : Number(n).toLocaleString();
+
+async function loadRuns(){
+  try{
+    const r = await fetch("/api/runs"); const d = await r.json();
+    const sel = document.getElementById("runsel");
+    const opts = ['<option value="">all runs</option>'].concat(
+      d.runs.map(x => `<option value="${x.run_id}"${x.run_id===currentRun?" selected":""}>${x.run_id}${x.breached?" [BREACH]":""}</option>`));
+    sel.innerHTML = opts.join("");
+  }catch(e){}
+}
+
+async function poll(){
+  let d;
+  try{
+    const r = await fetch("/api/state?run=" + encodeURIComponent(currentRun));
+    d = await r.json();
+  }catch(e){
+    document.getElementById("liveness").style.background = "var(--bad)";
+    document.getElementById("mode").textContent = "disconnected";
+    return;
+  }
+  document.getElementById("liveness").style.background = "var(--ok)";
+  document.getElementById("mode").textContent = "live";
+
+  const a = d.actual || {};
+  const p = d.predicted || {};
+  const b = d.budget || {};
+  const start = a.started_at || d.generated_at || "";
+  document.getElementById("subline").textContent =
+    `project ${d.project_id || "(default)"} · run ${currentRun || "all"} · ${d.timeline.length} windows` +
+    (start ? " · since " + start.replace("T"," ").replace("Z","") : "");
+
+  // banners
+  const banners = [];
+  if (d.breach) banners.push(`<div class="banner bad"><span>&#9888;</span><div><b>Budget breach.</b>
+    ${esc(d.breach.reason)}<br><span class="mono">tripped ${esc(d.breach.tripped_at)} ·
+    ${num(d.breach.attempts)} calls · ${money(d.breach.usd)} spent</span></div></div>`);
+  if (d.unpriced_calls) banners.push(`<div class="banner bad"><span>&#9888;</span><div>
+    <b>${num(d.unpriced_calls)} calls hit endpoints with no known price.</b> They are excluded from the cost total.
+    Add them with <span class="mono">guardrail.py price --set provider::endpoint=&lt;USD&gt;</span>.</div></div>`);
+  if (!a.calls) banners.push(`<div class="banner" style="background:rgba(210,153,34,.08);border-color:rgba(210,153,34,.3);color:#e3b341">
+    <span>&#8226;</span><div>No telemetry for this selection yet. If the program already ran, check that it imported
+    <span class="mono">guardrail_runtime</span> and called <span class="mono">start()</span>, and that it actually made outbound calls.</div></div>`);
+  document.getElementById("banners").innerHTML = banners.join("");
+
+  // KPIs
+  const calls = a.calls || 0, usd = a.usd || 0;
+  const avgLat = (a.by_endpoint || []).reduce((s,x)=>s+x.avg_latency,0) / Math.max(1,(a.by_endpoint||[]).length);
+  const kpi = [];
+  kpi.push(card("calls", num(calls), p.calls ? `predicted ${num(p.calls)}` : "actual"));
+  kpi.push(card("cost", money(usd), p.usd_expected !== undefined ? `predicted ${money(p.usd_expected)}` : "actual"));
+  kpi.push(card("errors", num(a.errors || 0), calls ? `${(100*(a.errors||0)/calls).toFixed(1)}% of calls` : "-"));
+  kpi.push(card("avg latency", avgLat ? Math.round(avgLat) + " ms" : "-", "across endpoints"));
+  document.getElementById("kpis").innerHTML = kpi.join("");
+
+  // table
+  const rows = (a.by_endpoint || []).slice().sort((x,y)=> y.usd - x.usd || y.calls - x.calls);
+  const peakUsd = Math.max(1e-9, ...rows.map(r=>r.usd));
+  document.getElementById("rows").innerHTML = rows.length ? rows.map(r => {
+    const share = usd > 0 ? (100*r.usd/usd) : 0;
+    const w = Math.max(2, 100*r.usd/peakUsd);
+    return `<tr>
+      <td>${esc(r.provider)}/<span style="color:var(--fg2)">${esc(r.endpoint)}</span></td>
+      <td>${num(r.calls)}</td>
+      <td>${money(r.usd)}</td>
+      <td><div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
+        <div class="bar" style="flex:1"><i style="width:${w}%"></i></div>
+        <span style="width:44px;display:inline-block">${share.toFixed(1)}%</span></div></td>
+      <td>${r.errors ? `<span class="pill bad">${r.errors}</span>` : "0"}</td>
+      <td>${Math.round(r.p95_max)} ms</td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="6" class="empty">no call sites observed</td></tr>`;
+
+  // budget
+  const maxUsd = b.max_usd, maxCalls = b.max_calls;
+  const pct = maxUsd > 0 ? Math.min(100, 100*usd/maxUsd) : 0;
+  const over = maxUsd > 0 && usd > maxUsd;
+  document.getElementById("budget").innerHTML = `
+    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--fg2)">
+      <span>spent <b style="color:var(--fg)">${money(usd)}</b></span>
+      <span>ceiling ${maxUsd ? money(maxUsd) : "not set"}</span>
+    </div>
+    <div class="gauge ${over?'over':''}"><i style="width:${pct}%"></i></div>
+    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--fg2);margin-top:9px">
+      <span>calls <b style="color:var(--fg)">${num(calls)}</b></span>
+      <span>ceiling ${maxCalls ? num(Math.round(maxCalls)) : "not set"}</span>
+    </div>
+    <div class="gauge ${maxCalls && calls>maxCalls?'over':''}">
+      <i style="width:${maxCalls ? Math.min(100,100*calls/maxCalls) : 0}%"></i></div>`;
+
+  // sparkline
+  const tl = d.timeline.slice(-60);
+  const peak = Math.max(1, ...tl.map(t=>t.calls));
+  document.getElementById("spark").innerHTML = tl.length
+    ? tl.map(t=>`<i style="height:${Math.max(3, 100*t.calls/peak)}%"
+        title="${t.window_start} · ${t.calls} calls · ${money(t.usd)}"></i>`).join("")
+    : "";
+  document.getElementById("sparknote").textContent = tl.length
+    ? `peak ${num(peak)} calls / window` : "waiting for the first telemetry flush";
+
+  // daily allowance
+  const daily = d.daily;
+  const dailyBody = document.getElementById("dailyRows");
+  const dailyDay = document.getElementById("dailyDay");
+  if (!daily || !daily.enabled) {
+    dailyDay.textContent = daily ? "disabled" : "";
+    dailyBody.innerHTML = `<tr><td colspan="8" class="empty">no daily caps configured
+      — set them with <span class="mono">guardrail.py limits --set "provider::endpoint=2000"</span></td></tr>`;
+  } else {
+    dailyDay.textContent = `${daily.day} · resets at local midnight`;
+    const rowsD = daily.endpoints || [];
+    dailyBody.innerHTML = rowsD.length ? rowsD.map(r => {
+      const cap = r.max_calls, used = r.calls;
+      const pct = cap ? Math.min(100, 100*used/cap) : 0;
+      const cls = cap && used >= cap ? "pill bad" : (cap && used >= 0.8*cap ? "pill warn" : "pill ok");
+      return `<tr>
+        <td>${esc(r.key)}</td>
+        <td>${num(used)}</td>
+        <td>${cap ? num(Math.round(cap)) : "-"}</td>
+        <td>${r.remaining_calls === null ? "-" : num(Math.round(r.remaining_calls))}</td>
+        <td>${money(r.usd)}</td>
+        <td>${r.max_usd ? money(r.max_usd) : "-"}</td>
+        <td>${r.remaining_usd === null ? "-" : money(r.remaining_usd)}</td>
+        <td>${cap ? `<div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
+            <div class="bar" style="flex:1;min-width:50px"><i style="width:${Math.max(2,pct)}%"></i></div>
+            <span class="${cls}" style="width:42px">${pct.toFixed(0)}%</span></div>` : "-"}</td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="8" class="empty">no calls recorded today</td></tr>`;
+  }
+}
+
+function card(k,v,m){ return `<div class="card"><div class="k">${k}</div>
+  <div class="v">${v}</div><div class="m">${m||""}</div></div>`; }
+function esc(s){ return String(s===undefined||s===null?"":s)
+  .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+
+document.getElementById("runsel").addEventListener("change", e=>{
+  currentRun = e.target.value; poll();
+});
+document.getElementById("refresh").addEventListener("click", ()=>{ loadRuns(); poll(); });
+loadRuns().then(poll);
+timer = setInterval(poll, 3000);
+</script>
+</body>
+</html>
+"""
+
+
+def _free_port(preferred: int) -> int:
+    for port in range(preferred, preferred + 40):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return preferred
+
+
+def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
+    config = G.read_json(paths.config, {}) or {}
+    project_id = config.get("project_id") or None
+    local_dir = G.recost_local_dir()
+
+    catalog = None
+    try:
+        catalog = G.PricingCatalog(paths)
+    except Exception:
+        catalog = None
+
+    windows = list(G.iter_windows(local_dir, project_id))
+    actual = G.aggregate(windows, run_id, catalog=catalog)
+
+    run_dir = paths.run_dir(run_id) if run_id else None
+    approval = G.read_json(run_dir / "approval.json", {}) or {} if run_dir else {}
+    breach = G.read_json(run_dir / "breach.json", {}) if run_dir else {}
+    runtime = G.read_json(run_dir / "runtime.json", {}) or {} if run_dir else {}
+    actual_doc = G.read_json(run_dir / "actual.json", {}) or {} if run_dir else {}
+
+    unpriced_calls = 0
+    if runtime:
+        unpriced_calls = int(runtime.get("unpriced_attempts", 0) or 0)
+
+    daily = None
+    try:
+        limits = G.daily_config(paths)
+        usage = G.read_daily_usage(paths)
+        if limits["enabled"]:
+            rows = []
+            for key in sorted(set(usage["calls"]) | set(limits["per_endpoint"])):
+                rule_doc = G.daily_rule_for(limits, key)
+                max_calls = G._num_or_none(rule_doc.get("max_calls"))
+                max_usd = G._num_or_none(rule_doc.get("max_usd"))
+                used = usage["calls"].get(key, 0)
+                spent = usage["usd"].get(key, 0.0)
+                rows.append({
+                    "key": key,
+                    "calls": used,
+                    "usd": round(spent, 6),
+                    "max_calls": max_calls,
+                    "max_usd": max_usd,
+                    "remaining_calls": (None if max_calls is None
+                                        else max(0.0, max_calls - used)),
+                    "remaining_usd": (None if max_usd is None
+                                      else max(0.0, max_usd - spent)),
+                })
+            daily = {
+                "enabled": True,
+                "day": usage["day"],
+                "total_calls": usage["total_calls"],
+                "total_usd": round(usage["total_usd"], 6),
+                "endpoints": rows,
+            }
+        else:
+            daily = {"enabled": False, "day": usage["day"], "endpoints": []}
+    except Exception:
+        daily = None
+
+    return {
+        "generated_at": G.now_iso(),
+        "project_id": config.get("project_id"),
+        "run_id": run_id,
+        "telemetry_dir": str(local_dir),
+        "actual": actual,
+        "predicted": approval.get("scope"),
+        "budget": approval.get("budget") or runtime.get("budget") or {},
+        "approval": {
+            "approved_by": approval.get("approved_by"),
+            "created_at": approval.get("created_at"),
+            "expires_at": approval.get("expires_at"),
+            "confirmation_method": approval.get("confirmation_method"),
+        } if approval else None,
+        "breach": breach or None,
+        "unpriced_calls": unpriced_calls,
+        "runtime": {
+            "attempts": runtime.get("attempts"),
+            "usd": runtime.get("usd"),
+            "recost_available": runtime.get("recost_available"),
+        } if runtime else None,
+        "child": {
+            "exit_code": actual_doc.get("child_exit_code"),
+            "elapsed_s": actual_doc.get("elapsed_s"),
+        } if actual_doc else None,
+        "timeline": actual.pop("timeline", []),
+        "daily": daily,
+        "catalog": {
+            "overrides": len(catalog.overrides) if catalog else 0,
+            "custom_rules": len(catalog.custom_rules) if catalog else 0,
+        } if catalog else None,
+    }
+
+
+def _runs_payload(paths: G.Paths) -> Dict[str, Any]:
+    root = paths.runs_root()
+    runs: List[Dict[str, Any]] = []
+    if root.is_dir():
+        for run_dir in sorted([p for p in root.iterdir() if p.is_dir()], reverse=True)[:80]:
+            actual = G.read_json(run_dir / "actual.json", {}) or {}
+            approval = G.read_json(run_dir / "approval.json", {}) or {}
+            runs.append({
+                "run_id": run_dir.name,
+                "started_at": (G.read_json(run_dir / "manifest.json", {}) or {}).get("started_at"),
+                "breached": bool(actual.get("breached")),
+                "calls": (actual.get("actual") or {}).get("calls"),
+                "usd": (actual.get("actual") or {}).get("usd"),
+                "predicted_calls": (approval.get("scope") or {}).get("calls"),
+            })
+    return {"runs": runs}
+
+
+def make_handler(paths: G.Paths, default_run: Optional[str]):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = f"guardrail-dashboard/{G.VERSION}"
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # silence per-request logging
+            return
+
+        def _send(self, code: int, body: bytes, content_type: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+
+            if parsed.path in ("/", "/index.html"):
+                cfg = json.dumps({"run_id": default_run or ""})
+                html = INDEX_HTML.replace("__CFG__", cfg)
+                self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                return
+
+            if parsed.path == "/api/state":
+                run_id = (query.get("run", [""])[0] or default_run or "").strip() or None
+                try:
+                    payload = _state_payload(paths, run_id)
+                except Exception as exc:  # never let the UI die on a bad artifact
+                    payload = {"error": str(exc), "generated_at": G.now_iso()}
+                self._send(200, json.dumps(payload, default=str).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+
+            if parsed.path == "/api/runs":
+                self._send(200, json.dumps(_runs_payload(paths)).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+
+            self._send(404, b'{"error":"not found"}', "application/json")
+
+    return Handler
+
+
+def serve(paths: G.Paths, run_id: Optional[str] = None, port: Optional[int] = None,
+          open_browser: bool = True, block: bool = True) -> Optional[ThreadingHTTPServer]:
+    """Start the dashboard. With ``block=False`` returns the server immediately."""
+    chosen = _free_port(port or DEFAULT_PORT)
+    server = ThreadingHTTPServer(("127.0.0.1", chosen), make_handler(paths, run_id))
+    url = f"http://127.0.0.1:{chosen}/" + (f"?run={run_id}" if run_id else "")
+
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    print()
+    print(f"[guardrail] dashboard  ->  {url}")
+    print(f"[guardrail] telemetry  ->  {G.recost_local_dir()}")
+    if run_id:
+        print(f"[guardrail] run        ->  {run_id}")
+    print("[guardrail] Ctrl+C to stop the dashboard")
+    print()
+
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    if block:
+        try:
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            print("\n[guardrail] dashboard stopped")
+        finally:
+            server.shutdown()
+            server.server_close()
+        return None
+
+    return server
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    G._reconfigure_stdout()
+    parser = argparse.ArgumentParser(description="Local API cost dashboard.")
+    parser.add_argument("--root", help="repository root")
+    parser.add_argument("--run-id")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--no-open", action="store_true")
+    args = parser.parse_args(argv)
+
+    paths = G.Paths(Path(args.root) if args.root else None)
+    serve(paths, run_id=args.run_id, port=args.port,
+          open_browser=not args.no_open, block=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

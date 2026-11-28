@@ -1,0 +1,21 @@
+# guardrail runtime artifacts are evidence, not source
+logs/
+*.jsonl
+__pycache__/
+*.pyc
+.venv/
+venv/
+.research/
+
+# approvals are local decisions; commit plans and pricing, not tokens
+.api-guardrail/approvals/
+.api-guardrail/estimates/
+.api-guardrail/inventory.json
+
+# daily allowance journal: local usage, not source
+.api-guardrail/ledger/
+
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "name": "replace with a short human-readable name",
+  "entrypoint": "src/main.py --payload-file payloads.json",
+  "currency": "USD",
+  "notes": "why this run exists, and anything the reviewer should know",
+  "dimensions": [
+    {
+      "name": "accounts",
+      "count": 1,
+      "source": "--accounts flag / config.yaml accounts[]"
+    },
+    {
+      "name": "payloads",
+      "count": 1,
+      "source": "payloads.json line count"
+    },
+    {
+      "name": "retries",
+      "count": 1,
+      "source": "tenacity stop_after_attempt(N) - set to N"
+    }
+  ],
+  "endpoints": [
+    {
+      "provider": "vendor",
+      "endpoint": "drug_detail",
+      "calls_per_unit": 1
+    }
+  ],
+  "contingency_pct": 20
+}

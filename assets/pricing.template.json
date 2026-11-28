@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "currency": "USD",
+  "unpriced_policy": "block",
+  "overrides": {
+    "openai::chat_completions": {
+      "usd_per_call": 0.043,
+      "source": "user-provided: replace with your model price sheet",
+      "note": "EXAMPLE ONLY - 3.1k input + 0.9k output tokens",
+      "set_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  "custom_rules": [
+    {
+      "host_pattern": "api.example-vendor.com",
+      "path_prefix": "/v2/drugs/detail",
+      "provider": "vendor",
+      "endpoint": "drug_detail",
+      "usd_per_call": 0.12,
+      "source": "user-provided: replace with the real invoice line item",
+      "set_at": "2026-01-01T00:00:00Z"
+    }
+  ]
+}

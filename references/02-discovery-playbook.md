@@ -1,0 +1,204 @@
+# 02 — Discovery playbook
+
+Goal: produce a defensible list of *every* place the code can spend money, and the loop
+structure around each one. `guardrail.py scan` automates the first pass; this document
+covers what it cannot see and how to close the gap.
+
+## 1. The four questions
+
+For every call site you find, answer:
+
+1. **Is it billable?** A call to your own service is free. A call to a vendor with a
+   per-record price is not. A call to an LLM is billable per token, which means *variable*
+   cost per request — see §5.
+2. **How many times does it fire per run?** This is the whole game. One call site inside
+   four nested loops is four multipliers.
+3. **Is it retried?** Retries are invisible multipliers: `stop_after_attempt(3)` triples
+   the cost of a failing path, and failures cluster.
+4. **Is it paginated?** `page_size` and `max_pages` are multipliers that usually hide in
+   constants or defaults.
+
+## 2. Where call sites hide
+
+| Category | Examples |
+|---|---|
+| Direct HTTP | `requests.get`, `httpx.post`, `session.request`, `fetch`, `axios`, `RestTemplate`, `HttpClient`, `http.Get`, `curl` |
+| SDK clients | `openai.OpenAI().chat.completions.create`, `anthropic.messages.create`, `boto3.client("s3")`, `google.generativeai`, `pinecone.Index().query` |
+| Wrappers | an in-house `ApiClient`, `HttpHelper`, `VendorGateway` that everyone calls |
+| Config-driven | `BASE_URL = settings.VENDOR_URL` — the *host* is not in code, so the price lookup needs the config value |
+| Test suites | `conftest.py` fixtures that hit live endpoints; `pytest -m live`; e2e scripts |
+| Scripts | `scripts/refresh_*.py`, `tools/backfill_*.py`, `notebooks/*.ipynb` |
+| CI | workflow steps that run the above with real secrets |
+| Scheduled | cron / Airflow / Celery tasks |
+
+The scanner skips `node_modules`, `.venv`, `dist`, `build`, `vendor`, `target`, caches,
+and anything over 2 MB. It will not descend into generated SDK bundles — which is correct,
+because you bill through them, not inside them.
+
+## 3. Finding the multipliers
+
+### Python
+
+Indentation defines scope. Walk *up* from the call line; every line with smaller
+indentation that starts with `for` / `while` is an enclosing loop. A call inside
+`def process(items):` called once per item from an outer loop is still inside that
+multiplier — indentation alone will miss it. Therefore also trace the **caller chain**:
+
+```
+main() -> for account in accounts: refresh(account) -> for record in records: enrich(record)
+```
+
+`enrich` contains the HTTP call and no loop at all, yet it runs `len(accounts) × len(records)`
+times. The scanner reports `in_loop: false` for it and adds a call-graph reason naming the
+looping caller; you still have to pin the numeric bound of that caller's loop.
+
+### C-like languages
+
+Brace depth, plus `forEach` / `.map(` / `.reduce(` / `.each(` / stream pipelines. Also
+watch for `CompletableFuture` fan-out and `Promise.all(items.map(...))`.
+
+### Retry wrappers
+
+Look for: `@retry`, `@backoff.on_exception`, `tenacity.retry`, `Retry(total=…)`,
+`max_retries`, `while attempts < N`, `for attempt in range(N)`, `urllib3.Retry`,
+`httpx.HTTPTransport(retries=…)`, `axios-retry`, Spring `@Retryable`.
+
+Record the *attempt count*, not just "has retry". `3` is a multiplier; "yes" is not.
+
+### Pagination
+
+Look for: `page`, `offset`, `cursor`, `next_token`, `while has_more`, `page_size`,
+`limit=`, `max_pages`, `Link: rel="next"`. Convert to `pages_per_unit`.
+
+## 4. Config-driven hosts
+
+In production code the URL is usually not in the source. It comes from `.env`, a YAML
+settings file, or a secret manager, which is why a grep for `requests.post` finds the call
+but cannot tell you who is going to be billed.
+
+`guardrail.py scan` builds the map for you: it indexes every URL-ish key and endpoint name
+in `.env*`, `*.yaml|yml|toml|ini|cfg|properties` and settings modules, then searches the
+source for the code that reads each key.
+
+```
+config key        host                      defined at          read at
+VENDOR_BASE_URL   api.example-vendor.com    .env:1              src/client.py:5
+VENDOR_API_KEY    -                         .env:2              src/client.py:6   (redacted)
+billing_url       billing.example-vendor…   settings.yaml:4     -
+never read in code: billing_url
+```
+
+How to read the result:
+
+| Observation | Meaning |
+|---|---|
+| key has a host and a `read at` | the call site is confirmed; use the host to resolve the provider |
+| key has a host but **no** `read at` | dead config, or a consumer you have not found (another repo, a container env, a frontend) |
+| call site reads a key with **no host** (e.g. `..._API_KEY`) | credentials only — the host comes from elsewhere |
+| call site has **no config link at all** | host is a literal, or built from several keys |
+| several keys for one vendor (`_URL`, `_HOST`, `_REGION`) | the real host may be assembled at runtime — ask |
+
+Secrets are never printed; only the fact that they are read.
+
+When the map is ambiguous, ask the user **which host this environment actually points at**.
+A staging host that proxies to the real vendor still bills.
+
+Manual fallback when the scanner cannot resolve it:
+
+```bash
+grep -RIn --include='*.yaml' --include='*.env' --include='*.toml' \
+     -E 'base_url|BASE_URL|endpoint|API_HOST|VENDOR' . | head -50
+```
+
+Record the resolution in the plan's `endpoint` entries so the price lookup and the estimate
+agree with the runtime.
+
+## 4b. Classifying dangerous code
+
+The scanner also scores every call site, because "there is an API call in this repo" and
+"this line will execute 40,000 times" are different facts.
+
+| Risk | Assigned when |
+|---|---|
+| `CRITICAL` | ≥2 nested loops, loop + retry wrapper, or a helper called from loop depth ≥2 |
+| `HIGH` | inside 1 loop, or under a retry wrapper |
+| `MEDIUM` | ≥3 fan-out signals in the same file |
+| `LOW` | none of the above |
+
+Call-graph amplification is the highest-value rule. The classic case:
+
+```python
+# src/client.py
+def fetch_detail(record_id):
+    return requests.post(...)          # no loop here -> looks harmless
+
+# src/pipeline.py
+for account in ACCOUNTS:
+    for record in records:
+        for attempt in range(3):
+            fetch_detail(record["id"])  # <-- the multiplier lives here
+```
+
+A line-level scan reports `fetch_detail` as safe. The scanner follows the one hop and
+reports `src/client.py:10` as `CRITICAL`, citing `src/pipeline.py:13` as the caller.
+
+Report the list to the user as-is: risk, location, host-or-config-key, and the reason.
+Do not paraphrase it into "there are some loops".
+
+## 5. Token-priced endpoints
+
+LLM calls are billed per token, so "calls × price" is only correct if `price` is
+`mean tokens per call × price per token`. Do this conversion **explicitly** in the plan:
+
+```json
+{"provider": "openai", "endpoint": "chat_completions", "calls_per_unit": 1,
+ "usd_per_call": 0.043, "_derivation": "3.1k in + 0.9k out at $5/$15 per 1M tokens"}
+```
+
+State the model name, the token estimate, and the price sheet date. If you cannot
+estimate tokens, estimate from a measured sample (run 1 request with `max_tokens` set
+low, read the usage field, multiply). Never use a bare average from memory.
+
+## 6. Test fixtures and "free" paths
+
+Before estimating a test run, ask: **does this test reuse a fixture, or does it call the
+vendor?** A `conftest.py` that records and replays HTTP (VCR / responses / nock / WireMock)
+is free. A fixture that logs in and fetches live data is not.
+
+If the repository has no replay layer, that is the single highest-value fix available, and
+it is worth proposing before any expensive run:
+
+> "This e2e test calls the live vendor. I can add a record/replay layer so future
+> iterations cost nothing. That takes ~20 minutes and removes the recurring cost
+> entirely. Alternatively, run 5 records now."
+
+## 7. Drift detection
+
+The static inventory and the runtime telemetry must agree. After a run, compare:
+
+```python
+# guardrail.py report already prints predicted vs actual;
+# for drift specifically, compare hosts:
+python - <<'PY'
+import json, pathlib, collections
+inv = json.loads(pathlib.Path(".api-guardrail/inventory.json").read_text())
+static = {h for s in inv["call_sites"] for h in s["hosts"]}
+tele = pathlib.Path.home()/".recost"/"local-telemetry"
+seen = collections.Counter()
+for f in tele.glob("*.jsonl"):
+    for line in f.read_text(encoding="utf-8").splitlines():
+        for m in json.loads(line).get("metrics", []):
+            seen[f"{m['provider']}/{m['endpoint']}"] += m["requestCount"]
+print("static hosts   :", sorted(static))
+print("runtime seen   :", seen.most_common())
+PY
+```
+
+A host that appears at runtime but not in the inventory is a call site the scanner missed —
+record it before the next estimate.
+
+## 8. Recording results
+
+The inventory is evidence. Keep it in the repository (`/api-guardrail/inventory.json`),
+regenerate it after structural changes, and reference specific `API-####` ids in the plan's
+`source` fields so a reviewer can trace every multiplier back to a line of code.
