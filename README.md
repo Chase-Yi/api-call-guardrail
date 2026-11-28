@@ -106,6 +106,7 @@ The skill is written for the agent. You answer two questions and then read the r
 | The agent | You |
 |---|---|
 | Notices when your request is really "run it again", and says what the repetition costs before touching the code | Decides: mock, smaller scope, or run |
+| Detects your stack, prints the one runtime-SDK install command, and runs it only after your yes | Says yes, or chooses count-only |
 | Puts the program under the runtime, then verifies the brakes are actually wired | — |
 | Scans the repository: which config keys reach which code, which call sites can multiply, which API keys exist | Reads the danger list; says test or production for each key |
 | Names the call sites that buy the same payload over and over, with the line and the cost | Reviews them, and decides whether to switch that path to a recorded fixture |
@@ -179,14 +180,25 @@ Yes, and the skill is built so you can check it rather than trust it:
 
 ## Requirements
 
-- Python **3.9+**
-- [`recost`](https://pypi.org/project/recost/) for runtime interception
-- an HTTP client recost can patch: `requests`/`urllib3`, `httpx`, or `aiohttp`
+The gate itself is standard-library Python 3.9+ — copying this skill installs nothing. The
+runtime interceptor is a separate package, and **the agent installs the right one for your
+stack, with your permission, as part of its first-time setup in the repository**:
 
-The gate itself is standard-library only. `recost` is needed to observe traffic; a call that
-no interceptor can see is metered explicitly by the application. For the other two stacks in
-the scope table above (Node, JVM) you install nothing here: you run the CLI, and you add the
-interceptor yourself — without it there is no brake.
+| Your stack | What it installs | The command it shows you first |
+|---|---|---|
+| **Python 3.9+** | [`recost`](https://pypi.org/project/recost/) into the project's own environment | `pip install recost` — or `uv add` / `poetry add` if that is what the repo uses |
+| **TypeScript / JavaScript, Node 18+** | `@recost-dev/node` into the project's dependencies | `npm install @recost-dev/node` — or `pnpm add` / `yarn add` / `bun add`, whichever lockfile is present |
+| **Java / Kotlin on the JVM** | nothing — there is no SDK to add | the interceptor is code on the shared `RestTemplate` / `HttpClient` bean |
+
+The agent never installs silently. It reads the stack from the manifest and the lockfile,
+prints the exact command, and runs it only after you say yes — into the project's own
+environment, never global, never as root, never `curl | bash`. If you decline, the protocol
+continues **count-only** (calls counted and capped, cost not tracked) or with explicit
+`guardrail.track()` calls, and on Python `guardrail.py check` keeps failing its `recost
+installed` row so nobody mistakes the run for protected.
+
+Python also needs an HTTP client recost can patch: `requests`/`urllib3`, `httpx` or `aiohttp`.
+A call no interceptor can see is metered explicitly by the application.
 
 ## Design principles
 

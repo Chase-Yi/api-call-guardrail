@@ -14,7 +14,7 @@ description: >
   confirmation gate, a runtime circuit breaker, and a local dashboard that opens after every
   run. Built for Python, TypeScript/JavaScript on Node, and Java/Kotlin on the JVM.
 license: MIT
-version: 1.11.0
+version: 1.12.0
 ---
 
 # API Cost Guardrail
@@ -29,6 +29,14 @@ version: 1.11.0
 | 4 | **Show the numbers before spending** | Show the estimated call count and cost, wait for a go-ahead, then run under a hard ceiling and a daily allowance. **If no unit price exists, run count-only:** say plainly that only calls are tracked, ask the user for the call ceiling, and never let the run appear to cost $0. |
 | 5 | **Treat every API key as a risk** | Ask, for each key found in the project, whether it is a **test** key or a **production** key. For a production key: warn the user, recommend revoking and rotating it, and suggest using a mock API for development and tests. |
 | 6 | **Adapt the guardrail to this repository** | A real project has its own client wrapper, its own host names and its own idea of “one call”. The agent personalises the guardrail in a fixed order — config knobs first, a project adapter second, a patched **vendored** copy last — and never edits the installed skill, weakens a brake, or hides a cost (§5.5, `references/07-personalisation.md`). |
+
+**First run in a repository — install the runtime, after the user approves.** Copying the
+skill folder installs no dependency. So the first action of a new setup is: detect the stack
+from the manifest and lockfile, show the user the one command (`pip install recost`, `uv add
+recost`, `npm install @recost-dev/node`, …), and run it only after they say yes. Python uses
+`recost`; Node uses `@recost-dev/node`; a JVM project installs nothing and writes the
+interceptor instead. The exact table, the manager rules and the fallback when the user
+declines are in **Phase 0a**.
 
 > **The rule:** no agent runs code that can reach a billable API until a human has seen a
 > call-count and cost estimate and explicitly approved it — and no run finishes without a
@@ -410,7 +418,8 @@ factor, and bound both the run and the day.
 
 | Phase | Command | Artifact | Gate |
 |---|---|---|---|
-| 0. Instrument | edit the entrypoint: `import guardrail_runtime as guardrail` then `guardrail.start()` | the program under test | `guardrail.py check` exits `0` |
+| 0a. Fit the stack | read the manifest and lockfile; install `recost` or `@recost-dev/node` **after the user approves** | the SDK in the project's own environment | `check`'s `recost installed` row is `OK` (Node: the import test in Phase 0a) |
+| 0b. Instrument | edit the entrypoint: `import guardrail_runtime as guardrail` then `guardrail.start()` | the program under test | `guardrail.py check` exits `0` |
 | 1. Discover | `guardrail.py scan` **and** read the code yourself (§2b, Phase 1b) | `.api-guardrail/inventory.json` | you know every call site, every loop, every API key's environment — and every call that re-buys data that cannot have changed |
 | 2. Price | `guardrail.py price --set …` | `.api-guardrail/pricing.json` | every endpoint priced **per single call**, with a real `source` |
 | 2b. Allowance | `guardrail.py limits --set …` | `.api-guardrail/config.json` → `daily_limits` | every billable endpoint has a daily cap |
@@ -424,7 +433,9 @@ factor, and bound both the run and the day.
 You run these; a human never types them. `<skill>` is the folder that contains this file.
 
 ```bash
-# once per repository
+# once per repository — runtime SDK first, with the user's yes (Phase 0a)
+#   Python:  pip install recost   |   uv add recost   |   poetry add recost
+#   Node:    npm install @recost-dev/node   (pnpm / yarn / bun per the lockfile)
 python <skill>/scripts/guardrail.py --root . init          # create .api-guardrail/
 python <skill>/scripts/guardrail.py --root . check         # exit 5 until every brake is wired
 
@@ -455,12 +466,82 @@ breached · `5` run was not protected.
 All commands are run from the repository root. Add `--root <path>` if the guardrail
 scripts live outside the project (they usually do — see §5.1).
 
-### Phase 0 — Instrument the program (before anything else)
+### Phase 0a — Fit the runtime to this project (the initialization step)
+
+The gate is standard-library Python; the interceptor is a separate package. So the first
+action in a new repository is: decide which runtime this project needs from its files, show
+the user the one command, and install it **only after the user says yes**. You run the
+install; the approval is theirs, in this conversation, every time.
+
+**Decide from files, not from guesses.**
+
+| Evidence in the repository | Stack | Runtime |
+|---|---|---|
+| `pyproject.toml`, `requirements*.txt`, `poetry.lock`, `uv.lock`, `Pipfile`, `setup.py`, `*.py` | Python 3.9+ | `recost` (PyPI) |
+| `package.json` plus `*.ts` / `*.tsx` / `*.js` / `*.mjs` | TypeScript / JavaScript, Node 18+ | `@recost-dev/node` |
+| `pom.xml`, `build.gradle(.kts)`, `*.java`, `*.kt` | Java / Kotlin on the JVM | nothing to install — the interceptor is code (§5.4) |
+
+If a repository has both a Python and a Node manifest, install the runtime for the side that
+makes the paid calls — the side `scan` shows — and say which one you picked and why. If none
+of the three matches, stop: this skill is not for that project (§2c).
+
+**Check before installing.** Never install what is already there, and never guess the
+interpreter or the package manager:
+
+```bash
+# Python — the interpreter the program actually runs with (.venv, uv, poetry, conda)
+<interpreter> -c "import importlib.metadata as m; print(m.version('recost'))"
+# Node — the lockfile names the manager; this says whether the package is already there
+npm ls @recost-dev/node --depth=0        # or: pnpm list / yarn list --pattern / bun pm ls
+```
+
+**Show the exact command, then wait for the yes.** One install, with the manager the
+repository already uses:
+
+| Project | Command |
+|---|---|
+| Python + `requirements.txt` / plain pip | `pip install recost` |
+| Python + `uv.lock` (or `uv` already in use) | `uv add recost` |
+| Python + `poetry.lock` | `poetry add recost` |
+| Node + `package-lock.json` | `npm install @recost-dev/node` |
+| Node + `pnpm-lock.yaml` | `pnpm add @recost-dev/node` |
+| Node + `yarn.lock` | `yarn add @recost-dev/node` |
+| Node + `bun.lockb` / `bun.lock` | `bun add @recost-dev/node` |
+
+Use the project's own environment and its own manager: no `--user`, no `sudo`, no system
+Python, no `--break-system-packages`, no `npm -g`, no `curl | bash`, no second lockfile
+(`npm install` in a pnpm repository is a change nobody asked for). Install the one package
+and nothing else — do not add an HTTP client the project does not already use.
+
+**Verify, then move on.** Exit code `0` is not verification:
+
+```bash
+python -c "import importlib.metadata as m; print(m.version('recost'))"   # Python
+node -e "console.log(Object.keys(require('@recost-dev/node')))"          # Node
+python <skill>/scripts/guardrail.py --root . check
+```
+
+On Python, `check`'s row `recost installed` must now say `OK`. On Node, `check` inspects the
+**Python** environment, so that row will keep failing — expected and correct: do not “fix” it
+by installing the Python SDK into a Node project. The Node proof is the import above plus a
+telemetry file written in the documented NDJSON shape (§5.4, `references/01`). On the JVM
+there is nothing to install and no SDK row to satisfy; say so.
+
+**If the user declines, do not pretend.** Continue in **count-only** mode under a call
+ceiling the user sets, meter opaque calls explicitly (`guardrail.track()` on Python, your own
+counter on Node), and say plainly that without the SDK there is no per-request telemetry and
+`check` will keep failing `recost installed` — that failure is accurate, not a bug.
+
+**Never:** install an SDK the user has not approved in this conversation; upgrade it “while
+you are here”; install globally; install two SDKs because the stack was unclear; or describe
+a repository as instrumented when the install was skipped or failed.
+
+### Phase 0b — Instrument the program (after the SDK is in)
 
 The ceiling and the daily allowance are enforced **inside the program**, by
 `guardrail_runtime.start()`. `guardrail.py run` can inject the budget and report the result,
 but it cannot stop a request inside a process that never started the runtime. So the first
-change you make to the project is two lines at its entrypoint:
+change you make to the **code** is two lines at its entrypoint:
 
 ```python
 # at the top of the entrypoint, before any HTTP client is created
@@ -977,7 +1058,7 @@ that).
 
 ### 5.2 Python — the application under test
 
-This is the concrete form of Phase 0. Add one import at the entrypoint, before any HTTP
+This is the concrete form of Phase 0b. Add one import at the entrypoint, before any HTTP
 client is constructed:
 
 ```python
@@ -1058,7 +1139,7 @@ stacks the skill claims:
 
 | Stack | Runtime interception you add |
 |---|---|
-| TypeScript / JavaScript (Node 18+) | `@recost-dev/node` — `init()` patches `fetch`/`http`/`https`; mirror `environment = "run:<run_id>"` and write the same NDJSON shape. The spend brake is a wrapper around your client that raises before the request. |
+| TypeScript / JavaScript (Node 18+) | `@recost-dev/node`, installed with the repository's own package manager after the user approves (Phase 0a). `init()` patches `fetch`/`http`/`https`; mirror `environment = "run:<run_id>"` and write the same NDJSON shape. The spend brake is a wrapper around your client that raises before the request. |
 | Java / Kotlin (JVM) | one interceptor on the shared `RestTemplate` / `HttpClient` bean that does the same check: priced? → daily allowance? → this run's ceiling? → send. |
 
 For either, you still **must** run Phases 1–4 and 6. Between the approval and the report,
@@ -1305,6 +1386,9 @@ If the telemetry is empty after a run, in this order:
 
 ### Before the first run
 
+- [ ] stack detected from the manifest and lockfile; the matching runtime SDK was installed in
+      the project's own environment **after the user approved it** (Phase 0a) — or the user
+      declined and the run is count-only — and on Python `check`'s `recost installed` row says `OK`
 - [ ] `guardrail.py init` executed; `config.json` has the right `project_id` and `logs_dir`
 - [ ] `guardrail.py scan` executed; config → code map reviewed; every `CRITICAL`/`HIGH`
       call site reported to the user with file:line and reason
@@ -1343,6 +1427,9 @@ If the telemetry is empty after a run, in this order:
 6. `scan` finds every billable call site that the runtime later records (catch drift).
 7. Removing the `guardrail_runtime` import makes `guardrail.py run` refuse to start the
    program, and makes `guardrail.py check` exit `5`.
+8. Uninstalling the runtime SDK turns `check`'s `recost installed` row red again — the row
+   reports the project's own environment, so a skill folder that happens to have the package
+   cannot hide a project that does not.
 
 ---
 
