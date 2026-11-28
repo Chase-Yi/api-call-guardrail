@@ -26,6 +26,7 @@ What it does
 Environment contract (set by ``guardrail.py run``)
 --------------------------------------------------
 GUARDRAIL_RUN_ID            run identifier
+GUARDRAIL_RUN_DIR           absolute directory for this run's artifacts
 GUARDRAIL_APPROVAL          path to the approval JSON
 GUARDRAIL_ROOT              repository root
 GUARDRAIL_MAX_USD           hard cost ceiling in USD
@@ -65,7 +66,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 
 
 # ---------------------------------------------------------------------------
@@ -963,10 +964,18 @@ def start(
         config = _read_json(state / "config.json", {}) or {}
         prices = _Prices(state / "pricing.json")
 
-        run_id = os.environ.get("GUARDRAIL_RUN_ID") or f"adhoc-{int(time.time())}"
-        runs_dir = config.get("logs_dir") or "logs/paid_api_runs"
-        runs_root = Path(runs_dir) if Path(runs_dir).is_absolute() else root / runs_dir
-        run_dir = runs_root / run_id
+        run_id = os.environ.get("GUARDRAIL_RUN_ID") or f"adhoc-{int(time.time())}-{os.getpid()}"
+        run_dir_env = os.environ.get("GUARDRAIL_RUN_DIR")
+        if run_dir_env:
+            run_dir = Path(run_dir_env)
+            if not run_dir.is_absolute():
+                run_dir = root / run_dir
+        else:
+            runs_dir = config.get("logs_dir") or ".api-guardrail/runs"
+            if str(runs_dir).replace("\\", "/").strip("/") == "logs/paid_api_runs":
+                runs_dir = ".api-guardrail/runs"   # never recreate the pre-1.17 default
+            runs_root = Path(runs_dir) if Path(runs_dir).is_absolute() else root / runs_dir
+            run_dir = runs_root / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
 
         # -- approval -----------------------------------------------------

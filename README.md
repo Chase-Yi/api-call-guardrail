@@ -203,6 +203,14 @@ continues **count-only** (calls counted and capped, cost not tracked) or with ex
 `guardrail.track()` calls, and on Python `guardrail.py check` keeps failing its `recost
 installed` row so nobody mistakes the run for protected.
 
+**Windows, macOS and Linux are supported equally.** The CLI is standard-library Python
+3.9+ with `pathlib` paths throughout; the dashboard detaches with `DETACHED_PROCESS` on
+Windows and `start_new_session` elsewhere; the Node brake uses only `node:fs` / `node:path`
+and the same environment contract. Use `python3` instead of `python` on macOS/Linux when
+that is the interpreter on `PATH`. Whichever OS you use, the skill creates exactly one
+folder in your project — `.api-guardrail/` — and every plan, approval, ledger entry, run
+artifact and dashboard state file lives inside it.
+
 For a Node project the SDK is only telemetry; **the brake is the runtime this skill ships**.
 Copy `assets/node/guardrail.cjs` (and `guardrail.mjs` for ESM) into the project — typically
 `tools/api-cost-guardrail/` — and require it on the first line of every entrypoint that can
@@ -229,10 +237,12 @@ A call no interceptor can see is metered explicitly by the application.
 7. **Evidence, not vibes.** A run ends with per-endpoint calls and cost, not "it passed".
 8. **Credentials come first.** A production key inside a development loop is how a test run
    becomes an invoice — and how a secret becomes public.
-9. **Nothing is configured behind your back.** The skill writes only inside your project
-   (`.api-guardrail/`, `logs/paid_api_runs/`). It will not touch `AGENTS.md`, `CLAUDE.md`,
+9. **Nothing is configured behind your back.** The skill writes exactly one folder inside
+   your project — `.api-guardrail/` — and nothing else. It will not touch `AGENTS.md`, `CLAUDE.md`,
    `copilot-instructions.md`, Cursor rules, memory entries or startup hooks — the snippet in
-   `assets/` is there for **you** to paste. See `SECURITY.md`.
+   `assets/` is there for **you** to paste. Projects from older versions are migrated: the
+   former `logs/paid_api_runs/` tree is merged into `.api-guardrail/runs/` and the empty
+   `logs/` folder is removed. See `SECURITY.md`.
 
 ## What's inside
 

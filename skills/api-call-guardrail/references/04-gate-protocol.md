@@ -13,18 +13,18 @@ impossible to reuse for a different run.
   plans/<name>.json               scope of a run
   estimates/<name>.estimate.json  rendered estimate (informational only)
   approvals/<run_id>.json         THE token
-logs/paid_api_runs/<run_id>/
-  plan.json            copy of the plan, immutable
-  approval.json        copy of the approval token
-  manifest.json        command, cwd, host, start time
-  runtime_started.json written by guardrail_runtime.start()
-  runtime.json         per-endpoint attempts, written at exit
-  breach.json          written only when the ceiling was crossed
-  actual.json          reconciliation, written by `run`
-  report.md            human-readable summary, written by `report`
-logs/paid_api_runs/api_call_log.jsonl
-  one line per run: run_id, the window the program occupied (started_at, ended_at,
-  duration_s), predicted vs actual calls and USD, and per endpoint {calls, usd}.
+  runs/<run_id>/
+    plan.json            copy of the plan, immutable
+    approval.json        copy of the approval token
+    manifest.json        command, cwd, host, start time
+    runtime_started.json written by guardrail_runtime.start()
+    runtime.json         per-endpoint attempts, written at exit
+    breach.json          written only when the ceiling was crossed
+    actual.json          reconciliation, written by `run`
+    report.md            human-readable summary, written by `report`
+  runs/api_call_log.jsonl
+    one line per run: run_id, the window the program occupied (started_at, ended_at,
+    duration_s), predicted vs actual calls and USD, and per endpoint {calls, usd}.
   Rewritten from the run directories by `run` and `report`; printed by `log`.
 ```
 
@@ -83,10 +83,11 @@ lists the endpoints with no price; and `budget.max_usd` is `null` while `budget.
 **the number the user chose** (`confirm --count-only` refuses to run without it).
 
 **`run_id` is the moment of approval.** It is `run-YYYYMMDDHHMMSS`, so runs sort
-chronologically by name. Uniqueness is enforced by claiming `logs/paid_api_runs/<run_id>/`
+chronologically by name. Uniqueness is enforced by claiming `.api-guardrail/runs/<run_id>/`
 atomically: a second approval in the same second becomes `…-2`, then `…-3`. Because a run id
 becomes a directory name, every command that accepts one (`--run-id`, the `run_id` inside an
-approval) validates it — no separators, no `..`.
+approval) validates it — no separators, no `..`, no trailing dot and no Windows device names
+(`CON`, `NUL`, `COM1`…), so a project keeps working when it is moved between Windows and macOS.
 
 ## 3. Verification rules
 
@@ -310,7 +311,7 @@ budget for the repo; fail the job when the estimate exceeds the policy ceiling. 
 
 ## 8. Audit and revocation
 
-- Every artifact is JSON with an ISO timestamp; `logs/paid_api_runs/` is the audit log.
+- Every artifact is JSON with an ISO timestamp; `.api-guardrail/runs/` is the audit log.
 - To revoke: delete or move `approvals/<run_id>.json`, or edit the plan (hash changes).
 - `build_approval` records `guardrail_version`; after upgrading the skill, old approvals
   remain valid for their plan but should be re-minted if the schema changed.

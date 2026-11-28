@@ -11,7 +11,7 @@ Data sources
         "metrics":[{"provider":"...","endpoint":"...","requestCount":12,
                     "estimatedCostCents":24.0,...}]}
 
-2. guardrail run artifacts : ``<repo>/<logs_dir>/<run_id>/{approval,actual,manifest,runtime,breach}.json``
+2. guardrail run artifacts : ``<repo>/.api-guardrail/runs/<run_id>/{approval,actual,manifest,runtime,breach}.json``
 3. guardrail price catalog : ``<repo>/.api-guardrail/pricing.json``
 
 Everything runs on 127.0.0.1, no external assets, no CDN, no telemetry of its own.
@@ -282,7 +282,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </div>
 
 <footer>
-  Local only &middot; reads recost NDJSON + <span class="mono">logs/paid_api_runs</span> &middot;
+  Local only &middot; reads recost NDJSON + <span class="mono">.api-guardrail/runs</span> &middot;
   prices from recost registry and <span class="mono">.api-guardrail/pricing.json</span> &middot;
   this panel closes itself when you close the tab
 </footer>

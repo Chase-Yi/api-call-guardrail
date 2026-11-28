@@ -15,7 +15,7 @@ description: >
   mandatory human confirmation gate, a runtime circuit breaker, and a local dashboard that
   opens after every run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.16.0
+version: 1.17.0
 ---
 
 # API Cost Guardrail
@@ -457,7 +457,7 @@ factor, and bound both the run and the day.
 | 2b. Allowance | `guardrail.py limits --set …` | `.api-guardrail/config.json` → `daily_limits` | every billable endpoint has a daily cap |
 | 3. Estimate | `guardrail.py estimate --plan …` | `.api-guardrail/estimates/*.json` | exit code 0 (not 3), no daily-cap warnings |
 | 4. Confirm | `guardrail.py confirm --plan …` | `.api-guardrail/approvals/<run_id>.json` | the user saw the numbers and said go |
-| 5. Run | `guardrail.py run --approval … -- <cmd>` | `logs/paid_api_runs/<run_id>/*` plus one line in `logs/paid_api_runs/api_call_log.jsonl` | exit code ≠ 4, dashboard opened |
+| 5. Run | `guardrail.py run --approval … -- <cmd>` | `.api-guardrail/runs/<run_id>/*` plus one line in `.api-guardrail/runs/api_call_log.jsonl` | exit code ≠ 4, dashboard opened |
 | 6. Report | `guardrail.py report --run-id …` | `report.md` | predicted vs actual explained |
 
 #### Every command, in one place
@@ -1051,8 +1051,8 @@ python scripts/guardrail.py run \
 `run` validates the approval against the *current* plan and price catalog, injects the
 budget into the child environment, executes it, then:
 
-1. writes `logs/paid_api_runs/<run_id>/actual.json`,
-2. appends one line per run to `logs/paid_api_runs/api_call_log.jsonl` — the window it
+1. writes `.api-guardrail/runs/<run_id>/actual.json`,
+2. appends one line per run to `.api-guardrail/runs/api_call_log.jsonl` — the window it
    occupied, the calls and the cost of each endpoint inside that window,
 3. prints predicted vs actual per endpoint,
 4. **opens the local dashboard in the browser** — give the user that URL in your summary.
@@ -1066,7 +1066,7 @@ If the child must be launched some other way (a test runner, an IDE, a container
 export the environment instead and run normally:
 
 ```bash
-# prints GUARDRAIL_RUN_ID=... GUARDRAIL_APPROVAL=... GUARDRAIL_MAX_USD=...
+# prints GUARDRAIL_RUN_ID=... GUARDRAIL_RUN_DIR=... GUARDRAIL_APPROVAL=... GUARDRAIL_MAX_USD=...
 eval "$(python scripts/guardrail.py run --approval .api-guardrail/approvals/run-….json --export-env)"
 python -m pytest tests/e2e -k paid
 python scripts/guardrail.py report --run-id "$GUARDRAIL_RUN_ID"
@@ -1084,15 +1084,26 @@ Keep the guardrail scripts in a neutral place so several repositories can share 
 
 ```
 <repo>/                       <- project under guardrail
-  .api-guardrail/             <- config, pricing, inventory, plans, approvals
-  logs/paid_api_runs/         <- one directory per run
-    api_call_log.jsonl        <- one line per run: window, calls, cost per endpoint
+  .api-guardrail/             <- the only folder the skill creates
+    config.json pricing.json inventory.json plans/ approvals/
+    runs/                     <- one directory per run, largest forever
+      api_call_log.jsonl      <- one line per run: window, calls, cost per endpoint
   tools/api-cost-guardrail/   <- this skill (vendored or submodule)
 ```
 
 Run `python tools/api-cost-guardrail/scripts/guardrail.py --root . <command>`, or copy
 `scripts/` into `scripts/` for a single-repo setup (the commands in this document assume
-that).
+that). On macOS/Linux use `python3` when `python` is not on `PATH`.
+
+**Exactly one folder, forever.** `init` creates `.api-guardrail/` and nothing else in the
+project. Every later command — `scan`, `price`, `confirm`, `run`, `report`, `daily`, `log`,
+`status`, the dashboard state — writes only inside it. `logs/`, `logs_dir` siblings and
+per-run folders at the project root do not exist in this design. Projects initialised by a
+pre-1.17 version are migrated, not abandoned: `init` (and the first `run`) merges the old
+`logs/paid_api_runs/` tree into `.api-guardrail/runs/`, removes the empty `logs/` folder,
+and rewrites the old `logs_dir` value. A stale config that still names
+`logs/paid_api_runs` is treated as `.api-guardrail/runs`, so no command can recreate the
+old tree.
 
 ### 5.2 Python — the application under test
 
@@ -1186,7 +1197,7 @@ a dependency-free file that enforces the same two limits as `guardrail_runtime.p
 
 | It reads | It writes |
 |---|---|
-| `GUARDRAIL_RUN_ID`, `GUARDRAIL_APPROVAL`, `GUARDRAIL_ROOT`, `GUARDRAIL_PROJECT_ID`, `GUARDRAIL_MAX_USD`, `GUARDRAIL_MAX_CALLS`, `GUARDRAIL_PRICING_MODE`, `GUARDRAIL_ALLOW_UNPRICED`, `GUARDRAIL_ON_BREACH` | `runtime_started.json` at start, `breach.json` on a trip, one line per call in `.api-guardrail/ledger/` |
+| `GUARDRAIL_RUN_ID`, `GUARDRAIL_RUN_DIR`, `GUARDRAIL_APPROVAL`, `GUARDRAIL_ROOT`, `GUARDRAIL_PROJECT_ID`, `GUARDRAIL_MAX_USD`, `GUARDRAIL_MAX_CALLS`, `GUARDRAIL_PRICING_MODE`, `GUARDRAIL_ALLOW_UNPRICED`, `GUARDRAIL_ON_BREACH` | `runtime_started.json` at start, `breach.json` on a trip, one line per call in `.api-guardrail/ledger/` |
 
 It reads the same `.api-guardrail/config.json` and `pricing.json` (`exclude_hosts`,
 `exclude_patterns`, `daily_limits`, `custom_rules`, `overrides`).
@@ -1411,7 +1422,7 @@ cost starts it (or reuses the running one) and opens it in the user's browser.**
 | `daily` | opens, focused on the most recent run |
 | `log` / `status` | opens, focused on the most recent run |
 
-- **One panel per project.** The process is recorded in `<logs_dir>/dashboard.json` and
+- **One panel per project.** The process is recorded in `.api-guardrail/runs/dashboard.json` and
   reused, so a second command does not open a second tab. A panel is only reused when it
   answers **and** reports the same project root.
 - **It runs windowless.** The panel is started with a GUI-subsystem interpreter and detached
@@ -1443,7 +1454,7 @@ no way for the user to see them live is a weaker answer than the same table plus
 It reads three things and nothing else:
 
 - recost local telemetry — `$RECOST_LOCAL_DIR/*.jsonl`, default `~/.recost/local-telemetry/`
-- `logs/paid_api_runs/<run_id>/{approval,actual,manifest,runtime,breach}.json`
+- `.api-guardrail/runs/<run_id>/{approval,actual,manifest,runtime,breach}.json`
 - `.api-guardrail/pricing.json`
 
 When the telemetry is empty the panel falls back to the run's `runtime.json` and then to its
@@ -1583,7 +1594,7 @@ keep in mind that none of them is optional because the run "looks small".
 
 ### The run log the skill keeps
 
-`logs/paid_api_runs/api_call_log.jsonl` is the memory of every run: **one JSON object per
+`.api-guardrail/runs/api_call_log.jsonl` is the memory of every run: **one JSON object per
 run**, each one describing the window a single execution occupied and what every endpoint
 cost inside it.
 

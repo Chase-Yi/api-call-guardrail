@@ -7,7 +7,7 @@ human or automated — can check each claim against the code.
 
 | Action | Where | Consent |
 |---|---|---|
-| Creates `.api-guardrail/` and `logs/paid_api_runs/` | your project | part of running the tool you asked for |
+| Creates one folder, `.api-guardrail/` (and nothing else in your project) | your project | part of running the tool you asked for |
 | Seeds daily allowances and writes approvals | `.api-guardrail/` in your project | the approval is shown to you before it exists |
 | Patches `urllib3` / `httpx` / `aiohttp` **inside your own process** | started by the two lines you added at your entrypoint | your edit, your process, nothing global |
 | Opens a dashboard | `http://127.0.0.1:<port>` | local only; disable with `--no-open` |
@@ -47,8 +47,8 @@ what malicious skills use. This one draws the line in the opposite direction:
 
 - it **forbids** the agent from writing any instruction file, memory entry, or startup hook,
   even after asking — the text in `assets/agents-snippet.md` is for the human to paste;
-- everything it does write stays **inside your project** (`.api-guardrail/`,
-  `logs/paid_api_runs/`), where it is a reviewable diff that travels with the code;
+- everything it does write stays **inside one folder in your project** (`.api-guardrail/`),
+  where it is a reviewable diff that travels with the code;
 - it **adds** cost discipline; it never disables a safeguard, asks for credentials, or grants
   itself new tools;
 - deleting `.api-guardrail/` and the two entrypoint lines removes the behaviour entirely.

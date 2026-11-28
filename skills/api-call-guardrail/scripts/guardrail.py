@@ -38,6 +38,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import webbrowser
@@ -45,16 +46,25 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.16.0"
+VERSION = "1.17.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
-DEFAULT_RUNS_DIR = "logs/paid_api_runs"
+DEFAULT_RUNS_DIR = ".api-guardrail/runs"
+LEGACY_RUNS_DIR = "logs/paid_api_runs"
+RESERVED_RUN_IDS = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} \
+    | {f"lpt{i}" for i in range(1, 10)}
 ASSET_PRICES = "recost_builtin_prices.json"
 RUN_LOG_NAME = "api_call_log.jsonl"
 DASHBOARD_STATE = "dashboard.json"
 MODE_COST = "cost"
 MODE_COUNT_ONLY = "count-only"
+
+
+def _is_legacy_logs_dir(value: Any) -> bool:
+    """True for the pre-1.17 default, in any separator/case style."""
+    normalized = re.sub(r"/+", "/", str(value or "").replace("\\", "/")).strip("/")
+    return normalized.lower() == LEGACY_RUNS_DIR
 
 EXIT_OK = 0
 EXIT_GATE_BLOCKED = 2
@@ -67,13 +77,13 @@ STANDALONE_SCRIPTS = {"guardrail.py", "guardrail_runtime.py", "guardrail_dashboa
 
 
 def self_cmd(*extra: str) -> str:
-    """`python <this file> ...` -- the hint we print must stay runnable wherever the skill lives."""
+    """`<python> <this file> ...` -- the hint must stay runnable wherever the skill lives."""
     script = Path(__file__).resolve()
     try:
         shown: Any = script.relative_to(Path.cwd().resolve())
     except ValueError:
         shown = script
-    return " ".join(["python", f'"{shown}"', *extra])
+    return " ".join([f'"{sys.executable}"', f'"{shown}"', *extra])
 
 
 def self_hint(fix: str, width: int = 74) -> str:
@@ -150,8 +160,8 @@ def ensure_dashboard(paths: Paths, run_id: Optional[str] = None, port: Optional[
 
     The panel must outlive the command that opened it — an in-process server dies the
     moment the CLI exits, leaving a dead tab. So it is started as a detached process and
-    recorded in ``<logs_dir>/dashboard.json``; the next `run`, `report`, `daily`, `log` or
-    `status` reuses that process instead of opening a second panel.
+    recorded in ``.api-guardrail/runs/dashboard.json``; the next `run`, `report`, `daily`,
+    `log` or `status` reuses that process instead of opening a second panel.
     """
     state_path = paths.runs_root() / DASHBOARD_STATE
     if os.environ.get("GUARDRAIL_NO_DASHBOARD"):
@@ -365,6 +375,13 @@ def read_json(path: Path, default: Any = None, strict: bool = False) -> Any:
             _WARNED_BAD_JSON.add(str(path))
             warn(f"ignoring invalid JSON in {path}: {exc}")
         return default
+    except OSError as exc:
+        if strict:
+            die(f"cannot read {path}: {exc}", EXIT_USAGE)
+        if str(path) not in _WARNED_BAD_JSON:
+            _WARNED_BAD_JSON.add(str(path))
+            warn(f"cannot read {path}: {exc}")
+        return default
     # When the caller asked for an object, a hand-edited array or scalar is not one:
     # returning it would turn every later `.get` into a traceback.
     if isinstance(default, dict) and not isinstance(value, dict):
@@ -377,11 +394,18 @@ def read_json(path: Path, default: Any = None, strict: bool = False) -> Any:
 
 def write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
-        json.dump(obj, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(obj, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def die(message: str, code: int = EXIT_USAGE) -> "None":
@@ -433,9 +457,14 @@ def count(n: Optional[float]) -> str:
 
 
 def safe_run_id(value: Any, label: str = "--run-id") -> str:
-    """A run id becomes a directory name: no separators, no `..`, nothing exotic."""
+    """A run id becomes a directory name: no separators, no `..`, nothing exotic.
+
+    Names that only work on one OS are rejected everywhere: the skill must behave the
+    same when a project is moved between Windows and macOS.
+    """
     rid = str(value or "").strip()
-    if (not rid or len(rid) > 120 or ".." in rid
+    if (not rid or rid in {".", ".."} or len(rid) > 120 or ".." in rid
+            or rid.endswith(".") or rid.split(".", 1)[0].lower() in RESERVED_RUN_IDS
             or not re.fullmatch(r"[A-Za-z0-9._-]+", rid)):
         die(f"{label} is not a valid run id: {value!r}", EXIT_USAGE)
     return rid
@@ -618,11 +647,20 @@ class Paths:
         self.assets = Path(__file__).resolve().parent.parent / "assets"
         self.builtin_prices = self.assets / ASSET_PRICES
 
-    def runs_root(self) -> Path:
+    def effective_logs_dir(self) -> str:
+        """Config `logs_dir`, with the old `logs/paid_api_runs` default normalised away.
+
+        A project upgraded without re-running `init` keeps its old config.json. That
+        value must never authorise writing outside `.api-guardrail/` again.
+        """
         cfg = read_json(self.config, {}) or {}
         rel = cfg.get("logs_dir") or DEFAULT_RUNS_DIR
-        if not isinstance(rel, str) or not rel.strip():
-            rel = DEFAULT_RUNS_DIR        # a hand-edited config must not crash every command
+        if not isinstance(rel, str) or not rel.strip() or _is_legacy_logs_dir(rel):
+            return DEFAULT_RUNS_DIR     # a hand-edited config must not crash every command
+        return rel.strip()
+
+    def runs_root(self) -> Path:
+        rel = self.effective_logs_dir()
         p = Path(rel)
         return p if p.is_absolute() else self.root / p
 
@@ -3173,9 +3211,77 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def _move_merge(src: Path, dest: Path, counter: List[int]) -> None:
+    """Move `src` to `dest`, merging directories and never overwriting a file."""
+    if src.is_dir() and not src.is_symlink():
+        dest.mkdir(parents=True, exist_ok=True)
+        for item in list(src.iterdir()):
+            _move_merge(item, dest / item.name, counter)
+        try:
+            src.rmdir()
+        except OSError:
+            pass
+        return
+    if dest.exists():
+        return  # a newer artifact already sits there
+    try:
+        shutil.move(str(src), str(dest))
+        counter[0] += 1
+    except OSError as exc:
+        warn(f"could not move {src} into {dest}: {exc}")
+
+
+def _migrate_legacy_runs(paths: Paths) -> None:
+    """Move the pre-1.17 ``logs/paid_api_runs`` tree into ``.api-guardrail/runs`` once.
+
+    The skill owns exactly one directory in the project. A project initialised by an
+    older version keeps its history: the run folders move, and the legacy `logs/` folder
+    disappears when nothing else lives there.
+    """
+    legacy = paths.root / "logs" / "paid_api_runs"
+    target = paths.root / DEFAULT_RUNS_DIR
+    try:
+        if not legacy.is_dir() or legacy.resolve() == target.resolve():
+            return
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        warn(f"could not migrate logs/paid_api_runs: {exc}")
+        return
+    moved = [0]
+    for child in list(legacy.iterdir()):
+        _move_merge(child, target / child.name, moved)
+    try:
+        legacy.rmdir()
+    except OSError:
+        pass
+    try:
+        (paths.root / "logs").rmdir()
+    except OSError:
+        pass
+    if moved[0]:
+        info(f"moved {moved[0]} run artifact(s) from logs/paid_api_runs into {DEFAULT_RUNS_DIR}")
+
+
+def _ensure_run_root(paths: Paths) -> None:
+    """Upgraded projects keep their history even if `init` was never run again."""
+    if paths.effective_logs_dir() == DEFAULT_RUNS_DIR:
+        _migrate_legacy_runs(paths)
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
-    paths.state.mkdir(parents=True, exist_ok=True)
+    try:
+        paths.state.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        die(f"cannot create {paths.state}: {exc}", EXIT_USAGE)
+    if paths.effective_logs_dir() == DEFAULT_RUNS_DIR:
+        _migrate_legacy_runs(paths)   # only when the project did not choose another root
+    if paths.config.exists():
+        cfg = read_json(paths.config, {}) or {}
+        if _is_legacy_logs_dir(cfg.get("logs_dir")):
+            cfg["logs_dir"] = DEFAULT_RUNS_DIR
+            write_json(paths.config, cfg)
+            info(f"config logs_dir -> {DEFAULT_RUNS_DIR}")
     paths.plans.mkdir(exist_ok=True)
     paths.approvals.mkdir(exist_ok=True)
     paths.runs_root().mkdir(parents=True, exist_ok=True)
@@ -3706,8 +3812,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             die("refusing to run an uninstrumented program", EXIT_UNINSTRUMENTED)
 
     run_id = safe_run_id(approval["run_id"], "approval run_id")
+    _ensure_run_root(paths)   # upgraded project: move old artifacts before writing
     run_dir = paths.run_dir(run_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        die(f"cannot create run directory {run_dir}: {exc}", EXIT_USAGE)
 
     budget = approval.get("budget", {})
     if not isinstance(budget, dict):
@@ -3717,6 +3827,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     env = os.environ.copy()
     env.update({
         "GUARDRAIL_RUN_ID": run_id,
+        "GUARDRAIL_RUN_DIR": str(run_dir),
         "GUARDRAIL_APPROVAL": str(approval_path),
         "GUARDRAIL_ROOT": str(paths.root),
         "GUARDRAIL_MAX_CALLS": str(budget.get("max_calls") or ""),
@@ -3739,9 +3850,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     if args.export_env:
         keys = [
-            "GUARDRAIL_RUN_ID", "GUARDRAIL_APPROVAL", "GUARDRAIL_ROOT", "GUARDRAIL_MAX_USD",
-            "GUARDRAIL_MAX_CALLS", "GUARDRAIL_ON_BREACH", "GUARDRAIL_REQUIRE_APPROVAL",
-            "GUARDRAIL_PRICING_MODE", "GUARDRAIL_ALLOW_UNPRICED", "GUARDRAIL_PROJECT_ID",
+            "GUARDRAIL_RUN_ID", "GUARDRAIL_RUN_DIR", "GUARDRAIL_APPROVAL", "GUARDRAIL_ROOT",
+            "GUARDRAIL_MAX_USD", "GUARDRAIL_MAX_CALLS", "GUARDRAIL_ON_BREACH",
+            "GUARDRAIL_REQUIRE_APPROVAL", "GUARDRAIL_PRICING_MODE",
+            "GUARDRAIL_ALLOW_UNPRICED", "GUARDRAIL_PROJECT_ID",
         ]
         for key in keys:
             print(f"{key}={env.get(key, '')}")
@@ -3964,6 +4076,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_report(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
+    _ensure_run_root(paths)
     run_id = safe_run_id(args.run_id)
     run_dir = paths.run_dir(run_id)
     actual_doc = read_json(run_dir / "actual.json")
@@ -4052,6 +4165,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
+    _ensure_run_root(paths)
     run_id = safe_run_id(args.run_id) if args.run_id else None
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import guardrail_dashboard as dash  # type: ignore
@@ -4179,6 +4293,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_log(args: argparse.Namespace) -> int:
     """Every run as one row: the window it occupied, its calls, and its cost."""
     paths = Paths(args.root)
+    _ensure_run_root(paths)
     entries = read_api_call_log(paths)
     if not entries:
         die("no runs in the log yet -- `guardrail.py run` writes one line per run", EXIT_USAGE)
@@ -4223,6 +4338,7 @@ def cmd_log(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
+    _ensure_run_root(paths)
     root = paths.runs_root()
     if not root.is_dir():
         die("no runs yet -- run `guardrail.py init` then a gated run", EXIT_USAGE)

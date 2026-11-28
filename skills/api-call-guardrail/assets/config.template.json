@@ -3,7 +3,7 @@
   "project_id": "my-project",
   "require_approval": true,
   "currency": "USD",
-  "logs_dir": "logs/paid_api_runs",
+  "logs_dir": ".api-guardrail/runs",
   "budget": {
     "default_max_usd": 5.0,
     "tolerance_pct": 10,

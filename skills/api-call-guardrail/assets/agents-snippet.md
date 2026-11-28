@@ -64,7 +64,7 @@ knows it. Asking for a **budget** is not.
 **After the run** — actual calls, actual cost, delta vs the estimate, remaining daily
 allowance, **and the dashboard URL**. The panel opens itself on `run`, `report`, `daily`,
 `log` and `status`; quote its URL so the user can watch it live. "It passed" is not a report.
-`run` also appends one line to `logs/paid_api_runs/api_call_log.jsonl`: the window the
+`run` also appends one line to `.api-guardrail/runs/api_call_log.jsonl`: the window the
 program occupied and what each endpoint cost inside it. Read it with `guardrail.py log`
 before quoting a "typical" cost.
 

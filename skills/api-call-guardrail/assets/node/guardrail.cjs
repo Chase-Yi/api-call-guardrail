@@ -480,9 +480,20 @@ function init(options) {
 
   const runId = env.GUARDRAIL_RUN_ID || 'direct';
   const approvalPath = env.GUARDRAIL_APPROVAL || '';
-  const runDir = env.GUARDRAIL_RUN_ID
-    ? path.join(root, 'logs', 'paid_api_runs', env.GUARDRAIL_RUN_ID)
-    : '';
+  let runDir = '';
+  if (env.GUARDRAIL_RUN_DIR) {
+    runDir = path.isAbsolute(env.GUARDRAIL_RUN_DIR)
+      ? path.resolve(env.GUARDRAIL_RUN_DIR)
+      : path.resolve(root, env.GUARDRAIL_RUN_DIR);
+  } else if (env.GUARDRAIL_RUN_ID) {
+    let configured = typeof cfg.logs_dir === 'string' && cfg.logs_dir.trim()
+      ? cfg.logs_dir.trim() : '.api-guardrail/runs';
+    if (configured.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') === 'logs/paid_api_runs') {
+      configured = '.api-guardrail/runs';
+    }
+    const logsRoot = path.isAbsolute(configured) ? configured : path.join(root, configured);
+    runDir = path.join(logsRoot, env.GUARDRAIL_RUN_ID);
+  }
   const pricingMode = env.GUARDRAIL_PRICING_MODE || MODE_COST;
   const blockUnpriced = pricingMode === MODE_COUNT_ONLY
     ? envFlag('GUARDRAIL_BLOCK_UNPRICED')

@@ -27,7 +27,7 @@ behaviour.
 
 `guardrail.py` starts the panel through `ensure_dashboard()`:
 
-1. read `<logs_dir>/dashboard.json` → `{pid, port, url, run_id, started_at}`;
+1. read `.api-guardrail/runs/dashboard.json` → `{pid, port, url, run_id, started_at}`;
 2. if `GET /api/state` on that port answers **and reports the same `root`**, reuse it and just
    open the browser;
 3. otherwise spawn a windowless child (base interpreter's `pythonw`, `--no-open`, detached and
@@ -72,11 +72,11 @@ number the human approved. Each row carries a `usd_source` so the origin is visi
 ### 2.2 Guardrail run artifacts
 
 ```
-logs/paid_api_runs/<run_id>/approval.json   -> predicted scope + budget
-logs/paid_api_runs/<run_id>/actual.json     -> reconciliation + child exit code
-logs/paid_api_runs/<run_id>/manifest.json   -> command, start time
-logs/paid_api_runs/<run_id>/runtime.json    -> per-endpoint attempts from the breaker
-logs/paid_api_runs/<run_id>/breach.json     -> present only on a breach
+.api-guardrail/runs/<run_id>/approval.json   -> predicted scope + budget
+.api-guardrail/runs/<run_id>/actual.json     -> reconciliation + child exit code
+.api-guardrail/runs/<run_id>/manifest.json   -> command, start time
+.api-guardrail/runs/<run_id>/runtime.json    -> per-endpoint attempts from the breaker
+.api-guardrail/runs/<run_id>/breach.json     -> present only on a breach
 ```
 
 `runtime.json` is also a **fallback**: a program that meters calls itself
