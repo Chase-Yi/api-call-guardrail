@@ -25,8 +25,8 @@ human or automated — can check each claim against the code.
 ## What it never does
 
 - **No telemetry, no analytics, no phone-home.** This skill sends nothing anywhere.
-- **No network calls of its own** beyond `127.0.0.1`. The only outbound traffic is what your
-  program already sends; the skill does not browse or fetch external content.
+- **No network calls of its own** beyond `127.0.0.1`. The only outbound traffic is what
+  your program already sends.
 - **Never prints, logs, or copies a secret.** The scanner reports key *names* and locations
   (`declared at .env:2, read at src/client.py:6`), never values.
 - **No `curl | bash`, no remote scripts, no install-time code.** The three scripts are

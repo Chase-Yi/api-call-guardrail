@@ -30,7 +30,7 @@ python tools/api-cost-guardrail/scripts/guardrail.py --root . check
 # 1. Discover: what can spend money, and which lines are dangerous?
 python tools/api-cost-guardrail/scripts/guardrail.py --root . scan --top 40
 
-# 2. Price ONE API call: ask the user; do not browse or fetch external content
+# 2. Price ONE API call: ask the user for their number or invoice
 #    (recost built-in numbers are rough averages - never budget with them)
 python tools/api-cost-guardrail/scripts/guardrail.py --root . price --set "provider::endpoint=<price>" --currency <unit> --source "<URL, invoice, or user-provided>"
 
@@ -88,8 +88,8 @@ before quoting a "typical" cost.
 - Every price is for a single call, in the currency/unit the user states (USD, CNY, credits,
   ...). Record it with `--currency`; never silently relabel it as USD. If the vendor bills per
   record, page or token, convert it and show the conversion.
-- Get it from the user or an invoice line, and put that source in `--source`. Do not browse
-  or fetch external pages. If the user does not know the number, run count-only.
+- Get it from the user or an invoice line, and put that source in `--source`. If the user
+  does not know the number, run count-only.
 - Never use a `recost:builtin` number as a budget figure. It is a rough average for ranking
   endpoints, nothing more.
 

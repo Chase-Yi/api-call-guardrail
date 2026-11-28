@@ -108,7 +108,7 @@ The skill is written for the agent. You answer two questions and then read the r
 | Puts the program under the runtime, then verifies the brakes are actually wired | — |
 | Scans the repository: which config keys reach which code, which call sites can multiply, which API keys exist | Reads the danger list; says test or production for each key |
 | Names the call sites that buy the same payload over and over, with the line and the cost | Reviews them, and decides whether to switch that path to a recorded fixture |
-| Works out the real cost of one API call by asking you; it never browses or fetches a page | Gives a price, or chooses count-only |
+| Works out the real cost of one API call by asking you for the number | Gives a price, or chooses count-only |
 | Multiplies the call count and shows the estimate, the ceiling and the daily allowance | Says go, reduce scope, or cancel |
 | Runs once under those limits, then opens the dashboard | Reads calls, cost and the delta |
 | Tells you every API key that looks like production, and what to do about it | Decides |

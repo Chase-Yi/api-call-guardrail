@@ -15,7 +15,7 @@ description: >
   mandatory human confirmation gate, a runtime circuit breaker, and a local dashboard that
   opens after every run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.19.2
+version: 1.19.3
 ---
 
 # API Cost Guardrail
@@ -763,10 +763,9 @@ unit. If the vendor bills per record, page or token, give me the unit and the av
 per call; I will convert it.
 ```
 
-**b. Use only a number supplied by the user or their own invoice.** Do not browse, search, or
-fetch external content. If the user sends a link, ask them to paste the number and a short
-source label instead; opening third-party pages is outside this task. Only the number and
-the source label are used.
+**b. Use only a number supplied by the user or their own invoice.** If the user sends a
+link, ask them to paste the number and a short source label instead. Only that number and
+label are used.
 
 ```bash
 python scripts/guardrail.py price --set "vendor::order_detail=0.12" \
@@ -1239,7 +1238,7 @@ layer that solves the problem.
 | **L0 — config** | `pricing.json` (`custom_rules`, `overrides`), `config.json` (`scan.extra_call_patterns`, `exclude_hosts`, `daily_limits`) | yes |
 | **L1 — project adapter** | a file in the project that calls `guardrail.start(max_usd=…)` or wraps an opaque client in `guardrail.track()` | yes |
 | **L2 — vendored copy** | `tools/api-cost-guardrail/`, a copy the project owns and may patch | yes, it is yours |
-| **L3 — edit the installed skill** | `~/.claude/skills/…`, `.github/skills/…` | **no — and never do it** |
+| **L3 — edit the installed skill** | the skill folder installed by the operator | **no — and never do it** |
 
 `scan.extra_call_patterns` is the answer to "the scanner does not see our client" — one
 regex in config beats a fork. A ceiling that differs per tenant is an L1 adapter, not a
