@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.15.2"
+VERSION = "1.15.3"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -365,11 +365,15 @@ def info(message: str) -> None:
 def money(usd: Optional[float]) -> str:
     if usd is None:
         return "?"
-    if usd == 0:
+    try:
+        value = float(usd)
+    except (TypeError, ValueError):
+        return "?"
+    if value == 0:
         return "$0.00"
-    if usd < 0.01:
-        return f"${usd:.6f}"
-    return f"${usd:,.2f}"
+    if value < 0.01:
+        return f"${value:.6f}"
+    return f"${value:,.2f}"
 
 
 def cost_text(usd: Optional[float], tracked: bool = True) -> str:
@@ -708,8 +712,18 @@ class PricingCatalog:
         if not isinstance(self.doc, dict):
             self.doc = {}
         self.currency = self.doc.get("currency", "USD")
-        overrides = self.doc.get("overrides", {})
-        self.overrides: Dict[str, Dict[str, Any]] = overrides if isinstance(overrides, dict) else {}
+        raw_overrides = self.doc.get("overrides", {})
+        self.overrides: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw_overrides, dict):
+            for key, value in raw_overrides.items():
+                if not isinstance(key, str):
+                    continue
+                if isinstance(value, dict):
+                    self.overrides[key] = value
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    # A hand-written `"provider::endpoint": 0.01` is a price, not a bug.
+                    self.overrides[key] = {"usd_per_call": float(value),
+                                           "source": "pricing.json:override"}
         custom = self.doc.get("custom_rules", [])
         self.custom_rules: List[Dict[str, Any]] = (
             [r for r in custom if isinstance(r, dict)] if isinstance(custom, list) else [])
@@ -788,6 +802,10 @@ class PricingCatalog:
             entry["provider"] = provider
             entry["endpoint"] = endpoint
             entry.setdefault("usd_per_call", None)
+            override = self.overrides.get(f"{provider}::{endpoint}")
+            if isinstance(override, dict) and override.get("usd_per_call") is not None:
+                entry["usd_per_call"] = override["usd_per_call"]
+                entry["source"] = override.get("source", "pricing.json:override")
             return entry
 
         for rule in self.builtin_rules:
@@ -801,6 +819,10 @@ class PricingCatalog:
             entry = dict(rule)
             entry["provider"] = provider
             entry["endpoint"] = endpoint
+            override = self.overrides.get(f"{provider}::{endpoint}")
+            if isinstance(override, dict) and override.get("usd_per_call") is not None:
+                entry["usd_per_call"] = override["usd_per_call"]
+                entry["source"] = override.get("source", "pricing.json:override")
             return entry
 
         return None
@@ -810,7 +832,12 @@ class PricingCatalog:
         if entry is None:
             return None
         value = entry.get("usd_per_call")
-        return float(value) if value is not None else None
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
 
     # -- reporting --------------------------------------------------------
 
@@ -2651,8 +2678,19 @@ def run_id_from_window(window: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _iso_epoch(value: Any) -> Optional[float]:
+    """ISO-8601 to epoch seconds, or None. Used to keep a run's windows separate."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
 def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
-              catalog: Optional["PricingCatalog"] = None) -> Dict[str, Any]:
+              catalog: Optional["PricingCatalog"] = None,
+              since: Optional[str] = None) -> Dict[str, Any]:
     """Fold recost WindowSummary frames into totals.
 
     When a price catalog is supplied, cost is recomputed as ``calls * catalog_price``
@@ -2666,10 +2704,15 @@ def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
     calls = 0
     usd = 0.0
     errors = 0
+    since_ts = _iso_epoch(since) if since else None
 
     for w in windows:
         if run_id and run_id_from_window(w) != run_id:
             continue
+        if since_ts is not None:
+            w_ts = _iso_epoch(w.get("windowStart"))
+            if w_ts is not None and w_ts < since_ts - 1.0:
+                continue  # a window that closed before this execution started
         w_calls = 0
         w_usd = 0.0
         for m in w.get("metrics", []) or []:
@@ -2793,11 +2836,16 @@ def daily_config(paths: Paths) -> Dict[str, Any]:
     raw = cfg.get("daily_limits") or {}
     if not isinstance(raw, dict):
         raw = {}
+    default = raw.get("default") if isinstance(raw.get("default"), dict) else {}
+    global_rule = raw.get("global") if isinstance(raw.get("global"), dict) else {}
+    per_raw = raw.get("per_endpoint")
+    per = {str(k): v for k, v in per_raw.items() if isinstance(v, dict)} \
+        if isinstance(per_raw, dict) else {}
     return {
         "enabled": raw.get("enabled", True) is not False,
-        "default": raw.get("default") or {},
-        "per_endpoint": raw.get("per_endpoint") or {},
-        "global": raw.get("global") or {},
+        "default": default,
+        "per_endpoint": per,
+        "global": global_rule,
     }
 
 
@@ -3628,6 +3676,16 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"{key}={env.get(key, '')}")
         return EXIT_OK
 
+    # A re-used run id must not inherit the previous attempt's evidence: a stale
+    # breach would mark a clean run as breached, and a stale runtime_started file
+    # would mark an uninstrumented run as protected.
+    for stale in ("runtime_started.json", "breach.json", "actual.json", "report.md",
+                  "runtime.json"):
+        try:
+            (run_dir / stale).unlink()
+        except OSError:
+            pass
+
     started = now_iso()
     print()
     rule("RUN")
@@ -3675,7 +3733,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     cfg = read_json(paths.config, {}) or {}
     project_id = cfg.get("project_id") or None
     local_dir = recost_local_dir()
-    actuals = aggregate(iter_windows(local_dir, project_id), run_id, catalog=catalog)
+    actuals = aggregate(iter_windows(local_dir, project_id), run_id, catalog=catalog,
+                        since=started)
 
     # Processes that never imported the recost runtime still leave a runtime.json
     # behind via guardrail_runtime.stop(); use it so the numbers are never blank.

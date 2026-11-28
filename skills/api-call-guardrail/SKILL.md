@@ -15,7 +15,7 @@ description: >
   mandatory human confirmation gate, a runtime circuit breaker, and a local dashboard that
   opens after every run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.15.2
+version: 1.15.3
 ---
 
 # API Cost Guardrail

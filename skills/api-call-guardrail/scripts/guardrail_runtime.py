@@ -65,7 +65,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.15.2"
+VERSION = "1.15.3"
 
 
 # ---------------------------------------------------------------------------
@@ -189,8 +189,16 @@ class _Prices:
         if not isinstance(doc, dict):
             doc = {}
         self.currency = doc.get("currency", "USD")
-        overrides = doc.get("overrides", {})
-        self.overrides: Dict[str, Dict[str, Any]] = overrides if isinstance(overrides, dict) else {}
+        raw_overrides = doc.get("overrides", {})
+        self.overrides: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw_overrides, dict):
+            for key, value in raw_overrides.items():
+                if not isinstance(key, str):
+                    continue
+                if isinstance(value, dict):
+                    self.overrides[key] = value
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    self.overrides[key] = {"usd_per_call": float(value)}
         custom = doc.get("custom_rules", [])
         self.custom_rules: List[Dict[str, Any]] = (
             [r for r in custom if isinstance(r, dict)] if isinstance(custom, list) else [])
@@ -222,7 +230,14 @@ class _Prices:
             prefix = rule.get("path_prefix")
             if prefix and not path.startswith(prefix):
                 continue
-            return rule, rule.get("provider", "unknown"), rule.get("endpoint") or path
+            provider = rule.get("provider", "unknown")
+            endpoint = rule.get("endpoint") or path
+            override = self.overrides.get(f"{provider}::{endpoint}")
+            if isinstance(override, dict):
+                merged = dict(rule)
+                merged.update(override)
+                return merged, provider, endpoint
+            return rule, provider, endpoint
         for rule in self.builtin:
             if not _host_matches(rule.get("host_pattern", ""), host):
                 continue
@@ -232,7 +247,7 @@ class _Prices:
             provider = rule.get("provider", "unknown")
             endpoint = rule.get("endpoint") or path
             override = self.overrides.get(f"{provider}::{endpoint}")
-            if override is not None:
+            if isinstance(override, dict):
                 merged = dict(rule)
                 merged.update(override)
                 return merged, provider, endpoint
@@ -242,7 +257,7 @@ class _Prices:
     def resolve_key(self, provider: str, endpoint: str) -> Optional[float]:
         """Price a ``provider::endpoint`` pair directly, without a URL."""
         override = self.overrides.get(f"{provider}::{endpoint}")
-        if override is not None and override.get("usd_per_call") is not None:
+        if isinstance(override, dict) and override.get("usd_per_call") is not None:
             try:
                 return float(override["usd_per_call"])
             except (TypeError, ValueError):
@@ -519,7 +534,7 @@ class BudgetGuard:
             except (TypeError, ValueError):
                 price = None
         override = self.prices.overrides.get(f"{provider}::{endpoint}")
-        if override and override.get("usd_per_call") is not None:
+        if isinstance(override, dict) and override.get("usd_per_call") is not None:
             try:
                 price = float(override["usd_per_call"])
             except (TypeError, ValueError):

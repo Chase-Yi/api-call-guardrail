@@ -129,6 +129,19 @@ function cleanRule(raw) {
   return out;
 }
 
+function overridePrice(override) {
+  // `"provider::endpoint": 0.01` is a hand-written price, not a malformed entry.
+  if (override === null || override === undefined) return null;
+  if (typeof override === 'number') return Number.isFinite(override) ? override : null;
+  if (typeof override === 'object') {
+    if (override.usd_per_call === undefined || override.usd_per_call === null) return null;
+    const value = Number(override.usd_per_call);
+    return Number.isFinite(value) ? value : null;
+  }
+  const value = Number(override);
+  return Number.isFinite(value) ? value : null;
+}
+
 function normalizeLimits(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const per = src.per_endpoint && typeof src.per_endpoint === 'object' ? src.per_endpoint : {};
@@ -293,26 +306,19 @@ class Guard {
       const endpoint = rule.endpoint || pathName;
       let price = rule.usd_per_call === undefined || rule.usd_per_call === null
         ? null : Number(rule.usd_per_call);
-      const override = this.overrides[`${provider}::${endpoint}`];
-      if (override && override.usd_per_call !== undefined && override.usd_per_call !== null) {
-        price = Number(override.usd_per_call);
-      }
+      const override = overridePrice(this.overrides[`${provider}::${endpoint}`]);
+      if (override !== null) price = override;
       return { price: Number.isFinite(price) ? price : null, provider, endpoint };
     }
     const provider = host || 'unknown';
     const endpoint = pathName || '/';
-    const override = this.overrides[`${provider}::${endpoint}`];
-    const price = override && override.usd_per_call !== undefined && override.usd_per_call !== null
-      ? Number(override.usd_per_call) : null;
-    return { price: Number.isFinite(price) ? price : null, provider, endpoint };
+    const price = overridePrice(this.overrides[`${provider}::${endpoint}`]);
+    return { price, provider, endpoint };
   }
 
   priceForKey(provider, endpoint) {
-    const override = this.overrides[`${provider}::${endpoint}`];
-    if (override && override.usd_per_call !== undefined && override.usd_per_call !== null) {
-      const value = Number(override.usd_per_call);
-      return Number.isFinite(value) ? value : null;
-    }
+    const override = overridePrice(this.overrides[`${provider}::${endpoint}`]);
+    if (override !== null) return override;
     for (const rule of this.customRules) {
       if (rule.provider === provider && rule.endpoint === endpoint) {
         const value = Number(rule.usd_per_call);

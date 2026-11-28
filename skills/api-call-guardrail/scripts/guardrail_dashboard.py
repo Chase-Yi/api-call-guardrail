@@ -704,6 +704,8 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
     config = G.read_json(paths.config, {}) or {}
     project_id = config.get("project_id") or None
     local_dir = G.recost_local_dir()
+    run_dir = paths.run_dir(run_id) if run_id else None
+    manifest = G.read_json(run_dir / "manifest.json", {}) or {} if run_dir else {}
 
     catalog = None
     try:
@@ -713,12 +715,12 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
 
     windows = list(G.iter_windows(local_dir, project_id))
     try:
-        actual = G.aggregate(windows, run_id, catalog=catalog)
+        actual = G.aggregate(windows, run_id, catalog=catalog,
+                             since=manifest.get("started_at"))
     except Exception as exc:  # a corrupt pricing file must not blank the whole panel
         actual = {"calls": 0, "errors": 0, "usd": 0.0, "started_at": None,
                   "ended_at": None, "by_endpoint": [], "timeline": [], "error": str(exc)}
 
-    run_dir = paths.run_dir(run_id) if run_id else None
     approval = G.read_json(run_dir / "approval.json", {}) or {} if run_dir else {}
     breach = G.read_json(run_dir / "breach.json", {}) if run_dir else {}
     runtime = G.read_json(run_dir / "runtime.json", {}) or {} if run_dir else {}
