@@ -7,14 +7,15 @@ description: >
   reaches a paid API; whenever a task involves loops, retries, batches, pagination, or
   concurrency over a paid endpoint; or whenever the user asks for call-count estimates,
   cost estimates, spend limits, budget alerts, or a local API monitoring dashboard.
-  It combines three discovery methods that check each other — a per-line regex scan, a Python
-  `ast` syntax-tree scan (client aliases, multi-line calls, real loop nesting, `.env` →
+  It combines three discovery methods that check each other — a per-line regex scan, a
+  syntax-tree scan for both stacks (Python `ast`, plus a TypeScript/JavaScript structural
+  parser: client aliases, multi-line calls, real loop nesting, `.env` / `process.env` →
   call-site provenance), and your own reading of the code for intent — and adds the `recost`
-  Python SDK for runtime evidence of what actually fired. It then enforces a mandatory human
-  confirmation gate, a runtime circuit breaker, and a local dashboard that opens after every
-  run. Built for Python and TypeScript/JavaScript on Node.
+  or `@recost-dev/node` SDK for runtime evidence of what actually fired. It then enforces a
+  mandatory human confirmation gate, a runtime circuit breaker, and a local dashboard that
+  opens after every run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.13.0
+version: 1.14.0
 ---
 
 # API Cost Guardrail
@@ -34,7 +35,8 @@ version: 1.13.0
 skill folder installs no dependency. So the first action of a new setup is: detect the stack
 from the manifest and lockfile, show the user the one command (`pip install recost`, `uv add
 recost`, `npm install @recost-dev/node`, …), and run it only after they say yes. Python uses
-`recost`; Node uses `@recost-dev/node`. The exact table, the manager rules and the fallback
+`recost`; Node uses `@recost-dev/node` for telemetry and this skill's
+`assets/node/guardrail.cjs` for the brake. The exact table, the manager rules and the fallback
 when the user declines are in **Phase 0a**.
 
 > **The rule:** no agent runs code that can reach a billable API until a human has seen a
@@ -155,7 +157,8 @@ When the user asks "why does this exist", read `references/00` and summarise it 
 invent a story.
 
 **Installing this skill somewhere else.** Install from a source you have read. The folder is
-plain text — three standard-library Python files, seven reference documents, four JSON
+plain text — three standard-library Python files plus the Node runtime, eight reference
+documents, four JSON
 templates — so the honest path is: clone `Chase-Yi/api-cost-guardrail`, read `scripts/`, pin a
 commit, and copy `skills/api-call-guardrail/` into your agent's skills directory. A package
 runner or plugin marketplace works too, but then you are trusting whatever that channel served
@@ -307,15 +310,16 @@ When in doubt, use it. Scanning a repository costs nothing; missing a ceiling ca
 Finding every paid call in a real repository is not one job. It is three, they fail in
 different places, and the runtime is the fourth input that proves what actually fired.
 
-| | **1. Regex scan** (`guardrail.py scan`) | **2. Syntax tree** (`ast`, Python files) | **3. You, reading the code** |
+| | **1. Regex scan** (`guardrail.py scan`) | **2. Syntax tree** (`ast` for Python; a structural parser for TS/JS) | **3. You, reading the code** |
 |---|---|---|---|
-| Sees | every line matching a known call shape, in any scanned extension; indentation-based loop depth; config keys by proximity; credential names | real call structure: `self.session.get(...)`, multi-line calls, true loop nesting, client aliases (`session = requests.Session()`), helpers called from a loop, and **`.env` → call-site provenance** (`BASE = os.getenv("VENDOR_BASE_URL")` used in `f"{BASE}/v2/..."`) | intent: which loop is a batch over customers, which helper fetches reference data that never changes, which branch is dead, where the same payload is bought twice |
-| Cannot see | aliases, wrappers, and any line the pattern does not spell out | anything outside Python; dynamic dispatch; code that never runs | the real count, the cost, whether the host billed at all |
+| Sees | every line matching a known call shape, in any scanned extension; brace- or indentation-based loop depth; config keys by proximity; credential names | real call structure: `self.session.get(...)`, `this.http.get(...)`, multi-line calls, true loop nesting and `.forEach`/`.map` callbacks, client aliases (`session = requests.Session()`, `const api = axios.create()`), helpers called from a loop, and **env → call-site provenance** (`BASE = os.getenv("VENDOR_BASE_URL")` → `f"{BASE}/v2/..."`; `const BASE = process.env.VENDOR_BASE_URL` → `` `${BASE}/v2/...` ``) | intent: which loop is a batch over customers, which helper fetches reference data that never changes, which branch is dead, where the same payload is bought twice |
+| Cannot see | aliases, wrappers, and any line the pattern does not spell out | anything outside Python and TS/JS; type inference; dynamic dispatch; code that never runs | the real count, the cost, whether the host billed at all |
 | Proof it gives | `file:line` + risk reasons | `file:line` + provenance ("`BASE` → `VENDOR_BASE_URL`") + structural nesting | "`src/batch.py:138` re-fetches one record per row, 4,400 rows, 12 distinct ids" |
 
-`inventory.json` records `found_by: ["regex", "ast"]` per call site, so the report can say
-which methods saw each row. A site found by only one of them is not wrong — it is thin
-evidence, and worth re-reading before you put a number in front of the user.
+`inventory.json` records `found_by: ["regex", "ast"]` for Python and `["regex", "js"]` for
+TypeScript/JavaScript, so the report can say which methods saw each row. A site found by only
+one of them is not wrong — it is thin evidence, and worth re-reading before you put a number
+in front of the user.
 
 **The fourth input is the runtime.** `recost` counts what actually left the process; it is
 the only one of the four that can say "44 calls hit `vendor/order_detail`, costing $0.44".
@@ -342,7 +346,7 @@ up with a ceiling that was never enforced.
 | Stack | What the skill can actually enforce |
 |---|---|
 | **Python** | regex scan + syntax-tree scan, both brakes in-process (`requests` / `urllib3` / `httpx` / `aiohttp`), telemetry, dashboard, `.env` → call-site provenance |
-| **TypeScript / JavaScript (Node)** | regex scan, price / estimate / approval, dashboard from `@recost-dev/node` telemetry; the brake is a wrapper you add around the client |
+| **TypeScript / JavaScript (Node)** | regex scan + syntax-tree scan, price / estimate / approval, dashboard from `@recost-dev/node` telemetry; the brake is `assets/node/guardrail.cjs` (§5.4) |
 
 If the project is not one of these two, say so plainly and stop — recommend a gateway-level
 quota instead of pretending a static scan is a guardrail.
@@ -510,11 +514,19 @@ Python, no `--break-system-packages`, no `npm -g`, no `curl | bash`, no second l
 (`npm install` in a pnpm repository is a change nobody asked for). Install the one package
 and nothing else — do not add an HTTP client the project does not already use.
 
+**Node also gets the brake, and it is a file.** `@recost-dev/node` observes traffic; the
+ceiling and the daily allowance are enforced by `assets/node/guardrail.cjs` (plus
+`guardrail.mjs` for ESM). Copy both into the project — `tools/api-cost-guardrail/` is the
+convention — and make the require/import the first line of every entrypoint that can spend
+money. They ship with this skill, add no dependency, and are part of setup, not a separate
+decision. `check` will not pass until a TS/JS file carries both the `@recost-dev/node` import
+and the brake's `GUARDRAIL_MAX_CALLS` contract.
+
 **Verify, then move on.** Exit code `0` is not verification:
 
 ```bash
 python -c "import importlib.metadata as m; print(m.version('recost'))"   # Python
-node -e "console.log(Object.keys(require('@recost-dev/node')))"          # Node
+node -e "const g=require('./tools/api-cost-guardrail/guardrail.cjs'); console.log(Object.keys(require('@recost-dev/node')), typeof g.init)"   # Node
 python <skill>/scripts/guardrail.py --root . check
 ```
 
@@ -575,8 +587,8 @@ Two safety nets back this up:
   of reporting success.
 
 If the program cannot be edited, wrap it with a launcher inside the project and run that
-launcher explicitly (§5.2). If the stack is not Python there is no in-process brake — say so
-plainly to the user, and fall back to the static gate plus `--max-concurrent 1`.
+launcher explicitly (§5.2). Node has its own brake (§5.4). A stack outside Python and TS/JS
+is not supported — say so plainly and stop (§2c).
 
 ### Phase 1 — Discover
 
@@ -1123,24 +1135,70 @@ for order in orders:
     result = legacy_vendor_client(order)            # opaque transport
 ```
 
+```js
+const guardrail = require('./tools/api-cost-guardrail/guardrail.cjs');
+
+for (const order of orders) {
+  guardrail.track('vendor::order_detail', 1);        // priced + ceiling-enforced
+  const result = legacyVendorClient(order);          // opaque transport
+}
+```
+
 `track()` uses the same price catalog and the same ceiling, so it fails closed in the
 same way. A subprocess that performs paid work must start its own guardrail (export the
 same `GUARDRAIL_RUN_ID` and `GUARDRAIL_APPROVAL` to it).
 
-### 5.4 The Node stack this supports
+### 5.4 Node — the runtime this skill ships
 
-The gate, the plan format, the SQL-free JSON artifacts, and the dashboard are
-language-neutral; only the interception layer changes. Node is the only non-Python stack the
-skill claims:
+`@recost-dev/node` is the observer: it patches `fetch`, `http` and `https` and writes the same
+NDJSON `WindowSummary` frames as the Python SDK. The **brake** is `assets/node/guardrail.cjs`,
+a dependency-free file that enforces the same two limits as `guardrail_runtime.py`:
 
-| Stack | Runtime interception you add |
+| It reads | It writes |
 |---|---|
-| TypeScript / JavaScript (Node 18+) | `@recost-dev/node`, installed with the repository's own package manager after the user approves (Phase 0a). `init()` patches `fetch`/`http`/`https`; mirror `environment = "run:<run_id>"` and write the same NDJSON shape. The spend brake is a wrapper around your client that raises before the request. |
+| `GUARDRAIL_RUN_ID`, `GUARDRAIL_APPROVAL`, `GUARDRAIL_ROOT`, `GUARDRAIL_PROJECT_ID`, `GUARDRAIL_MAX_USD`, `GUARDRAIL_MAX_CALLS`, `GUARDRAIL_PRICING_MODE`, `GUARDRAIL_ALLOW_UNPRICED`, `GUARDRAIL_ON_BREACH` | `runtime_started.json` at start, `breach.json` on a trip, one line per call in `.api-guardrail/ledger/` |
 
-For Node, you still **must** run Phases 1–4 and 6. Between the approval and the report,
-add a counter: the smallest honest thing is a single function that increments a per-endpoint
-counter, compares it with the approved ceiling, and raises. If you cannot add that
-interceptor, say so — the static gate plus the dashboard is a monitoring tool, not a brake.
+It reads the same `.api-guardrail/config.json` and `pricing.json` (`exclude_hosts`,
+`exclude_patterns`, `daily_limits`, `custom_rules`, `overrides`).
+
+**Setup — two files and one line.**
+
+```bash
+mkdir -p tools/api-cost-guardrail
+cp <skill>/assets/node/guardrail.cjs <skill>/assets/node/guardrail.mjs tools/api-cost-guardrail/
+```
+
+```js
+// src/index.ts — the first line, before any client is constructed
+require('./tools/api-cost-guardrail/guardrail.cjs').init();
+```
+
+```js
+// ESM entrypoint
+import guardrail from './tools/api-cost-guardrail/guardrail.mjs';
+guardrail.init();
+```
+
+The runtime resolves `@recost-dev/node` from the **project's** `node_modules` (not from its own
+folder), so the file can live anywhere in the repository. It flushes recost on `beforeExit`,
+`SIGINT` and `SIGTERM`, so a program that simply ends still leaves telemetry behind.
+
+**What it covers.** `fetch` (Node 18 global), `http.request` / `http.get`, `https.request` /
+`https.get` — which is also the path axios, node-fetch v2 and most SDKs take. A call it blocks
+never reaches recost, so a blocked request never appears in telemetry as billable.
+
+**What it cannot cover.** `http2`, gRPC, WebSockets, native add-ons and browser code. For
+those, meter explicitly: `guardrail.track('vendor::order_detail', 1)` accepts a URL or
+`provider::endpoint`, exactly like the Python helper.
+
+**Pricing note.** The brake resolves a URL with the project's `custom_rules` first, then
+`overrides['provider::endpoint']`. An override only applies when the URL maps to that provider,
+so give the vendor's host a `custom_rules` entry (`host_pattern`, optional `path_prefix`) when
+it is not in recost's built-in table.
+
+**Mixed repositories.** Frontend TS/JS + backend Python: both scanners fill one inventory; wire
+both entrypoints; `check` shows `runtime wired` for each side plus `recost installed` and
+`node sdk`. Use one `project_id` so the dashboard and the run log cover both.
 
 ### 5.5 Personalising it for this project — in this order
 
@@ -1384,6 +1442,8 @@ If the telemetry is empty after a run, in this order:
 - [ ] stack detected from the manifest and lockfile; the matching runtime SDK was installed in
       the project's own environment **after the user approved it** (Phase 0a) — or the user
       declined and the run is count-only — and on Python `check`'s `recost installed` row says `OK`
+- [ ] Node: `@recost-dev/node` installed **and** `assets/node/guardrail.cjs` copied into the
+      project; every paid entrypoint requires it on its first line; `check`'s `node sdk` row is `OK`
 - [ ] `guardrail.py init` executed; `config.json` has the right `project_id` and `logs_dir`
 - [ ] `guardrail.py scan` executed; config → code map reviewed; every `CRITICAL`/`HIGH`
       call site reported to the user with file:line and reason
@@ -1425,6 +1485,8 @@ If the telemetry is empty after a run, in this order:
 8. Uninstalling the runtime SDK turns `check`'s `recost installed` row red again — the row
    reports the project's own environment, so a skill folder that happens to have the package
    cannot hide a project that does not.
+9. In a Node project, `GUARDRAIL_MAX_CALLS=1` blocks the second `fetch`, the blocked call
+   leaves no telemetry frame, and `breach.json` exists with the ceiling that tripped.
 
 ---
 
@@ -1440,6 +1502,7 @@ If the telemetry is empty after a run, in this order:
 | `references/05-dashboard-spec.md` | extending or rebuilding the dashboard |
 | `references/06-agent-adapters.md` | wiring this into Copilot, Claude Code, Codex, Cursor, CI |
 | `references/07-personalisation.md` | adapting the guardrail to one repository: config first, adapter second, vendored patch last |
+| `assets/node/guardrail.cjs` | wiring the Node runtime, or debugging a Node breach |
 | `assets/config.template.json` | scaffolding `.api-guardrail/config.json` |
 | `assets/pricing.template.json` | scaffolding `.api-guardrail/pricing.json` |
 | `assets/plan.template.json` | starting a run plan |

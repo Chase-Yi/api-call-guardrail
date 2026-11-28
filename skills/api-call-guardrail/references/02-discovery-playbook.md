@@ -2,11 +2,12 @@
 
 Goal: produce a defensible list of *every* place the code can spend money, and the loop
 structure around each one. Two scanners produce that list together: the per-line regex pass
-(fast, every scanned extension) and the Python `ast` pass (aliases, multi-line calls, true
-nesting, `.env` → call-site provenance). Both write into `inventory.json`, which records
-`found_by` per call site. Then your own reading adds the intent — what each loop is a batch
-of, and which calls buy data that never changes. No single method is enough. This document
-covers what the scanners cannot see and how to close the gap.
+(fast, every scanned extension) and the syntax-tree pass (Python `ast`, plus a structural
+parser for TypeScript/JavaScript — aliases, multi-line calls, true nesting, env → call-site
+provenance). Both write into `inventory.json`, which records `found_by` per call site. Then
+your own reading adds the intent — what each loop is a batch of, and which calls buy data
+that never changes. No single method is enough. This document covers what the scanners
+cannot see and how to close the gap.
 
 recost is *not* a code scanner: it is the runtime interceptor that proves what fired.
 
@@ -61,10 +62,27 @@ main() -> for account in accounts: refresh(account) -> for record in records: en
 times. The scanner reports `in_loop: false` for it and adds a call-graph reason naming the
 looping caller; you still have to pin the numeric bound of that caller's loop.
 
-### C-like languages
+### TypeScript / JavaScript
 
-Brace depth, plus `forEach` / `.map(` / `.reduce(` / `.each(` / stream pipelines. Also
-watch for `CompletableFuture` fan-out and `Promise.all(items.map(...))`.
+The structural pass reads braces, not indentation: a `for` / `while` / `do` block, and the
+callback of `.forEach` / `.map` / `.filter` / `.reduce` / `.some` / `.every` / `.find`, is real
+loop nesting. It also resolves:
+
+- client aliases — `const api = axios.create({ baseURL })`, `const http = require("node:http")`,
+  `import ky from "ky"`, `new VendorClient(...)` — so `api.get(...)` is an HTTP call even
+  though no pattern spells it out;
+- multi-line calls — `client` newline `.get(url)` is one call, not a line without a URL;
+- `process.env` provenance — `const BASE = process.env.VENDOR_BASE_URL` then
+  `` `${BASE}/v2/orders` `` is attributed to `VENDOR_BASE_URL`;
+- helpers called from a loop, one hop — `load(id)` defined elsewhere, called inside
+  `ids.map(...)` or `for (const id of ids)`.
+
+Precision guards: `req.get` / `res.get`, `headers.get`, `params.get`, `searchParams.get`,
+`map.get`, `payload.get`, `cache.get`, `db.get` and similar accessors are not HTTP; a generic
+`client.get(...)` needs a URL or path argument before it counts.
+
+Watch for `Promise.all(items.map(...))` and `p-limit` / `bottleneck` concurrency: they multiply
+the same way a loop does.
 
 ### Retry wrappers
 

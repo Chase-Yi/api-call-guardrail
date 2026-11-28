@@ -33,7 +33,8 @@ human or automated — can check each claim against the code.
 - **Never prints, logs, or copies a secret.** The scanner reports key *names* and locations
   (`declared at .env:2, read at src/client.py:6`), never values.
 - **No `curl | bash`, no remote scripts, no post-install hooks.** The three scripts are
-  standard-library Python; you can read every line of them.
+  standard-library Python and the Node runtime is dependency-free JavaScript; you can read
+  every line of them.
 - **No hidden state.** Approvals, the daily ledger and the run log are plain JSON/JSONL inside
   your project.
 - **Never relaxes its own brakes.** It does not raise a ceiling, raise a daily cap, delete the
@@ -54,10 +55,12 @@ what malicious skills use. This one draws the line in the opposite direction:
 
 ## Dependencies
 
-- Runtime interception uses [`recost`](https://pypi.org/project/recost/), a PyPI package, in
-  **local file mode**: it writes NDJSON windows under `~/.recost/local-telemetry/` (or
-  `$RECOST_LOCAL_DIR`) and uploads nothing. It is only active inside a process that called
-  `guardrail_runtime.start()`.
+- Runtime interception uses [`recost`](https://pypi.org/project/recost/) (Python) or
+  `@recost-dev/node` (Node), both in **local file mode**: they write NDJSON windows under
+  `~/.recost/local-telemetry/` (or `$RECOST_LOCAL_DIR`) and upload nothing. They are only
+  active inside a process that started the guardrail runtime.
+- The Node brake, `assets/node/guardrail.cjs`, has no dependencies of its own; it uses only
+  `node:fs` and `node:path`.
 - Everything else is the Python standard library.
 
 ## Reading the code
@@ -65,7 +68,8 @@ what malicious skills use. This one draws the line in the opposite direction:
 | File | What to look at |
 |---|---|
 | `skills/api-call-guardrail/scripts/guardrail.py` | CLI, static scanner, estimator, approval gate |
-| `skills/api-call-guardrail/scripts/guardrail_runtime.py` | the in-process brakes — the only file that patches HTTP clients |
+| `skills/api-call-guardrail/scripts/guardrail_runtime.py` | the Python brakes — patches the HTTP clients inside the process |
+| `skills/api-call-guardrail/assets/node/guardrail.cjs` | the Node brakes — patches `fetch`/`http`/`https`, same limits and files |
 | `skills/api-call-guardrail/scripts/guardrail_dashboard.py` | the local HTTP server, bound to `127.0.0.1` |
 
 ## Reporting a problem

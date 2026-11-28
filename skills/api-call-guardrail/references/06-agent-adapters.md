@@ -141,8 +141,9 @@ sequenceDiagram
   integrated terminal and the browser.
 
 Copilot-specific pitfall: the agent may want to "verify" by running the entrypoint
-directly. Explicitly forbid `python src/main.py` and `pytest` on paid paths in the
-instructions snippet; the only permitted invocation is through `run`.
+directly. Explicitly forbid `python src/main.py`, `node src/index.js` / `tsx src/index.ts` and
+`pytest` on paid paths in the instructions snippet; the only permitted invocation is through
+`run`.
 
 ## 3. Claude Code
 

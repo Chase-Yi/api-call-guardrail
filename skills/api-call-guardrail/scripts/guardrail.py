@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -455,8 +455,8 @@ def _num(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def runtime_is_wired(root: Path) -> Tuple[bool, str]:
-    """True if some application file in the project starts the guardrail runtime.
+def python_runtime_is_wired(root: Path) -> Tuple[bool, str]:
+    """True if some Python file in the project starts the guardrail runtime.
 
     The spend brakes live inside the process, so a program that never calls
     ``guardrail_runtime.start()`` cannot be limited — no matter what approval exists.
@@ -482,6 +482,59 @@ def runtime_is_wired(root: Path) -> Tuple[bool, str]:
                 except ValueError:
                     return True, str(path)
     return False, ""
+
+
+def node_runtime_is_wired(root: Path) -> Tuple[bool, str]:
+    """True if a TS/JS file starts the Node runtime *and* reads the approval's ceiling.
+
+    A telemetry-only ``init()`` is not a brake. The wrapper shipped in
+    ``assets/node/guardrail.cjs`` reads ``GUARDRAIL_MAX_CALLS`` from the approval, so
+    both markers together mean the entrypoint is actually guarded.
+    """
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if d not in SKIP_DIRS and not d.startswith(".venv")]
+        for name in filenames:
+            if Path(name).suffix.lower() not in JS_EXT:
+                continue
+            path = Path(dirpath) / name
+            try:
+                if path.stat().st_size > 512 * 1024:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if "@recost-dev/node" in text and "GUARDRAIL_MAX_CALLS" in text:
+                try:
+                    return True, str(path.relative_to(root)).replace("\\", "/") + " (node)"
+                except ValueError:
+                    return True, str(path) + " (node)"
+    return False, ""
+
+
+def runtime_is_wired(root: Path) -> Tuple[bool, str]:
+    """Python first, then Node: either runtime makes the program enforceable."""
+    wired, where = python_runtime_is_wired(root)
+    if wired:
+        return wired, where
+    return node_runtime_is_wired(root)
+
+
+def node_sdk_version(root: Path) -> str:
+    """The installed `@recost-dev/node`, or the declared range if it is only in package.json."""
+    doc = read_json(root / "node_modules" / "@recost-dev" / "node" / "package.json", {}) or {}
+    version = doc.get("version") if isinstance(doc, dict) else None
+    if version:
+        return f"@recost-dev/node {version}"
+    manifest = read_json(root / "package.json", {}) or {}
+    if isinstance(manifest, dict):
+        deps: Dict[str, Any] = {}
+        for key in ("dependencies", "devDependencies"):
+            if isinstance(manifest.get(key), dict):
+                deps.update(manifest[key])
+        if "@recost-dev/node" in deps:
+            return f"declared {deps['@recost-dev/node']} (not installed)"
+    return ""
 
 
 def find_repo_root(start: Optional[Path] = None) -> Path:
@@ -807,6 +860,7 @@ ENDER_NAME_RE = re.compile(r"(URL|URI|HOST|ENDPOINT|BASE|API|DSN|DOMAIN|GATEWAY)
 ENV_READ_RES = [
     re.compile(r"(?:getenv|get_environment_variable|GetEnvironmentVariable)\s*\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)", re.I),
     re.compile(r"(?:os\.environ|process\.env|Environment)\s*(?:\.get\s*\(|\[)\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)", re.I),
+    re.compile(r"(?:process\.env|import\.meta\.env)\.([A-Za-z_][A-Za-z0-9_]*)"),
     re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"),
     re.compile(r"(?:settings|config|conf|cfg|SETTINGS|CONFIG)\.([A-Za-z_][A-Za-z0-9_]*)"),
 ]
@@ -825,7 +879,8 @@ def _norm_key(name: str) -> str:
 # The regex pass above is fast, language-neutral, and blind: it cannot tell that
 # `self.session.get(URL)` is an HTTP call, cannot see real loop nesting through a
 # helper, and cannot follow `base = os.getenv("BASE_URL")` into `f"{base}/x"`.
-# The AST pass does exactly those three things, for Python files, and merges its
+# The AST passes do exactly those three things — `ast` for Python, a structural parser
+# for TypeScript/JavaScript — and merge their
 # findings into the same inventory (`found_by` says which pass saw the call).
 
 AST_HTTP_VERBS = {"get", "post", "put", "patch", "delete", "head", "options",
@@ -1128,6 +1183,668 @@ class AstScanner:
         return names
 
 
+# ---------------------------------------------------------------------------
+# TypeScript / JavaScript structural pass
+# ---------------------------------------------------------------------------
+#
+# Node projects get the same second opinion Python gets from `ast`: a token-level
+# pass that knows strings from code, braces from template literals, and therefore
+# sees what a per-line regex cannot -- multi-line calls, client aliases, real loop
+# nesting, and `process.env` provenance. It is structure, not type checking.
+
+JS_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+JS_HTTP_VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "request"}
+JS_LOOP_METHODS = {"foreach", "map", "filter", "reduce", "reduceright", "flatmap", "some",
+                   "every", "find", "findindex", "findlast", "findlastindex"}
+JS_CLIENT_MODULES = {"axios", "got", "ky", "superagent", "request", "wretch", "ofetch"}
+JS_CLIENT_TOKENS = {"http", "https", "axios", "fetch", "got", "ky", "superagent", "request",
+                    "wretch", "ofetch", "client", "api", "session", "gateway", "fetcher",
+                    "rest", "httpclient", "apiclient", "sdk"}
+# Receivers where `.get()` is a map/header/request accessor, never an HTTP call.
+JS_BLOCKED_RECEIVERS = {"req", "res", "map", "headers", "header", "params", "searchparams",
+                        "query", "formdata", "payload", "body", "cache", "store", "db",
+                        "redis", "cookie", "cookies", "localstorage", "sessionstorage",
+                        "document", "window", "process", "url", "urlsearchparams", "props",
+                        "state", "context", "env", "config", "settings", "options", "args",
+                        "response", "data", "result", "record", "row", "item"}
+JS_LLM_CONSTRUCTORS = {"openai", "anthropic", "azureopenai", "googlegenerativeai",
+                       "bedrockruntimeclient", "s3client", "dynamodbclient"}
+_JS_REGEX_PREV_PUNCT = {"(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-",
+                        "*", "%", "^", "~", "<", ">", "=>"}
+_JS_REGEX_PREV_WORD = {"return", "typeof", "case", "in", "of", "delete", "void", "throw",
+                       "new", "yield", "await", "else", "do"}
+
+
+def _js_tokenize(text: str) -> Tuple[List[Tuple[str, str, int]], Dict[int, int]]:
+    """Split TS/JS into tokens with line numbers and bracket pairs.
+
+    Strings, template literals, comments and regex literals are consumed whole, so a
+    brace inside one can never be read as a block. Template bodies keep their raw
+    text (``${BASE}`` stays visible) because that is where URL provenance lives.
+    """
+    toks: List[Tuple[str, str, int]] = []
+    pairs: Dict[int, int] = {}
+    stack: List[int] = []
+    i, n, line = 0, len(text), 1
+    prev_kind, prev_val = "", ""
+
+    def read_quoted(j: int, quote: str, ln: int) -> Tuple[str, int, int]:
+        body: List[str] = []
+        j += 1
+        while j < n:
+            ch = text[j]
+            if ch == "\\" and j + 1 < n:
+                body.append(text[j:j + 2])
+                j += 2
+                continue
+            if ch == quote:
+                return "".join(body), j + 1, ln
+            if ch == "\n":
+                ln += 1
+            body.append(ch)
+            j += 1
+        return "".join(body), j, ln
+
+    def read_template(j: int, ln: int) -> Tuple[str, int, int]:
+        body: List[str] = []
+        j += 1
+        depth = 0
+        while j < n:
+            ch = text[j]
+            if ch == "\\" and j + 1 < n:
+                body.append(text[j:j + 2])
+                j += 2
+                continue
+            if ch == "`" and depth == 0:
+                return "".join(body), j + 1, ln
+            if ch == "$" and j + 1 < n and text[j + 1] == "{":
+                depth += 1
+                body.append("${")
+                j += 2
+                continue
+            if ch == "}" and depth > 0:
+                depth -= 1
+                body.append("}")
+                j += 1
+                continue
+            if ch == "{" and depth > 0:
+                depth += 1
+                body.append(ch)
+                j += 1
+                continue
+            if depth > 0 and ch in "'\"":
+                value, j, ln = read_quoted(j, ch, ln)
+                body.append(ch + value + ch)
+                continue
+            if ch == "\n":
+                ln += 1
+            body.append(ch)
+            j += 1
+        return "".join(body), j, ln
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch in " \t\r\f\v":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            end = n if j < 0 else j
+            line += text.count("\n", i, end)
+            i = n if j < 0 else j + 2
+            continue
+        if ch in "'\"":
+            start = line
+            value, i, line = read_quoted(i, ch, line)
+            toks.append(("str", value, start))
+            prev_kind, prev_val = "str", ""
+            continue
+        if ch == "`":
+            start = line
+            value, i, line = read_template(i, line)
+            toks.append(("tpl", value, start))
+            prev_kind, prev_val = "tpl", ""
+            continue
+        if ch.isdigit() or (ch == "." and i + 1 < n and text[i + 1].isdigit()):
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "._xXoObBeE"):
+                j += 1
+            toks.append(("num", text[i:j], line))
+            i = j
+            prev_kind, prev_val = "num", ""
+            continue
+        if ch.isalpha() or ch in "_$":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_$"):
+                j += 1
+            value = text[i:j]
+            toks.append(("id", value, line))
+            i = j
+            prev_kind, prev_val = "id", value
+            continue
+        if ch == "/" and (prev_kind == "" or
+                          (prev_kind == "punct" and prev_val in _JS_REGEX_PREV_PUNCT) or
+                          (prev_kind == "id" and prev_val in _JS_REGEX_PREV_WORD)):
+            j = i + 1
+            in_class = False
+            while j < n:
+                c2 = text[j]
+                if c2 == "\\":
+                    j += 2
+                    continue
+                if c2 == "\n":
+                    break
+                if c2 == "[":
+                    in_class = True
+                elif c2 == "]":
+                    in_class = False
+                elif c2 == "/" and not in_class:
+                    j += 1
+                    while j < n and text[j].isalpha():
+                        j += 1
+                    break
+                j += 1
+            toks.append(("regex", text[i:j], line))
+            i = j
+            prev_kind, prev_val = "regex", ""
+            continue
+        if text[i:i + 3] == "...":
+            toks.append(("punct", "...", line))
+            i += 3
+            prev_kind, prev_val = "punct", "..."
+            continue
+        two = text[i:i + 2]
+        if two in {"=>", "?.", "??", "==", "!=", "<=", ">=", "&&", "||", "++", "--",
+                   "+=", "-=", "*=", "/=", "**"}:
+            toks.append(("punct", two, line))
+            i += 2
+            prev_kind, prev_val = "punct", two
+            continue
+        idx = len(toks)
+        toks.append(("punct", ch, line))
+        if ch in "([{":
+            stack.append(idx)
+        elif ch in ")]}" and stack:
+            open_idx = stack.pop()
+            pairs[open_idx] = idx
+            pairs[idx] = open_idx
+        i += 1
+        prev_kind, prev_val = "punct", ch
+    return toks, pairs
+
+
+def _js_enclosing(toks: List[Tuple[str, str, int]]) -> List[Tuple[int, ...]]:
+    """For every token, the stack of open brackets that contain it."""
+    out: List[Tuple[int, ...]] = []
+    stack: List[int] = []
+    for i, tok in enumerate(toks):
+        val = tok[1]
+        if tok[0] == "punct" and val in "([{":
+            out.append(tuple(stack))
+            stack.append(i)
+        elif tok[0] == "punct" and val in ")]}":
+            out.append(tuple(stack))
+            if stack:
+                stack.pop()
+        else:
+            out.append(tuple(stack))
+    return out
+
+
+def _js_function_name(toks: List[Tuple[str, str, int]], open_paren: int) -> Optional[str]:
+    j = open_paren - 1
+    if j < 0 or toks[j][0] != "id":
+        return None
+    name = toks[j][1]
+    before = toks[j - 1][1] if j >= 1 else ""
+    before2 = toks[j - 2][1] if j >= 2 else ""
+    if before in {"function", "async"} or (before == "*" and before2 in {"function", "async"}):
+        return name
+    if before in {"get", "set", "static"}:
+        return name
+    if before in {"{", "}", ";", ",", ")"}:
+        return name  # class / object method shorthand
+    return None
+
+
+def _js_arrow_name(toks: List[Tuple[str, str, int]], arrow: int) -> str:
+    for k in range(arrow - 1, max(-1, arrow - 40), -1):
+        val = toks[k][1]
+        if val in {";", "{", "}"}:
+            return ""
+        if val == "=" and k >= 2 and toks[k - 2][1] in {"const", "let", "var"} \
+                and toks[k - 1][0] == "id":
+            return toks[k - 1][1]
+    return ""
+
+
+def _js_block_kinds(toks: List[Tuple[str, str, int]], pairs: Dict[int, int]) \
+        -> Tuple[Dict[int, str], Dict[int, str], Dict[int, int]]:
+    """Classify every `{...}` block and record where its loop starts."""
+    kinds: Dict[int, str] = {}
+    names: Dict[int, str] = {}
+    lines: Dict[int, int] = {}
+    for i, tok in enumerate(toks):
+        if not (tok[0] == "punct" and tok[1] == "{"):
+            continue
+        kind = "block"
+        line = tok[2]
+        prev = i - 1
+        if prev >= 0:
+            pv = toks[prev]
+            if pv[0] == "punct" and pv[1] == ")":
+                open_p = pairs.get(prev)
+                if open_p is not None and open_p >= 1:
+                    head = toks[open_p - 1]
+                    word = head[1].lower()
+                    if word in {"for", "while", "do"}:
+                        kind = "loop"
+                        line = head[2]
+                    elif word == "switch":
+                        kind = "switch"
+                    elif word not in {"if", "catch", "with"}:
+                        name = _js_function_name(toks, open_p)
+                        if name:
+                            kind = "fn"
+                            names[i] = name
+            elif pv[0] == "punct" and pv[1] == "=>":
+                kind = "fn"
+                name = _js_arrow_name(toks, prev)
+                if name:
+                    names[i] = name
+            elif pv[0] == "id" and pv[1].lower() in {"else", "try", "finally"}:
+                kind = "block"
+            elif pv[0] == "id" and pv[1].lower() == "do":
+                kind = "loop"
+                line = pv[2]
+            elif pv[0] == "id" and prev >= 1 and toks[prev - 1][1] == "class":
+                kind = "class"
+        kinds[i] = kind
+        lines[i] = line
+    return kinds, names, lines
+
+
+def _js_paren_kinds(toks: List[Tuple[str, str, int]]) -> Dict[int, str]:
+    kinds: Dict[int, str] = {}
+    for i, tok in enumerate(toks):
+        if tok[0] == "punct" and tok[1] == "(" and i >= 2:
+            if toks[i - 1][0] == "id" and toks[i - 1][1].lower() in JS_LOOP_METHODS \
+                    and toks[i - 2][1] in {".", "?."}:
+                kinds[i] = "loop-cb"
+    return kinds
+
+
+def _js_bare_loop_ranges(toks: List[Tuple[str, str, int]], pairs: Dict[int, int]) \
+        -> List[Tuple[int, int, int]]:
+    """`for (...) await fetch(...)` — a loop body without braces is still a loop."""
+    ranges: List[Tuple[int, int, int]] = []
+    for i, tok in enumerate(toks):
+        if not (tok[0] == "id" and tok[1] in {"for", "while"}):
+            continue
+        if i + 1 >= len(toks) or toks[i + 1][1] != "(":
+            continue
+        close = pairs.get(i + 1)
+        if close is None or close + 1 >= len(toks):
+            continue
+        body = close + 1
+        if toks[body][1] in {"{", ";"}:
+            continue
+        depth = 0
+        start_line = toks[body][2]
+        j = body
+        while j < len(toks):
+            val = toks[j][1]
+            if toks[j][0] == "punct" and val in "([{":
+                depth += 1
+            elif toks[j][0] == "punct" and val in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            if depth == 0 and toks[j][2] > start_line and val not in {
+                    ".", "?.", "+", "-", "=", "?", ":", "&&", "||", "=>"}:
+                break
+            if depth == 0 and val == ";":
+                j += 1
+                break
+            if toks[j][2] > start_line + 1:
+                break
+            j += 1
+        ranges.append((body, max(body + 1, j), tok[2]))
+    return ranges
+
+
+def _js_client_aliases(toks: List[Tuple[str, str, int]],
+                       env: Optional[Dict[str, set]] = None) -> Dict[str, set]:
+    """Aliases of HTTP clients, and the env keys their base URL came from."""
+    aliases: Dict[str, set] = {}
+
+    def add(name: str, start: int) -> None:
+        keys: set = set()
+        if start >= len(toks):
+            aliases.setdefault(name, set())
+            return
+        limit_line = toks[start][2] + 6
+        end = len(toks)
+        for j2 in range(start, len(toks)):
+            if toks[j2][2] > limit_line or toks[j2][1] == ";":
+                end = j2
+                break
+        for j in range(start, end):
+            if toks[j][0] == "id" and toks[j][1] in (env or {}):
+                keys |= (env or {})[toks[j][1]]
+            if (toks[j][0] == "id" and toks[j][1] == "process" and j + 4 < len(toks)
+                    and toks[j + 1][1] == "." and toks[j + 2][1] == "env"
+                    and toks[j + 3][1] == "." and toks[j + 4][0] == "id"):
+                keys.add(toks[j + 4][1])
+        aliases.setdefault(name, set()).update(keys)
+
+    for i in range(len(toks) - 3):
+        # import http from "node:http" / import axios from "axios"
+        if (toks[i][0] == "id" and toks[i][1] == "import"
+                and toks[i + 1][0] == "id" and toks[i + 2][1] == "from"
+                and toks[i + 3][0] == "str"):
+            module = toks[i + 3][1].lower()
+            if module.startswith("node:"):
+                module = module[5:]
+            if (module.split("/")[0] in JS_CLIENT_MODULES
+                    or module in {"http", "https"}):
+                add(toks[i + 1][1], i + 3)
+        # const http = require("node:https")
+        if (toks[i][0] == "id" and toks[i][1] in {"const", "let", "var"}
+                and toks[i + 1][0] == "id" and toks[i + 2][1] == "="
+                and i + 3 < len(toks) and toks[i + 3][1] == "require"):
+            module = ""
+            j = i + 4
+            while j < len(toks) and j < i + 10:
+                if toks[j][0] == "str":
+                    module = toks[j][1].lower()
+                    break
+                j += 1
+            if module.startswith("node:"):
+                module = module[5:]
+            if module.split("/")[0] in JS_CLIENT_MODULES or module in {"http", "https"}:
+                add(toks[i + 1][1], i + 4)
+        if not (toks[i][0] == "id" and toks[i][1] in {"const", "let", "var"}
+                and toks[i + 1][0] == "id" and toks[i + 2][1] in {"=", ":"}):
+            continue
+        name = toks[i + 1][1]
+        limit_line = toks[i + 2][2] + 5
+        j = i + 3
+        while j < len(toks) and j < i + 60 and toks[j][2] <= limit_line:
+            val = toks[j][1]
+            if val == ";":
+                break
+            if toks[j][0] == "id":
+                low = val.lower()
+                is_new = j >= 1 and toks[j - 1][1] == "new"
+                if (low in JS_CLIENT_MODULES or low in JS_LLM_CONSTRUCTORS
+                        or (is_new and low.endswith("client"))):
+                    add(name, i + 3)
+                    break
+            if toks[j][0] == "str":
+                low = val.lower()
+                if low.startswith("node:"):
+                    low = low[5:]
+                if low.split("/")[0] in JS_CLIENT_MODULES or low in {"http", "https"}:
+                    add(name, i + 3)
+                    break
+            j += 1
+    return aliases
+
+
+def _js_env_map(toks: List[Tuple[str, str, int]]) -> Dict[str, set]:
+    """`const BASE = process.env.VENDOR_URL` → {"BASE": {"VENDOR_URL"}}, two hops."""
+    env: Dict[str, set] = {}
+    for _ in range(2):
+        for i in range(len(toks) - 3):
+            if not (toks[i][0] == "id" and toks[i][1] in {"const", "let", "var"}
+                    and toks[i + 1][0] == "id" and toks[i + 2][1] == "="):
+                continue
+            name = toks[i + 1][1]
+            keys: set = set()
+            j = i + 3
+            depth = 0
+            limit_line = toks[i + 2][2] + 6
+            while j < len(toks) and toks[j][2] <= limit_line:
+                val = toks[j][1]
+                if toks[j][0] == "punct" and val in "([{":
+                    depth += 1
+                elif toks[j][0] == "punct" and val in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                if toks[j][0] == "punct" and val == ";" and depth == 0:
+                    break
+                if (toks[j][0] == "id" and val == "process" and j + 4 < len(toks)
+                        and toks[j + 1][1] == "." and toks[j + 2][1] == "env"
+                        and toks[j + 3][1] == "." and toks[j + 4][0] == "id"):
+                    keys.add(toks[j + 4][1])
+                if toks[j][0] == "id" and val in env:
+                    keys |= env[val]
+                j += 1
+            if keys:
+                env.setdefault(name, set()).update(keys)
+    return env
+
+
+def _js_callee(toks: List[Tuple[str, str, int]], open_idx: int):
+    """`session . http . get (` -> (["session","http","get"], start, is_new)."""
+    j = open_idx - 1
+    if j < 0 or toks[j][0] != "id":
+        return None
+    parts = [toks[j][1]]
+    start = j
+    j -= 1
+    while j >= 1 and toks[j][1] in {".", "?."} and toks[j - 1][0] == "id":
+        parts.insert(0, toks[j - 1][1])
+        start = j - 1
+        j -= 2
+    is_new = start >= 1 and toks[start - 1][0] == "id" and toks[start - 1][1] == "new"
+    return parts, start, is_new
+
+
+def _js_looks_like_client(parts: List[str]) -> bool:
+    for part in parts:
+        low = part.lower()
+        if low in JS_CLIENT_TOKENS:
+            return True
+        if any(tok in low for tok in ("http", "client", "api", "fetch", "gateway")):
+            return True
+    return False
+
+
+class JsScanner:
+    """TypeScript / JavaScript structural pass: the same second opinion as `ast`."""
+
+    def __init__(self) -> None:
+        self.files_parsed = 0
+        self.files_failed = 0
+
+    def scan(self, rel: str, text: str) -> List[Dict[str, Any]]:
+        lines = text.splitlines()
+        try:
+            toks, pairs = _js_tokenize(text)
+        except Exception:
+            self.files_failed += 1
+            return []
+        if not toks:
+            self.files_failed += 1
+            return []
+        self.files_parsed += 1
+        opens = _js_enclosing(toks)
+        blocks, block_names, block_lines = _js_block_kinds(toks, pairs)
+        parens = _js_paren_kinds(toks)
+        bare_loops = _js_bare_loop_ranges(toks, pairs)
+        env = _js_env_map(toks)
+        clients = _js_client_aliases(toks, env)
+        in_loops = self._names_called_in_loops(toks, opens, blocks, parens, bare_loops)
+
+        hits: List[Dict[str, Any]] = []
+        seen_line: set = set()
+        for i, tok in enumerate(toks):
+            if not (tok[0] == "punct" and tok[1] == "("):
+                continue
+            kind = self._kind_of(toks, pairs, i, clients, env)
+            if kind is None:
+                continue
+            callee = _js_callee(toks, i)
+            line_no = toks[callee[1]][2] if callee else tok[2]
+            if line_no < 1 or line_no > len(lines):
+                continue
+            if (line_no, kind) in seen_line:
+                continue
+            seen_line.add((line_no, kind))
+            args = _js_arg_tokens(toks, i, pairs)
+            urls: List[str] = []
+            for akind, aval, _ln in args:
+                if akind in {"str", "tpl"}:
+                    urls.extend(URL_RE.findall(aval))
+            loops, function = self._containing(toks, opens, blocks, block_names,
+                                               block_lines, parens, bare_loops, i, lines)
+            keys = set()
+            for j in range(len(args) - 4):
+                if (args[j][0] == "id" and args[j][1] == "process"
+                        and args[j + 1][1] == "." and args[j + 2][1] == "env"
+                        and args[j + 3][1] == "." and args[j + 4][0] == "id"):
+                    keys.add(args[j + 4][1])
+            for akind, aval, _ln in args:
+                if akind == "tpl":
+                    for name in re.findall(r"\$\{\s*([A-Za-z_$][\w$]*)\s*\}", aval):
+                        keys |= env.get(name, set())
+                elif akind == "id" and aval in env:
+                    keys |= env[aval]
+            if callee:
+                for part in callee[0][:-1]:
+                    keys |= clients.get(part, set())
+            evidence_line = lines[line_no - 1].strip()[:200]
+            hits.append({
+                "id": "",
+                "file": rel,
+                "line": line_no,
+                "kind": kind,
+                "evidence": evidence_line,
+                "url_hints": urls[:4],
+                "hosts": sorted({_split_url(u)[0] for u in urls if _split_url(u)[0]}),
+                "enclosing_loops": loops[:4],
+                "enclosing_function": function,
+                "in_loop": bool(loops),
+                "retry_hint": bool(RETRY_HINT_RE.search(evidence_line))
+                              or any(RETRY_HINT_RE.search(l)
+                                     for l in lines[max(0, line_no - 4):line_no - 1]),
+                "config_keys": sorted(keys),
+                "called_in_loop": ([{"file": rel, "line": line_no, "depth": 1}]
+                                   if function and function in in_loops else []),
+                "risk": "LOW",
+                "risk_reasons": [],
+                "window": [max(1, line_no - 40), min(len(lines), line_no + 40)],
+                "found_by": ["js"],
+            })
+        return hits
+
+    @staticmethod
+    def _kind_of(toks: List[Tuple[str, str, int]], pairs: Dict[int, int], i: int,
+                 clients: Dict[str, set], env: Dict[str, set]) -> Optional[str]:
+        callee = _js_callee(toks, i)
+        if callee is None:
+            return None
+        parts, _start, is_new = callee
+        low = [p.lower() for p in parts]
+        last = low[-1]
+        full = ".".join(low)
+        receivers = low[:-1]
+        if any(r in JS_BLOCKED_RECEIVERS for r in receivers):
+            return None
+        if last in {"create"} and any(word in full for word in
+                                      ("chat.completions", "messages", "responses",
+                                       "completions")):
+            return "llm-sdk"
+        if is_new and (last in JS_LLM_CONSTRUCTORS or last.endswith("client")):
+            return "js-client"
+        if last == "fetch" and (len(low) == 1 or low[:-1] in (["window"], ["globalthis"],
+                                                             ["self"], ["global"])):
+            return "js-fetch"
+        if last in JS_CLIENT_MODULES and len(low) == 1:
+            return "js-http"
+        if last not in JS_HTTP_VERBS or is_new:
+            return None
+        if low[0] in JS_CLIENT_MODULES or low[0] in {"http", "https"}:
+            return "js-http"
+        if any(p in clients for p in receivers):
+            return "js-http"
+        args = _js_arg_tokens(toks, i, pairs)
+        urls = [u for akind, aval, _ln in args if akind in {"str", "tpl"}
+                for u in URL_RE.findall(aval)]
+        path_like = any(akind in {"str", "tpl"} and aval.lstrip().startswith("/")
+                        for akind, aval, _ln in args)
+        if _js_looks_like_client(receivers) and (urls or path_like):
+            return "js-http"
+        return None
+
+    @staticmethod
+    def _containing(toks: List[Tuple[str, str, int]], opens: List[Tuple[int, ...]],
+                    blocks: Dict[int, str], block_names: Dict[int, str],
+                    block_lines: Dict[int, int], parens: Dict[int, str],
+                    bare_loops: List[Tuple[int, int, int]], i: int,
+                    lines: List[str]):
+        loops: List[Dict[str, Any]] = []
+        function = ""
+        for oi in opens[i]:
+            tok = toks[oi]
+            if tok[1] == "{":
+                kind = blocks.get(oi, "")
+                if kind == "loop":
+                    ln = block_lines.get(oi, tok[2])
+                    text = lines[ln - 1].strip()[:120] if 0 < ln <= len(lines) else ""
+                    loops.append({"line": ln, "text": text})
+                elif kind == "fn" and not function:
+                    function = block_names.get(oi, "")
+            elif tok[1] == "(" and parens.get(oi):
+                ln = tok[2]
+                text = lines[ln - 1].strip()[:120] if 0 < ln <= len(lines) else ""
+                loops.append({"line": ln, "text": text})
+        for start, end, ln in bare_loops:
+            if start <= i < end:
+                text = lines[ln - 1].strip()[:120] if 0 < ln <= len(lines) else ""
+                loops.append({"line": ln, "text": text})
+        return loops, function
+
+    @staticmethod
+    def _names_called_in_loops(toks: List[Tuple[str, str, int]], opens: List[Tuple[int, ...]],
+                               blocks: Dict[int, str], parens: Dict[int, str],
+                               bare_loops: List[Tuple[int, int, int]]) -> set:
+        names: set = set()
+        for i, tok in enumerate(toks):
+            if tok[0] != "id" or i + 1 >= len(toks) or toks[i + 1][1] != "(":
+                continue
+            if i >= 1 and toks[i - 1][1] in {".", "?."}:
+                continue
+            in_loop = any(start <= i < end for start, end, _ln in bare_loops)
+            if not in_loop:
+                for oi in opens[i]:
+                    if blocks.get(oi) == "loop" or parens.get(oi):
+                        in_loop = True
+                        break
+            if in_loop:
+                names.add(tok[1])
+        return names
+
+
+def _js_arg_tokens(toks: List[Tuple[str, str, int]], open_idx: int,
+                   pairs: Dict[int, int]) -> List[Tuple[str, str, int]]:
+    close = pairs.get(open_idx)
+    if close is None or close <= open_idx:
+        return []
+    return toks[open_idx + 1:close]
+
+
 class Scanner:
     def __init__(self, root: Path, extra_patterns: Optional[List[Dict[str, Any]]] = None) -> None:
         self.root = root
@@ -1142,10 +1859,14 @@ class Scanner:
         self.credentials: Dict[str, Dict[str, Any]] = {}
         # call-graph amplification: "function called from inside a loop"
         self.loop_calls: Dict[str, List[Dict[str, Any]]] = {}
-        # syntax tree pass (Python): confirms regex hits, finds what a regex cannot
+        # syntax tree pass (Python `ast`, plus the TS/JS structural pass): confirms
+        # regex hits, finds what a regex cannot
         self.ast = AstScanner()
+        self.js = JsScanner()
         self.ast_only_sites = 0
         self.confirmed_by_both = 0
+        self.js_only_sites = 0
+        self.js_confirmed = 0
         # compiled once: built-in shapes plus whatever this project added
         self.patterns: List[Tuple[Any, str]] = []
         self.extra_patterns: List[Dict[str, Any]] = []
@@ -1185,7 +1906,7 @@ class Scanner:
             except (OSError, UnicodeDecodeError):
                 continue
 
-        self._scan_ast()
+        self._scan_structural()
         self._link_config_to_calls()
         self._classify()
         self._attach_callgraph()
@@ -1215,6 +1936,8 @@ class Scanner:
                 "credentials": len(self.credentials),
                 "ast_only": self.ast_only_sites,
                 "confirmed_by_both": self.confirmed_by_both,
+                "js_only": self.js_only_sites,
+                "js_confirmed": self.js_confirmed,
             },
             "config_map": sorted(self.config_entries.values(), key=lambda e: e["key"]),
             "credentials": sorted(self.credentials.values(), key=lambda c: c["key"]),
@@ -1230,8 +1953,12 @@ class Scanner:
             "scan_ast": {
                 "files_parsed": self.ast.files_parsed,
                 "files_failed": self.ast.files_failed,
+                "js_files_parsed": self.js.files_parsed,
+                "js_files_failed": self.js.files_failed,
                 "ast_only_sites": self.ast_only_sites,
                 "confirmed_by_both": self.confirmed_by_both,
+                "js_only_sites": self.js_only_sites,
+                "js_confirmed": self.js_confirmed,
             },
         }
 
@@ -1411,19 +2138,24 @@ class Scanner:
             if not f["id"]:
                 f["id"] = f"API-{i + 1:04d}"
 
-    # -- pass 2b: syntax tree (Python) -----------------------------------
+    # -- pass 2b: syntax tree (Python `ast`, TS/JS structural) ------------
 
-    def _scan_ast(self) -> None:
-        """Merge the AST pass into the regex inventory.
+    def _scan_structural(self) -> None:
+        """Merge the syntax-tree passes into the regex inventory.
 
         A hit on the same line as a regex finding enriches it (real loop nesting, the
-        enclosing function, precise `os.getenv` provenance). A hit the regex never saw
-        becomes its own finding, marked `found_by: ["ast"]` so the report can say which
-        method found it.
+        enclosing function, precise env provenance). A hit the regex never saw
+        becomes its own finding, marked `found_by: ["ast"]` (Python) or `["js"]`
+        (TypeScript/JavaScript), so the report can say which method found it.
         """
         by_line = {(f["file"], f["line"]): f for f in self.findings}
         for path in self._iter_files():
-            if path.suffix.lower() != ".py":
+            suffix = path.suffix.lower()
+            if suffix == ".py":
+                scanner, marker = self.ast, "ast"
+            elif suffix in JS_EXT:
+                scanner, marker = self.js, "js"
+            else:
                 continue
             try:
                 if path.stat().st_size > MAX_SCAN_BYTES:
@@ -1434,16 +2166,24 @@ class Scanner:
             if not text.strip():
                 continue
             rel = str(path.relative_to(self.root)).replace("\\", "/")
-            for hit in self.ast.scan(rel, text.splitlines()):
+            payload = text.splitlines() if marker == "ast" else text
+            for hit in scanner.scan(rel, payload):
                 existing = by_line.get((hit["file"], hit["line"]))
                 if existing is None:
+                    hit["found_by"] = [marker]
                     self.findings.append(hit)
                     by_line[(hit["file"], hit["line"])] = hit
-                    self.ast_only_sites += 1
+                    if marker == "js":
+                        self.js_only_sites += 1
+                    else:
+                        self.ast_only_sites += 1
                     continue
-                self.confirmed_by_both += 1
-                if "ast" not in existing["found_by"]:
-                    existing["found_by"].append("ast")
+                if marker == "js":
+                    self.js_confirmed += 1
+                else:
+                    self.confirmed_by_both += 1
+                if marker not in existing["found_by"]:
+                    existing["found_by"].append(marker)
                 if hit["in_loop"]:
                     existing["in_loop"] = True
                     existing["enclosing_loops"] = hit["enclosing_loops"]
@@ -2389,12 +3129,18 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(f"custom shapes : {patterns['custom']} extra call pattern(s) from "
               f"config -- {', '.join(patterns.get('custom_kinds') or [])}")
     ast_stats = result.get("scan_ast") or {}
-    if ast_stats.get("files_parsed") or ast_stats.get("files_failed"):
+    if ast_stats.get("files_parsed") or ast_stats.get("files_failed") \
+            or ast_stats.get("js_files_parsed") or ast_stats.get("js_files_failed"):
         failed = ast_stats.get("files_failed") or 0
+        js_failed = ast_stats.get("js_files_failed") or 0
         print(f"syntax tree   : {ast_stats.get('files_parsed', 0)} python file(s) parsed"
               + (f", {failed} unparsable" if failed else "")
-              + f"; {summary.get('ast_only', 0)} call site(s) only the tree found, "
-                f"{summary.get('confirmed_by_both', 0)} confirmed by both")
+              + f", {ast_stats.get('js_files_parsed', 0)} ts/js file(s) parsed"
+              + (f", {js_failed} unparsable" if js_failed else ""))
+        print(f"                {summary.get('ast_only', 0)} python + "
+              f"{summary.get('js_only', 0)} ts/js call site(s) only the tree found; "
+              f"{summary.get('confirmed_by_both', 0)} + {summary.get('js_confirmed', 0)} "
+              f"confirmed by both")
 
     # -- credentials: ask the user about each one --------------------------
     credentials = result.get("credentials", [])
@@ -2815,10 +3561,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             print()
             print("[guardrail] This program does not start the guardrail runtime, so it cannot")
             print("[guardrail] be limited: no ceiling, no daily allowance, no stop.")
-            print("[guardrail] Add two lines at the entrypoint, before any HTTP client is built:")
+            print("[guardrail] Add the runtime at the entrypoint, before any HTTP client is built:")
             print()
+            print("    # Python")
             print("    import guardrail_runtime as guardrail")
             print("    guardrail.start()")
+            print()
+            print("    // Node (first line of the entrypoint)")
+            print("    require(\"./tools/api-cost-guardrail/guardrail.cjs\").init();")
             print()
             print("[guardrail] Then run `guardrail.py check` to confirm the brakes are wired.")
             die("refusing to run an uninstrumented program", EXIT_UNINSTRUMENTED)
@@ -2996,8 +3746,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         print()
         if runtime_started:
             print("The runtime started but recorded no API calls. Either this run made none,")
-            print("or it uses a client recost cannot see (not requests/urllib3/httpx/aiohttp).")
-            print("For the second case, meter the calls yourself: guardrail.track('provider::endpoint', n=1)")
+            print("or it uses a client the interceptor cannot see (not requests/urllib3/")
+            print("httpx/aiohttp, or fetch/http on Node). For that case, meter it yourself:")
+            print("guardrail.track('provider::endpoint', n=1), and read")
+            print("references/01-recost-sdk-facts.md for the localhost trap.")
         else:
             print("No telemetry: the program never started the guardrail runtime (see below).")
 
@@ -3161,32 +3913,46 @@ def cmd_check(args: argparse.Namespace) -> int:
         self_cmd("init"))
 
     wired, where = runtime_is_wired(paths.root)
+    py_wired, _py_where = python_runtime_is_wired(paths.root)
+    node_wired, _node_where = node_runtime_is_wired(paths.root)
     add("runtime wired", wired,
-        where or "no application file imports guardrail_runtime",
-        "add `import guardrail_runtime as guardrail; guardrail.start()` to the entrypoint")
+        where or "no entrypoint imports guardrail_runtime or requires the node wrapper",
+        "Python: add `import guardrail_runtime as guardrail; guardrail.start()` to the "
+        "entrypoint; Node: require `assets/node/guardrail.cjs` as the first line")
 
-    recost_ver = ""
-    try:
-        import importlib.metadata as _md
-        recost_ver = _md.version("recost")
-    except Exception:
+    if py_wired or not node_wired:
+        recost_ver = ""
         try:
-            import recost  # noqa: F401
-            recost_ver = "installed"
+            import importlib.metadata as _md
+            recost_ver = _md.version("recost")
         except Exception:
-            recost_ver = ""
-    add("recost installed", bool(recost_ver), recost_ver or "not installed", "pip install recost")
+            try:
+                import recost  # noqa: F401
+                recost_ver = "installed"
+            except Exception:
+                recost_ver = ""
+        add("recost installed", bool(recost_ver), recost_ver or "not installed", "pip install recost")
 
-    clients = []
-    for module in ("requests", "urllib3", "httpx", "aiohttp"):
-        try:
-            import importlib.util as _util
-            if _util.find_spec(module) is not None:
-                clients.append(module)
-        except Exception:
-            pass
-    add("http client", bool(clients), ", ".join(clients) or "none of requests/urllib3/httpx/aiohttp",
-        "pip install requests   (or httpx / aiohttp)")
+    if node_wired:
+        node_ver = node_sdk_version(paths.root)
+        add("node sdk", bool(node_ver), node_ver or "not installed",
+            "npm install @recost-dev/node")
+
+    if py_wired or not node_wired:
+        clients = []
+        for module in ("requests", "urllib3", "httpx", "aiohttp"):
+            try:
+                import importlib.util as _util
+                if _util.find_spec(module) is not None:
+                    clients.append(module)
+            except Exception:
+                pass
+        add("http client", bool(clients), ", ".join(clients) or "none of requests/urllib3/httpx/aiohttp",
+            "pip install requests   (or httpx / aiohttp)")
+    else:
+        node_ok = shutil.which("node") is not None
+        add("http client", node_ok, "node global fetch" if node_ok else "node not on PATH",
+            "install Node.js 18+ (fetch is global)")
 
     try:
         catalog = PricingCatalog(paths)

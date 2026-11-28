@@ -12,7 +12,7 @@ install count registers, swap the line above for:
 
 **A skill that teaches a coding agent to prove what a program will cost before it runs — and what it actually cost afterwards.**
 
-Built on **three discovery methods that check each other** — a per-line regex scan, a Python syntax-tree (`ast`) scan, and the coding agent's own reading of your code — plus the [`recost`](https://pypi.org/project/recost/) SDK for runtime evidence, wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
+Built on **three discovery methods that check each other** — a per-line regex scan, a syntax-tree scan for **both** stacks (Python's `ast`, and a structural parser for TypeScript/JavaScript), and the coding agent's own reading of your code — plus the [`recost`](https://pypi.org/project/recost/) and `@recost-dev/node` SDKs for runtime evidence, wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
 
 ## Which projects this is for
 
@@ -21,10 +21,15 @@ Two stacks, and only these two:
 | Stack | What you actually get |
 |---|---|
 | **Python 3.9+** | The whole thing. Regex scan + syntax-tree scan, in-process brakes on `requests` / `urllib3` / `httpx` / `aiohttp`, approvals, daily allowance, dashboard, and `.env` → call-site provenance. |
-| **TypeScript / JavaScript on Node.js 18+** | Regex scan, price / estimate / approval, and the dashboard fed by `@recost-dev/node` telemetry. The brake is a wrapper you add around your client. |
+| **TypeScript / JavaScript on Node.js 18+** | Regex scan **and syntax-tree scan** (client aliases, multi-line calls, real loop nesting, `process.env` → call site), price / estimate / approval, the same dashboard from `@recost-dev/node` telemetry, and the in-process brake in `assets/node/`. |
 
 If your project is not one of these, this skill is not the right tool for it — the scanner is
 built for these two stacks, and we neither claim nor test anything else.
+
+**A mixed repository is still one project.** Frontend TypeScript/JavaScript plus a Python
+backend gets one inventory — the scanner reads both — one price plan, one approval and one
+dashboard. Wire every entrypoint that can spend money (the Python service and the Node job);
+`guardrail.py check` then shows a runtime row for each.
 
 ## What it teaches an agent
 
@@ -73,13 +78,13 @@ per endpoint.
 ## Three ways to find a call, and none of them alone
 
 Nothing here trusts a single source of truth. A paid call has to be found by the scanner
-**twice** — the per-line regex and the Python syntax tree — and then understood by the agent;
-only the runtime can say it actually fired. The answers have to agree.
+**twice** — the per-line regex and the syntax tree for its language — and then understood by
+the agent; only the runtime can say it actually fired. The answers have to agree.
 
 | Discovery method | What it contributes | Where it stops |
 |---|---|---|
 | **Regex scan** (`guardrail.py scan`) | every line that matches a known call shape — `requests`, `httpx`, `fetch`/`axios`, `curl` — with calls per file, indentation-based loop depth, config keys by proximity, and the credential list (names only) | blind to aliases, wrappers and anything the pattern does not spell out |
-| **Syntax-tree scan** (`ast`, Python files) | real structure: `self.session.get(...)`, multi-line calls, true loop nesting, client aliases (`session = requests.Session()`), helpers called from a loop, and **`.env` → call-site provenance** (`BASE = os.getenv("VENDOR_BASE_URL")` → `f"{BASE}/v2/..."`) | Python only, and still only code — not what runs |
+| **Syntax-tree scan** (`ast` for Python; a structural parser for TypeScript/JavaScript) | real structure: `self.session.get(...)` and `this.http.get(...)`, multi-line calls, true loop nesting and `.forEach`/`.map` callbacks, client aliases (`session = requests.Session()`, `const api = axios.create()`), helpers called from a loop, and **env → call-site provenance** (`BASE = os.getenv("VENDOR_BASE_URL")`, `const BASE = process.env.VENDOR_BASE_URL` → `f"{BASE}/v2/..."`, `` `${BASE}/v2/...` ``) | still code, not traffic; no type inference, no dynamic dispatch |
 | **Coding-agent exploration** | intent: what a loop is a batch of, which fetch re-buys data that never changes, which branch is dead, what the numbers mean | no counts, no cost |
 | **`recost` runtime interception** | the traffic itself: requests that actually left the process, per endpoint, per run, with errors and latency | sees traffic, not code; no line, no intent, no forecast |
 
@@ -123,8 +128,9 @@ cannot obtain on its own.
 ## Core capabilities
 
 - **Three-method discovery.** A per-line regex scan lists every outbound call site with the
-  loops and retry wrappers around it; a Python syntax-tree pass finds what a regex cannot
-  (client aliases, multi-line calls, real loop nesting, `.env` → call-site provenance); and the
+  loops and retry wrappers around it; a syntax-tree pass in each stack — Python's `ast` and a
+  TypeScript/JavaScript structural parser — finds what a regex cannot (client aliases,
+  multi-line calls, real loop nesting, `.env` / `process.env` → call-site provenance); and the
   agent reads the same code for intent — what the loop is a batch of, which fetch is repeated,
   which branch is dead. All three answers are cross-checked against the runtime before anything
   runs.
@@ -196,6 +202,12 @@ continues **count-only** (calls counted and capped, cost not tracked) or with ex
 `guardrail.track()` calls, and on Python `guardrail.py check` keeps failing its `recost
 installed` row so nobody mistakes the run for protected.
 
+On Node the SDK is only telemetry; **the brake is the runtime this skill ships**. Copy
+`assets/node/guardrail.cjs` (and `guardrail.mjs` for ESM) into the project — typically
+`tools/api-cost-guardrail/` — and require it on the first line of every entrypoint that can
+spend money. It enforces the same ceiling, the same daily ledger and the same `breach.json`
+as the Python runtime, so one `guardrail.py run` protects either stack.
+
 Python also needs an HTTP client recost can patch: `requests`/`urllib3`, `httpx` or `aiohttp`.
 A call no interceptor can see is metered explicitly by the application.
 
@@ -233,7 +245,8 @@ skills/api-call-guardrail/
     scripts/                 the command-line tool, the in-process runtime that holds
                              the brakes, and the local dashboard
     assets/                  config, pricing and plan templates, a price snapshot,
-                             and a snippet to paste into your agent's instructions
+                             a snippet to paste into your agent's instructions, and
+                             the Node runtime (`node/guardrail.cjs` + `.mjs`)
 .claude-plugin/
     marketplace.json         the Claude Code plugin marketplace entry
 SECURITY.md                  what the skill touches, with whose permission, and what it
@@ -268,7 +281,8 @@ Keep the folder intact. The scripts load `assets/` from the directory above them
 
 **Verify what you install.** Every route here copies files from a GitHub repository into your
 agent's skills directory, so read `skills/api-call-guardrail/scripts/` once before you install.
-There are three standard-library Python files, no build step, no post-install hook and no
+There are three standard-library Python files and two dependency-free Node files, no build
+step, no post-install hook and no
 network code beyond `127.0.0.1`. For byte-for-byte reproducibility, clone the repository and
 check out a specific commit before copying.
 
@@ -306,9 +320,11 @@ hook — not on its own, and not after asking. Persistence is your edit, not the
 
 It also does not stop a determined developer, it does not price asynchronous billing (per-record
 storage, or output tokens beyond the p90 you assumed), and it cannot see traffic that bypasses
-all four patched HTTP symbols unless the application meters it explicitly. The static scan is
-heuristic: it finds the shapes that matter, not every possible one. The Node stack gets the
-gate and the reporting, but no in-process brake — the skill says so rather than pretending.
+every patched symbol — `requests`/`urllib3`/`httpx`/`aiohttp` on Python, `fetch`/`http`/`https`
+on Node — unless the application meters it explicitly. The static scan is heuristic: it finds
+the shapes that matter, not every possible one. Both stacks get an in-process brake, but a Node
+program that never requires `assets/node/guardrail.cjs` is not protected — `check` says so
+rather than pretending.
 
 It is a guardrail, not a guarantee.
 

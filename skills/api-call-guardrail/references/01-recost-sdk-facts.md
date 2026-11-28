@@ -16,8 +16,9 @@ local mode — to an NDJSON file on disk.
 > 0.1.3 ships `init`, `install`, `uninstall`, `is_installed`, `ProviderRegistry`,
 > `ProviderDef`, `Aggregator`, `WindowSummary`, `MetricEntry`, `RawEvent`, `MatchResult`,
 > `BUILTIN_PROVIDERS` and the transport types — nothing that reads a source file. All code
-> scanning in this skill is `guardrail.py scan` (a regex pass plus a Python `ast` pass). Do
-> not go looking for a recost scan command; there is none.
+> scanning in this skill is `guardrail.py scan` (a regex pass, a Python `ast` pass and a
+> TypeScript/JavaScript structural pass). Do not go looking for a recost scan command; there
+> is none.
 
 Requires Python ≥ 3.9. Extras: `recost[fastapi]`, `recost[flask]`, `recost[local]`,
 `recost[all]`.
@@ -48,6 +49,33 @@ those.
 
 Only metadata is captured — method, URL (**query string stripped**), host, path, status,
 latency, request/response byte sizes, matched provider. Headers and bodies are never read.
+
+## The Node SDK (`@recost-dev/node`)
+
+Verified against **0.1.4** (npm tarball, `dist/types/index.d.ts`). It is the same product in
+JavaScript: it patches `fetch`, `http.request` and `https.request`, aggregates into the same
+`WindowSummary` frames and, without an `apiKey`, writes them to
+`${localDir}/${projectId}.jsonl` (`localDir` defaults to `~/.recost/local-telemetry`, or
+`RECOST_LOCAL_DIR`).
+
+| Option we use | Value | Why |
+|---|---|---|
+| `projectId` | `config.json → project_id` | the NDJSON filename the dashboard reads |
+| `environment` | `run:<run_id>` | per-run attribution; the report filters on it |
+| `localTransport` | `"file"` | no WebSocket/extension required |
+| `flushIntervalMs` | `1000` | fresh telemetry during short runs |
+| `excludePatterns` | `exclude_hosts` + `exclude_patterns` | exact hosts or URL prefixes |
+| `customProviders` | `{hostPattern, pathPrefix, provider, endpointCategory, costPerRequestCents}` | project pricing for hosts recost does not know |
+
+`init()` returns a handle with awaited `flush()` and `dispose()`. Worker threads need their own
+`init()` — the main thread's patch does not reach them. Not intercepted: `http2`, gRPC,
+WebSockets, native add-ons and browser `fetch`.
+
+**The brake is ours, not the SDK's.** `assets/node/guardrail.cjs` calls `init()` first, then
+wraps `fetch` / `http` / `https` so the ceiling and the daily allowance are checked before
+the interceptor sees the request. It writes the same `runtime_started.json`, `breach.json` and
+daily ledger as `guardrail_runtime.py`. `check` only counts a Node project as wired when a
+TS/JS file contains both `@recost-dev/node` and the brake's `GUARDRAIL_MAX_CALLS` contract.
 
 ## Configuration (`RecostConfig`)
 
