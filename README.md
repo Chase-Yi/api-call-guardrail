@@ -137,6 +137,9 @@ no interceptor can see is metered explicitly by the application.
 7. **Evidence, not vibes.** A run ends with per-endpoint calls and cost, not "it passed".
 8. **Credentials come first.** A production key inside a development loop is how a test run
    becomes an invoice — and how a secret becomes public.
+9. **Ask before you configure.** The only change this skill makes outside the task is a rule
+   block in your own instruction file, and it is offered, not imposed: the agent asks, shows
+   the text, appends it, and says which file it touched. See `SECURITY.md`.
 
 ## What's inside
 
@@ -153,6 +156,8 @@ skills/api-call-guardrail/
                              and a snippet to paste into your agent's instructions
 .claude-plugin/
     marketplace.json         the Claude Code plugin marketplace entry
+SECURITY.md                  what the skill touches, with whose permission, and what it
+                             never does
 ```
 
 The repository is laid out as `skills/<name>/SKILL.md`. That is the layout the skills CLI
@@ -174,9 +179,10 @@ Cursor — and it does the whole installation itself:
 > `<skills-dir>/api-cost-guardrail/SKILL.md`, with `references/`, `scripts/` and `assets/` next
 > to it.
 >
-> Then read that `SKILL.md` from top to bottom, follow its "Start here" reading order, and write
-> its "remember this permanently" block into your long-term memory. Finish by running its
-> `check` command against this repository and tell me which checks fail.
+> Then read that `SKILL.md` from top to bottom, follow its "Start here" reading order, and offer
+> to record its "remember this" block in this repository's instruction file — ask me first, and
+> append only that block. Finish by running its `check` command against this repository and
+> tell me which checks fail.
 
 Keep the folder intact. The scripts load `assets/` from the directory above themselves, so a
 `SKILL.md` copied on its own is not an installation — the agent will notice and say so.
@@ -206,8 +212,9 @@ for that route.
 For an agent that reads `AGENTS.md` but has no skills directory, point it at `SKILL.md` and
 paste `assets/agents-snippet.md` into `AGENTS.md`.
 
-However it is installed, the skill tells the agent to write the monitoring duty into its
-long-term memory, so it survives across sessions and across repositories.
+However it is installed, the agent will *offer* to record the monitoring duty in your
+repository's instruction file (`AGENTS.md`, `CLAUDE.md`, `copilot-instructions.md`). It asks
+first, appends one block, and touches nothing else — you can decline, and you can remove it.
 
 ## What it does not do
 
