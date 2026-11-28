@@ -1,5 +1,11 @@
 # api-call-guardrail
 
+## One-line install
+
+```bash
+npx skills add https://github.com/Chase-Yi/api-call-guardrail --skill api-call-guardrail
+```
+
 A guardrail for Python and TypeScript/JavaScript projects that teaches a coding agent to find
 billable API calls, ask the user about keys and optional prices, require confirmation before
 running, and report daily call totals from a local dashboard. Other languages are out of scope
