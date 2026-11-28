@@ -16,13 +16,22 @@ version: 1.1.0
 
 # API Cost Guardrail
 
+**What this skill teaches a coding agent to do — four things, in this order:**
+
+| # | Teach the agent to… | Why it matters |
+|---|---|---|
+| 1 | **Watch every paid API call** | Count the calls, price them, and report the real cost of each run and of each day, per endpoint. |
+| 2 | **Spot dangerous code** | A call inside nested loops, inside a retry wrapper, or inside a helper that is itself called from a loop turns one action into thousands of billed requests. The agent finds those lines and names them. |
+| 3 | **Show the numbers before spending** | Show the estimated call count and cost, wait for a go-ahead, then run under a hard ceiling and a daily allowance. |
+| 4 | **Treat every API key as a risk** | Ask, for each key found in the project, whether it is a **test** key or a **production** key. For a production key: warn the user, recommend revoking and rotating it, and suggest using a mock API for development and tests. |
+
 > **The rule:** no agent runs code that can reach a billable API until a human has seen a
 > call-count and cost estimate and explicitly approved it — and no run finishes without a
 > dashboard that shows what was actually spent.
 
-This skill is stack-agnostic. The reference implementation is Python because `recost`
-is a Python package, but the gate, the estimation math, and the dashboard work for any
-language; §6 explains how to cover Node, JVM, Go, and shell entrypoints.
+This skill works with any language. The reference implementation is Python because `recost`
+is a Python package, but the approval gate, the estimation math and the dashboard do not
+depend on the language; §6 shows how to cover Node, JVM, Go and shell entrypoints.
 
 ---
 
@@ -66,30 +75,35 @@ invent a story.
 
 ## 0. Why this exists
 
-Agents iterate the way agents do: edit, run, read the output, edit again. When the path
-being run reaches a billable API, every cycle re-bills every call — and nothing in the loop
-says so. The dangerous version of this has a specific shape:
+A coding agent works in a loop: change the code, run it, read the output, change it again.
+That loop is the whole point of using an agent — it is fast, and it converges quickly.
+
+The loop stops being harmless as soon as the code it runs calls a paid API. Then every
+repetition pays again for every request the program makes, and nothing in the loop shows it:
 
 ```
-edit code  ->  run the full path  ->  read a log  ->  edit again  ->  run again
-               ^ every cycle re-bills every call
+edit code  ->  run the program  ->  read the log  ->  edit again  ->  run again
+                ^ each run pays for every API call the program makes
 ```
 
-Three properties make it invisible, and each one is addressed by this skill:
+Four things make this worse than it looks:
 
-1. **Cost is not a number in the loop.** No estimate, no ceiling, no counter — so the loop
-   has no brake.
-2. **A "test run" is a production run.** The only path fast enough to validate a change is
-   the one with real credentials and real billing.
-3. **The blast radius is multiplicative.** Loops, retries and pagination turn a one-line
-   change into thousands of calls, and the product is never written down.
+1. **Nobody writes the cost down.** There is no estimate before the run, no counter during
+   it, and no total afterwards. Without a number, nothing can stop the loop.
+2. **The test path is the production path.** The quickest way to check a change is to run the
+   real program with the real credentials, so a test run is billed like a real run.
+3. **One line of code can mean thousands of requests.** A call inside nested loops, inside a
+   retry wrapper, or inside a helper that is itself called from a loop multiplies the request
+   count — and that multiplication is invisible in the diff. `references/02` shows how the
+   scanner finds these lines.
+4. **The loop runs far more often than a person would run it.** Each single run looks
+   reasonable; twenty of them do not. A limit on one run cannot catch that, so you also need
+   a limit on the day.
 
-Add a fourth factor that only exists in agent workflows: the loop runs far more often than
-a human would run it, and each iteration is individually reasonable. Local decisions, global
-cost. A per-run budget alone does not fix that — twenty small runs stay under twenty small
-budgets. That is why this skill enforces **two** ceilings: one for the run, one for the day.
+That is why this skill enforces **two** brakes — one ceiling for the run, one daily allowance
+per endpoint — and shows the numbers to a human before either is used.
 
-`references/00-failure-patterns.md` catalogues the recurring shapes in detail.
+`references/00-failure-patterns.md` describes the eight recurring shapes in detail.
 
 ---
 
@@ -140,7 +154,7 @@ Corollaries that agents get wrong most often:
 
 **Do not engage it for:** pure refactors with no execution, unit tests that stub every
 adapter, documentation-only changes, or repositories with no outbound network calls.
-When unsure, **engage it** — law 1 is cheap, law 5 is not.
+When in doubt, use it. Scanning a repository costs nothing; missing a ceiling can cost a lot.
 
 > Determining cost is a *runtime* question, but discovering *where* cost comes from is a
 > *static* question. Do both. Static analysis finds the call sites; the runtime proves
@@ -195,9 +209,10 @@ $$
 \text{cost} = \sum_{e} \text{calls}_e \times \text{price}_e
 $$
 
-Every failure in this domain is a $\prod$ with at least one factor nobody measured, and an
-accumulator nobody watched. Estimating the *first* factor only, on a single run only, is
-how a routine-looking iteration turns a small per-call price into an unbounded total.
+The usual mistake is to estimate one factor and stop — the number of records, for example —
+without multiplying it by the retries, by the pages, or by the number of times the command
+will be run. The second mistake is to look at one run and ignore the day. Multiply every
+factor, and bound both the run and the day.
 
 ---
 
@@ -244,7 +259,7 @@ never read in code: billing_url
 - A URL literal in code and a key in `.env` that resolve to the same host are linked, so a
   misconfigured environment is visible before it is billed.
 
-**2. A dangerous-code list.** Every call site gets a blast-radius score with reasons:
+**2. A dangerous-code list.** Every call site is scored by **how many requests it can cause**, with the reason written next to it:
 
 | Risk | Assigned when |
 |---|---|
@@ -253,10 +268,10 @@ never read in code: billing_url
 | `MEDIUM` | ≥3 fan-out signals in the same file |
 | `LOW` | none of the above |
 
-Call-graph amplification is the part that catches people out: a call site with **no loop of
-its own** is still `CRITICAL` when the function containing it is invoked from inside three
-loops. The scanner follows that one hop, which is exactly where "but the call isn't in a
-loop" surprises live.
+Call-graph amplification is the part people miss most often. A call site with **no loop of
+its own** is still `CRITICAL` when the function that contains it is called from inside three
+loops. The scanner follows that one hop, which is why it flags a line that looks perfectly
+safe when you read it on its own.
 
 **3. The raw inventory** (`inventory.json`) with enclosing loops, retry hints, URL literals
 and fan-out signals (`--accounts`, `--limit`, `--batch`, `range(1000)`, `MAX_*`).
@@ -450,7 +465,8 @@ Rules for `dimensions`:
   expected call count is `1.05 ×`, and the worst case is `× attempts`.
 - **Pagination is a dimension.** `pages_per_record` is usually the factor that turns a
   "small" backfill into a five-figure invoice.
-- **Concurrency is not a dimension** for call count, but it is for blast radius — a
+- **Concurrency is not a dimension** for the call count, but it is for how fast the money
+  leaves — a
   runaway loop at `--max-concurrent 8` burns 8× faster. Say so in `notes`.
 
 Then:
@@ -739,7 +755,7 @@ agent can pass a budget, it can also pass a bad one.
 | Removing `guardrail.start()` to clear an error | That is the bypass this skill exists to prevent. |
 | Raising `max_usd` to finish a run | Only the human may change the ceiling. |
 | Raising a daily cap, or deleting the ledger, to finish a run | The day is the budget; only the human may change it. |
-| Reporting "the run succeeded" | Report calls, cost, and delta. Success is a cost statement. |
+| Reporting "the run succeeded" | Report calls, cost and delta. "It passed" says nothing about what it cost. |
 | Running a batch at `--max-concurrent 8` to "save time" | Multiplies spend rate; needs explicit approval. |
 | Editing the plan after approval | The plan hash voids the approval — by design. |
 

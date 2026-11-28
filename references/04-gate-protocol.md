@@ -1,7 +1,7 @@
 # 04 — Gate protocol
 
-The approval is the product of this skill. It must be small, verifiable, and impossible to
-reuse for a different run.
+The approval token is the main artifact of this skill. It must be small, verifiable, and
+impossible to reuse for a different run.
 
 ## 1. Artifacts
 

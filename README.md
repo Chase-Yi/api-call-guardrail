@@ -4,6 +4,15 @@
 
 Built on the [`recost`](https://pypi.org/project/recost/) Python SDK for runtime interception, wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
 
+## What this skill teaches an agent
+
+| # | Teach the agent to… | What that looks like in practice |
+|---|---|---|
+| 1 | **Watch every paid API call** | Every request is counted and priced; each run ends with calls and cost per endpoint, and the day's total is tracked against a per-endpoint allowance. |
+| 2 | **Spot dangerous code** | The agent scores every call site and reports the ones that can multiply: nested loops, retry wrappers, and helpers that are themselves called from inside a loop. |
+| 3 | **Show the numbers before spending** | The agent prints the estimated call count and cost, waits for a go-ahead, then runs under a hard ceiling and a daily allowance. |
+| 4 | **Treat every API key as a risk** | For each key found in the project the agent asks: **test key or production key?** For a production key it warns the user, recommends revoking and rotating it, and suggests a mock API for development and tests. |
+
 ```mermaid
 flowchart LR
     A["scan<br/>config to code, danger score, keys"] --> B["price<br/>USD for one API call"]
@@ -17,21 +26,24 @@ flowchart LR
 
 ## The problem
 
-An agent iterates the way agents do: edit → run → read logs → edit → run. When that path
-hits a billable API, every cycle re-bills every call, invisibly. Four properties make it
-expensive:
+A coding agent works in a loop: change the code, run it, read the output, change it again.
+That is exactly what makes it useful — and it is also what makes a paid API expensive.
 
-1. **Cost is not a number in the loop.** No estimate, no ceiling, no counter.
-2. **A "test run" is a production run.** The fastest way to validate a change is the path
-   with real credentials and real billing.
-3. **The blast radius is multiplicative.** Loops, retries and pagination turn a one-line
-   change into thousands of calls — and the product is never written down.
-4. **The multiplier is often not where the call is.** A harmless-looking helper is invoked
-   from inside three nested loops, so the call site itself shows no loop at all.
+Every time the loop runs, the program pays again for every API call it makes. Four things
+make the bill grow faster than anyone expects:
 
-A per-run budget alone does not fix it: twenty small runs each stay under their own ceiling
-while the day's total grows without bound. That is why this skill enforces **two** brakes —
-a ceiling per run, and a daily allowance per endpoint.
+1. **The cost is never written down.** No estimate before the run, no counter during it, no
+   total afterwards, so nothing can stop the loop.
+2. **The test path is the production path.** The quickest way to check a change is to run the
+   real code with the real credentials.
+3. **One line of code can mean thousands of requests.** Nested loops, retries and pagination
+   multiply the call count, and that product never appears in the diff.
+4. **The multiplication often happens somewhere else.** A small, harmless-looking helper is
+   called from inside three loops, so the line containing the HTTP call shows no loop at all.
+
+A limit on a single run cannot fix this: twenty runs that each stay under the limit still add
+up. This skill therefore enforces **two** brakes — a ceiling per run, and a daily allowance
+per endpoint.
 
 ## What the agent must do
 
@@ -56,7 +68,7 @@ and shown. The user is never asked to do arithmetic: the table already contains 
 # 1. scaffold the guardrail state in your repository
 python scripts/guardrail.py init
 
-# 2. discover: config keys -> code, and every call site scored by blast radius
+# 2. discover: which config keys reach which code, and how dangerous each call site is
 python scripts/guardrail.py scan --top 40
 
 # 3. price anything recost does not know about (it tells you exactly what to ask for)
@@ -119,8 +131,8 @@ explicitly with `guardrail.track("provider::endpoint", n=1)`.
 4. **Bind the money to the scope.** Editing the plan or the price catalog voids the approval.
 5. **Stop before, not after.** Both brakes are checked before the HTTP request is sent, so a
    blocked call costs nothing.
-6. **No knobs for the agent to turn.** `confirm` takes no budget, no cap, no TTL — if the
-   agent can pass a limit, it can also pass a bad one.
+6. **The agent cannot change the limits.** `confirm` takes no budget, no cap and no TTL. If
+   the agent can pass a limit, it can also pass a bad one.
 7. **Evidence, not vibes.** A run ends with per-endpoint calls and cost, not "it passed".
 8. **Credentials come first.** A production key inside a development loop is how a test run
    becomes an invoice — and how a secret becomes public. Every key gets classified before

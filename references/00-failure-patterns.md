@@ -1,8 +1,8 @@
 # 00 — Failure patterns worth designing against
 
-Abstracted from incidents where automated iteration over a billable API produced costs far
-out of proportion to the work done. Nothing here is specific to one vendor, one project, or
-one team — these are *shapes* of failure that recur across codebases.
+These eight patterns come from real projects where an automated loop over a billable API
+produced a bill far larger than the work justified. None of them belongs to one vendor, one
+project or one team — they are shapes that keep recurring.
 
 Read this when someone asks why the gate exists, or when an agent is tempted to skip it
 "just this once".
