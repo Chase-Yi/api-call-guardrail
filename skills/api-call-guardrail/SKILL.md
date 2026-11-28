@@ -11,7 +11,7 @@ description: >
   interception, then enforces a mandatory human confirmation gate, a runtime circuit
   breaker, and a local dashboard that opens after every run.
 license: MIT
-version: 1.1.0
+version: 1.2.0
 ---
 
 # API Cost Guardrail
@@ -120,6 +120,13 @@ flowchart TD
 
 When the user asks "why does this exist", read `references/00` and summarise it — do not
 invent a story.
+
+**Installing this skill somewhere else.** It is published as `Chase-Yi/api-cost-guardrail` in
+the `skills/<name>/` layout, so `npx skills add Chase-Yi/api-cost-guardrail` (Claude Code,
+GitHub Copilot, Codex, Cursor, and the rest), or the Claude Code plugin marketplace
+(`/plugin marketplace add Chase-Yi/api-cost-guardrail`), installs the whole folder with
+`references/`, `scripts/` and `assets/` intact. Copy the folder, never just `SKILL.md`: the
+scripts load `assets/` from the directory above themselves.
 
 ---
 

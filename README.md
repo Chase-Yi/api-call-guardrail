@@ -123,29 +123,73 @@ no interceptor can see is metered explicitly by the application.
 ## What's inside
 
 ```
-SKILL.md                     the instructions the agent follows, including the exact
+skills/api-call-guardrail/
+    SKILL.md                 the instructions the agent follows, including the exact
                              commands it runs and the memory it must keep
-references/                  eight failure patterns, recost internals, discovery and
+    references/              eight failure patterns, recost internals, discovery and
                              credential triage, estimation math, gate protocol,
                              dashboard spec, agent adapters
-scripts/                     the command-line tool, the in-process runtime that holds
+    scripts/                 the command-line tool, the in-process runtime that holds
                              the brakes, and the local dashboard
-assets/                      config, pricing and plan templates, a price snapshot,
+    assets/                  config, pricing and plan templates, a price snapshot,
                              and a snippet to paste into your agent's instructions
+.claude-plugin/
+    marketplace.json         the Claude Code plugin marketplace entry
 ```
 
-## Installing it for your agent
+The repository is laid out as `skills/<name>/SKILL.md`. That is the layout the skills CLI
+(`npx skills`) and the Claude Code plugin marketplace both scan, which is why the skill is
+discoverable and installable without you copying files by hand.
 
-Give the folder to your agent and let it read `SKILL.md`:
+## Install
 
-| Agent | Where the folder goes |
+**The short version: paste a prompt, and your agent installs it.**
+
+Give the block below to any coding agent — Claude Code, GitHub Copilot in VS Code, Codex,
+Cursor — and it does the whole installation itself:
+
+> Install the skill `api-cost-guardrail` from `https://github.com/Chase-Yi/api-cost-guardrail`.
+>
+> Copy the folder `skills/api-call-guardrail/` from that repository into your skills directory:
+> Claude Code `~/.claude/skills/`, GitHub Copilot `~/.copilot/skills/`, Codex / Cursor / other
+> agents `~/.agents/skills/`. The result must be
+> `<skills-dir>/api-cost-guardrail/SKILL.md`, with `references/`, `scripts/` and `assets/` next
+> to it.
+>
+> Then read that `SKILL.md` from top to bottom, follow its "Start here" reading order, and write
+> its "remember this permanently" block into your long-term memory. Finish by running its
+> `check` command against this repository and tell me which checks fail.
+
+Keep the folder intact. The scripts load `assets/` from the directory above themselves, so a
+`SKILL.md` copied on its own is not an installation — the agent will notice and say so.
+
+If your agent prefers a package manager, tell it that `npx skills add Chase-Yi/api-cost-guardrail`
+in the prompt above is an acceptable substitute for the copy. Node.js 22.20 or later is needed
+for that route.
+
+### If you would rather run one command yourself
+
+| You use | Command |
 |---|---|
-| GitHub Copilot (VS Code) | `~/.copilot/skills/api-cost-guardrail/` |
-| Claude Code | `~/.claude/skills/api-cost-guardrail/` |
-| Any agent that reads `AGENTS.md` | point it at `SKILL.md`, and paste `assets/agents-snippet.md` into `AGENTS.md` |
+| `npx skills` (any supported agent, per project) | `npx skills add Chase-Yi/api-cost-guardrail` |
+| `npx skills`, user-level, Claude Code only | `npx skills add Chase-Yi/api-cost-guardrail -g -a claude-code` |
+| `npx skills`, user-level, GitHub Copilot only | `npx skills add Chase-Yi/api-cost-guardrail -g -a github-copilot` |
+| Claude Code plugin marketplace | `/plugin marketplace add Chase-Yi/api-cost-guardrail` then `/plugin install api-cost-guardrail@api-cost-guardrail` |
+| Plain git | clone the repository, copy `skills/api-call-guardrail/` into the skills directory for your agent |
 
-The skill also tells the agent to write the monitoring duty into its long-term memory, so it
-survives across sessions and across repositories.
+### Where the folder goes
+
+| Agent | Skills directory |
+|---|---|
+| GitHub Copilot (VS Code, CLI) | `~/.copilot/skills/` |
+| Claude Code | `~/.claude/skills/` |
+| Codex, Cursor, and other agents that read `AGENTS.md` | `~/.agents/skills/` |
+
+For an agent that reads `AGENTS.md` but has no skills directory, point it at `SKILL.md` and
+paste `assets/agents-snippet.md` into `AGENTS.md`.
+
+However it is installed, the skill tells the agent to write the monitoring duty into its
+long-term memory, so it survives across sessions and across repositories.
 
 ## What it does not do
 

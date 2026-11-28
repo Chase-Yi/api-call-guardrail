@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.2.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -60,6 +60,25 @@ EXIT_UNINSTRUMENTED = 5
 EXIT_USAGE = 64
 
 STANDALONE_SCRIPTS = {"guardrail.py", "guardrail_runtime.py", "guardrail_dashboard.py"}
+
+
+def self_cmd(*extra: str) -> str:
+    """`python <this file> ...` -- the hint we print must stay runnable wherever the skill lives."""
+    script = Path(__file__).resolve()
+    try:
+        shown: Any = script.relative_to(Path.cwd().resolve())
+    except ValueError:
+        shown = script
+    return " ".join(["python", f'"{shown}"', *extra])
+
+
+def self_hint(fix: str, width: int = 74) -> str:
+    """Table-cell form: drop the script path (it is printed in full under the table), then clip."""
+    prefix = self_cmd("").rstrip()
+    text = Path(__file__).name + fix[len(prefix):] if fix.startswith(prefix) else fix
+    return text if len(text) <= width else text[:width - 3] + "..."
+
+
 
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env", "__pycache__",
@@ -1006,7 +1025,7 @@ def render_estimate(plan: Dict[str, Any], est: Dict[str, Any]) -> None:
         print()
         print("Ask the user for the real unit price, then record it:")
         for u in est["unpriced"]:
-            print(f'  python scripts/guardrail.py price --set '
+            print(f'  {self_cmd("price", "--set")} '
                   f'{u["provider"]}::{u["endpoint"]}=<USD_PER_CALL> --source "user-provided"')
     print()
 
@@ -1413,9 +1432,9 @@ def cmd_limits(args: argparse.Namespace) -> int:
     else:
         print()
         print("No per-endpoint caps yet. Examples:")
-        print('  python scripts/guardrail.py limits --set "vendor::drug_detail=2000"')
-        print('  python scripts/guardrail.py limits --set-usd "vendor::drug_detail=240"')
-        print('  python scripts/guardrail.py limits --default-calls 5000 --global-usd 250')
+        print('  ' + self_cmd("limits", "--set", '"vendor::drug_detail=2000"'))
+        print('  ' + self_cmd("limits", "--set-usd", '"vendor::drug_detail=240"'))
+        print('  ' + self_cmd("limits", "--default-calls", "5000", "--global-usd", "250"))
     print()
     return EXIT_OK
 
@@ -1543,7 +1562,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"  runs     : {paths.runs_root()}")
     print()
     print("Next:")
-    print("  python scripts/guardrail.py scan")
+    print("  " + self_cmd("scan"))
     return EXIT_OK
 
 
@@ -1674,7 +1693,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 break
 
     print()
-    print("Next: build a plan from this inventory and run `guardrail.py estimate --plan <file>`.")
+    print("Next: build a plan from this inventory, then:")
+    print("  " + self_cmd("estimate", "--plan", "<plan.json>"))
     print("See references/03-estimation-math.md for the multiplier-chain worksheet.")
     return EXIT_OK
 
@@ -1762,7 +1782,7 @@ def _print_daily_warnings(warnings: List[str]) -> None:
     print("DAILY ALLOWANCE WARNINGS -- these caps will stop the run before the estimate is reached:")
     for item in warnings:
         print(f"  ! {item}")
-    print("  (raise a cap with: python scripts/guardrail.py limits --set 'provider::endpoint=<calls>')")
+    print("  (raise a cap with: " + self_cmd("limits", "--set", "'provider::endpoint=<calls>'") + ")")
     print()
 
 
@@ -1921,7 +1941,8 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     print(f"expires    : {approval['expires_at']}")
     print()
     print("Run it with:")
-    print(f"  python scripts/guardrail.py run --approval {approval_path.relative_to(paths.root)} -- <command...>")
+    print("  " + self_cmd("run", "--approval", str(approval_path.relative_to(paths.root)),
+                          "--", "<command...>"))
     return EXIT_OK
 
 
@@ -2255,18 +2276,20 @@ def cmd_check(args: argparse.Namespace) -> int:
     """Answer one question: will this program actually be limited when it runs?"""
     paths = Paths(args.root)
     rows: List[List[str]] = []
+    fixes: List[Tuple[str, str]] = []
     failures = 0
 
     def add(name: str, ok: bool, detail: str, fix: str) -> None:
         nonlocal failures
         if not ok:
             failures += 1
-        rows.append([name, "OK" if ok else "FAIL", detail, "" if ok else fix[:74]])
+            fixes.append((name, fix))
+        rows.append([name, "OK" if ok else "FAIL", detail, "" if ok else self_hint(fix)])
 
     cfg_exists = paths.config.exists()
     add("config", cfg_exists,
         str(paths.config.relative_to(paths.root)) if cfg_exists else "missing",
-        "python scripts/guardrail.py init")
+        self_cmd("init"))
 
     wired, where = runtime_is_wired(paths.root)
     add("runtime wired", wired,
@@ -2303,14 +2326,15 @@ def cmd_check(args: argparse.Namespace) -> int:
     except SystemExit:
         priced = 0
     add("prices recorded", priced > 0, f"{priced} endpoint(s) with a real price",
-        "guardrail.py price --set 'provider::endpoint=<USD>' --source '<source>'")
+        self_cmd("price", "--set", "'provider::endpoint=<USD>'", "--source", "'<url | invoice | user>'"))
 
     limits = daily_config(paths)
     default_set = bool(limits["default"].get("max_calls") or limits["default"].get("max_usd"))
     caps = len(limits["per_endpoint"]) + (1 if default_set else 0)
     add("daily caps", limits["enabled"] and caps > 0,
         f"{caps} rule(s), enabled={limits['enabled']}",
-        "guardrail.py limits --set 'provider::endpoint=2000'   (or let `confirm` seed them)")
+        self_cmd("limits", "--set", "'provider::endpoint=2000'") +
+        "   (or let `confirm` seed them)")
 
     print()
     rule("CHECK  will this program actually be limited?")
@@ -2319,6 +2343,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     if failures:
         print(f"{failures} check(s) failed. The brakes are NOT fully active yet.")
         print("Fix them before the first paid run; `guardrail.py run` refuses an uninstrumented program.")
+        print()
+        print("Run these, in this order:")
+        for name, fix in fixes:
+            print(f"  {name:<16} {fix}")
         return EXIT_UNINSTRUMENTED
     print("All checks passed. A run started through `guardrail.py run` will be limited.")
     return EXIT_OK
