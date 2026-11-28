@@ -194,6 +194,12 @@ Cursor — and it does the whole installation itself:
 Keep the folder intact. The scripts load `assets/` from the directory above themselves, so a
 `SKILL.md` copied on its own is not an installation — the agent will notice and say so.
 
+**Verify what you install.** Every route here copies files from a GitHub repository into your
+agent's skills directory, so read `skills/api-call-guardrail/scripts/` once before you install.
+There are three standard-library Python files, no build step, no post-install hook and no
+network code beyond `127.0.0.1`. For byte-for-byte reproducibility, clone the repository and
+check out a specific commit before copying.
+
 If your agent prefers a package manager, tell it that `npx skills add Chase-Yi/api-cost-guardrail`
 in the prompt above is an acceptable substitute for the copy. Node.js 22.20 or later is needed
 for that route.
