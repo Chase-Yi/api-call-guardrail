@@ -105,14 +105,37 @@ def run_under_guardrail(approval_path: str, command: list[str], dry_run: bool = 
             "stdout": out.stdout, "breached": out.returncode == 4}
 ```
 
+Each tool is a thin wrapper over the CLI, so the CLI stays the single source of truth.
+`confirm` takes no limit arguments by design — if the agent can pass a budget, it can also
+pass a bad one.
+
+The whole interaction, end to end:
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as Coding agent
+    participant G as guardrail CLI
+    U->>A: run the end-to-end test
+    A->>G: scan
+    G-->>A: dangerous call sites, config map, credentials
+    A->>U: these lines multiply, here is the estimate
+    A->>U: is VENDOR_API_KEY a test key or a production key
+    U-->>A: go, and it is a test key
+    A->>G: confirm
+    G-->>A: approval, derived ceiling, seeded daily caps
+    A->>G: run under approval
+    G-->>A: actual calls and actual cost
+    A->>U: summary plus dashboard URL
+```
+
 ## 2. GitHub Copilot (VS Code agent mode)
 
 - Place this skill at `~/.copilot/skills/api-cost-guardrail/` (or `.github/skills/`), and
   add `assets/agents-snippet.md` to `.github/copilot-instructions.md`.
-- Use the `vscode_askQuestions` / `ask_user` tool for the approval prompt — **not** a plain
-  message. Options: `Approve as estimated`, `Approve with a different ceiling`,
-  `Reduce scope`, `Cancel`. Freeform input stays enabled so the user can type a ceiling.
-- Record the selected option plus the user's own words in `human_said`.
+- Use `vscode_askQuestions` / `ask_user` for two things only: the go / reduce / cancel
+  question after the estimate, and the per-key test-vs-production question. Do **not** ask
+  the user to choose a ceiling, a cap, or a TTL — `confirm` derives those.
 - Terminal runs go through `guardrail.py run … -- <cmd>` so the dashboard opens in the
   integrated terminal and the browser.
 

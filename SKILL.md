@@ -11,7 +11,7 @@ description: >
   interception, then enforces a mandatory human confirmation gate, a runtime circuit
   breaker, and a local dashboard that opens after every run.
 license: MIT
-version: 1.0.0
+version: 1.1.0
 ---
 
 # API Cost Guardrail
@@ -23,6 +23,44 @@ version: 1.0.0
 This skill is stack-agnostic. The reference implementation is Python because `recost`
 is a Python package, but the gate, the estimation math, and the dashboard work for any
 language; §6 explains how to cover Node, JVM, Go, and shell entrypoints.
+
+---
+
+## Start here — read these in this order
+
+This skill is a small system: one CLI, one runtime hook, one dashboard, and seven reference
+documents. Read them in this order the first time. After that, jump straight to whatever
+section you need.
+
+```mermaid
+flowchart TD
+    A["SKILL.md sections 1 to 4<br/>laws, protocol, the five phases"] --> B["references/00-failure-patterns.md<br/>why the gate exists"]
+    B --> C["references/02-discovery-playbook.md<br/>finding call sites, configs, keys"]
+    C --> D["Run guardrail.py init and scan<br/>on the real repository"]
+    D --> E["references/03-estimation-math.md<br/>building the multiplier chain"]
+    E --> F["references/04-gate-protocol.md<br/>approvals, prices, daily caps"]
+    F --> G["references/01-recost-sdk-facts.md<br/>what the runtime can and cannot see"]
+    G --> H["scripts/guardrail_runtime.py<br/>the two brakes"]
+    H --> I["scripts/guardrail.py<br/>the CLI you drive"]
+    I --> J["scripts/guardrail_dashboard.py<br/>plus references/05-dashboard-spec.md"]
+    J --> K["references/06-agent-adapters.md<br/>wiring this into your agent"]
+```
+
+| # | Read this | What you are looking for |
+|---|---|---|
+| 1 | `SKILL.md` §1-§4 | the eight laws, the phase table, and the rules for prices and keys |
+| 2 | `references/00-failure-patterns.md` | the eight recurring shapes that turn a cheap-looking loop into a large bill |
+| 3 | `references/02-discovery-playbook.md` | how to find call sites, how the config-to-code map works, how danger is scored, how to handle credentials |
+| 4 | `references/03-estimation-math.md` | the cost equation, retries and pagination as factors, four worked examples, ten failure modes |
+| 5 | `references/04-gate-protocol.md` | approval schema, hash binding, price provenance, daily allowances, threat model |
+| 6 | `references/01-recost-sdk-facts.md` | exactly which HTTP calls are intercepted, the NDJSON wire format, the localhost trap, debugging empty telemetry |
+| 7 | `scripts/guardrail_runtime.py` | `start()`, `BudgetGuard`, `DailyLedger`, why the breaker wraps **on top of** recost instead of inside it |
+| 8 | `scripts/guardrail.py` | the CLI you actually drive: `scan` (config map + danger + credentials), `estimate`, `confirm`, `run`; where every artifact is written |
+| 9 | `scripts/guardrail_dashboard.py` and `references/05-dashboard-spec.md` | how telemetry becomes the panel, and how to rebuild it elsewhere |
+| 10 | `references/06-agent-adapters.md` and `assets/agents-snippet.md` | the four tools to expose and the prompt text to paste into `AGENTS.md` |
+
+When the user asks "why does this exist", read `references/00` and summarise it — do not
+invent a story.
 
 ---
 
@@ -55,19 +93,20 @@ budgets. That is why this skill enforces **two** ceilings: one for the run, one 
 
 ---
 
-## 1. The seven laws
+## 1. The eight laws
 
 These are not suggestions. Violating any one of them invalidates the run.
 
 | # | Law | What it forbids |
 |---|---|---|
 | 1 | **Discover before you run.** Static-scan the repository for outbound call sites before the first execution. | "I'll just run it and see." |
-| 2 | **A price is never assumed.** A missing price blocks the run; it is never treated as `$0`. | Guessing a unit cost, or silently defaulting to zero. |
+| 2 | **A price is never assumed, and it always means one API call.** Every price must be the real charge for **a single call**, with a `source`: the user's number, an invoice line, or a public pricing page. A missing price blocks the run. recost's built-in numbers are rough averages and are never used as a budget figure. | Guessing a price, defaulting to `$0`, citing `recost:builtin` as if it were the vendor's price, or budgeting with a per-record/per-token figure as if it were per-call. |
 | 3 | **The estimate is an explicit arithmetic chain.** Every multiplier is named and sourced. | A single opaque "about $200" number. |
 | 4 | **The numbers are shown before every run.** The agent prints the estimated call count and cost, waits for a go-ahead, then mints the approval itself — it never makes the user supply a budget, a cap, or a TTL. | Running without showing the estimate; or asking the user to do arithmetic or pick limits. |
 | 5 | **Every run has a hard ceiling, and every endpoint has a daily one.** Cost and call ceilings are enforced in-process, before the HTTP request leaves the process. Daily allowances are shared across runs and reset at local midnight. | Soft warnings, post-hoc reporting, and "it's under budget" when it is the tenth run today. |
 | 6 | **Every run ends with the dashboard.** Actual calls and actual cost are shown per endpoint. | "It probably worked." |
 | 7 | **Re-confirm whenever scope changes.** New accounts, new endpoints, new model, new retry policy, new concurrency = new approval. | Reusing yesterday's approval for today's bigger run. |
+| 8 | **Every API key found in the codebase is classified before it is used.** Ask the user, one key at a time: is this a **test** key or a **production** key? For a production key, warn about the risk and recommend revoking it, keeping it out of the repository, and using a mock or sandbox API for development and tests. | Running a dev or test path with a production key; printing a key value; quietly ignoring a committed credential. |
 
 Corollaries that agents get wrong most often:
 
@@ -81,6 +120,9 @@ Corollaries that agents get wrong most often:
 - **Do not disable the runtime** (`GUARDRAIL_DISABLE=1`, deleting `guardrail_runtime`
   calls, setting `enabled: false`) to get past an error. That is the exact bypass the
   skill exists to prevent.
+- **Do not skip the key question because it feels like small talk.** A production key in a
+  development loop is how a test run becomes an invoice, and how a secret becomes public.
+  Ask about every key, every time it is the first time you have seen it.
 
 ---
 
@@ -108,28 +150,41 @@ When unsure, **engage it** — law 1 is cheap, law 5 is not.
 
 ## 3. Mental model
 
-```
-                    ┌──────────────────────────── static ────────────────────────────┐
-                    │  guardrail.py scan    -> inventory.json (call sites + loops)    │
-                    │  guardrail.py price   -> pricing.json  (USD per call)           │
-                    │  guardrail.py limits  -> config.json   (daily caps per API)     │
-                    │  guardrail.py estimate-> calls x unit price = money             │
-                    └──────────────────────────────┬─────────────────────────────────┘
-                                                   │  human confirms
-                                                   ▼
-                    ┌──────────────────────────── runtime ───────────────────────────┐
-                    │  guardrail_runtime.start()                                      │
-                    │    ├── recost.init()      -> telemetry (NDJSON, per run)        │
-                    │    ├── daily ledger       -> today's calls per endpoint         │
-                    │    ├── price guard        -> blocks request N+1 past this run's │
-                    │    │                         ceiling OR past today's allowance  │
-                    │    └── breach.json        -> hard stop, exit code 4             │
-                    └──────────────────────────────┬─────────────────────────────────┘
-                                                   ▼
-                    ┌──────────────────────────── evidence ──────────────────────────┐
-                    │  guardrail_dashboard  -> calls + cost + budget + daily usage    │
-                    │  actual.json / report.md -> predicted vs actual                 │
-                    └────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph STATIC["1. Static — where the money can leave"]
+        S1["guardrail.py scan"] --> S2["inventory.json<br/>call sites, loops, retries"]
+        S1 --> S3["config to code map<br/>.env key to file:line"]
+        S1 --> S4["danger score<br/>CRITICAL / HIGH / MEDIUM / LOW"]
+        S1 --> S5["credentials list<br/>test key or production key?"]
+    end
+
+    subgraph MONEY["2. Money — what one run will cost"]
+        P1["price<br/>USD for ONE API call"] --> P2["pricing.json with sources"]
+        P2 --> P3["estimate<br/>multiplier chain"]
+        P3 --> P4["calls and cost table"]
+    end
+
+    subgraph RUNTIME["3. Runtime — two brakes"]
+        R1["confirm<br/>derives ceiling, seeds daily caps"] --> R2["run"]
+        R2 --> R3["guardrail_runtime.start()"]
+        R3 --> R4["brake 1: this run's ceiling"]
+        R3 --> R5["brake 2: today's allowance"]
+        R3 --> R6["recost telemetry"]
+        R4 --> R7["breach.json, exit code 4"]
+        R5 --> R7
+    end
+
+    subgraph EVIDENCE["4. Evidence — what it actually cost"]
+        E1["dashboard<br/>calls and cost per endpoint"] --> E2["actual.json and report.md"]
+    end
+
+    S4 --> P1
+    P4 --> D{"human sees the numbers"}
+    D -->|reduce scope| P3
+    D -->|go| R1
+    R2 --> E1
+    R6 --> E1
 ```
 
 **The cost equation this skill enforces:**
@@ -150,11 +205,11 @@ how a routine-looking iteration turns a small per-call price into an unbounded t
 
 | Phase | Command | Artifact | Gate |
 |---|---|---|---|
-| 1. Discover | `guardrail.py scan` | `.api-guardrail/inventory.json` | you know every call site and every loop around it |
-| 2. Price | `guardrail.py price --set …` | `.api-guardrail/pricing.json` | zero unpriced endpoints on the run path |
+| 1. Discover | `guardrail.py scan` | `.api-guardrail/inventory.json` | you know every call site, every loop, and every API key's environment |
+| 2. Price | `guardrail.py price --set …` | `.api-guardrail/pricing.json` | every endpoint priced **per single call**, with a real `source` |
 | 2b. Allowance | `guardrail.py limits --set …` | `.api-guardrail/config.json` → `daily_limits` | every billable endpoint has a daily cap |
 | 3. Estimate | `guardrail.py estimate --plan …` | `.api-guardrail/estimates/*.json` | exit code 0 (not 3), no daily-cap warnings |
-| 4. Confirm | `guardrail.py confirm --plan …` | `.api-guardrail/approvals/<run_id>.json` | human typed/approved the number |
+| 4. Confirm | `guardrail.py confirm --plan …` | `.api-guardrail/approvals/<run_id>.json` | the user saw the numbers and said go |
 | 5. Run | `guardrail.py run --approval … -- <cmd>` | `logs/paid_api_runs/<run_id>/*` | exit code ≠ 4, dashboard opened |
 | 6. Report | `guardrail.py report --run-id …` | `report.md` | predicted vs actual explained |
 
@@ -206,7 +261,40 @@ loop" surprises live.
 **3. The raw inventory** (`inventory.json`) with enclosing loops, retry hints, URL literals
 and fan-out signals (`--accounts`, `--limit`, `--batch`, `range(1000)`, `MAX_*`).
 
-**Show the user the danger list before anything else.** It is the part of the report that
+**4. A credentials list.** Every key-like setting the index found — `*_KEY`, `*_TOKEN`,
+`*_SECRET`, `*_PASSWORD`, `*_CREDENTIAL`, `*_ACCESS_KEY` — is listed with where it is
+declared and where it is read. Values are **never** printed, only names and locations.
+
+For **each** key in that list, ask the user one question before running anything:
+
+> `VENDOR_API_KEY` — declared at `.env:2`, read at `src/client.py:6`.
+> Is this a **test** key or a **production** key?
+
+Then act on the answer:
+
+| Answer | What you do |
+|---|---|
+| **test / sandbox** | record it (`"--note key:VENDOR_API_KEY=test"` in the plan notes) and continue |
+| **production** | warn about the risk, then recommend all four steps below |
+| **not sure** | treat it as production until the user confirms otherwise |
+
+For a production key, say this plainly:
+
+1. **A production key in a dev loop can spend real money and touch real data.** Any test
+   run that fails, retries, or loops bills against it.
+2. **Revoke and rotate it** if it has ever been committed, pasted into a chat, or written
+   to a log. Treat exposure as certain once it is in git history.
+3. **Move it out of the repository**: `.env` plus `.gitignore`, or a secret manager, and
+   commit only a `.env.example` with placeholders.
+4. **Use a mock or the vendor's sandbox for development and tests.** A mock cannot bill
+   you, cannot leak data, and cannot fail at 3 a.m. Offer to build one (a recorded
+   fixture or a tiny stub server) — it removes the recurring cost permanently.
+
+If the user answers "production, but it is fine", record that they were warned and
+continue. The warning is mandatory; the decision is theirs. Never print, log, or copy the
+key value itself, and never write it into a plan, an approval, or a report.
+
+**Show the danger list before anything else.** It is the part of the report that
 changes decisions. Then answer these four questions in writing before you estimate:
 
 1. Which call sites are on the path I am about to run?
@@ -221,44 +309,62 @@ runtime from three config keys — add it manually to the plan and note the file
 **The inventory is evidence, not an oracle.** Report what it found and what it could not
 prove.
 
-### Phase 2 — Price
+### Phase 2 — Price (the cost of ONE API call)
 
-Price resolution order (highest authority first):
+**Every price in this skill means the cost of one API call** — one HTTP request. If the
+vendor bills per record, per page, per token or per GB, convert it to a per-call figure
+first and show the conversion.
 
-1. `.api-guardrail/pricing.json` → `overrides` (`provider::endpoint` → USD/call)
-2. `.api-guardrail/pricing.json` → `custom_rules` (host + path prefix → provider/endpoint/price)
-3. `recost`'s built-in registry — rough averages shipped with the SDK
-4. **nothing → the endpoint is unpriced and the run is blocked**
+Where a price can come from, in order of authority:
 
-recost's built-in numbers are *relative* estimates (e.g. "OpenAI chat ≈ 2¢/request"),
-not that vendor's real price list. Treat anything sourced as `recost:builtin` as
-**low-confidence**. When real money is at stake, replace it.
+1. `.api-guardrail/pricing.json` → `overrides` — your own record of a real price.
+2. `.api-guardrail/pricing.json` → `custom_rules` — host + path → provider/endpoint/price.
+3. recost's built-in registry — **rough averages. Never accurate enough to budget with.**
+4. nothing → the endpoint is unpriced and the run is **blocked**.
 
-When a price is missing, **stop and ask the user**. Use this exact shape:
+`recost:builtin` values exist so the dashboard can rank endpoints against each other. They
+are not the vendor's price list: they ignore model size, token counts, tiers and volume
+discounts. Never present one to the user as "the price".
+
+For every endpoint on the run path, obtain a real price with one of these two moves.
+
+**a. Ask the user.** One message, all missing endpoints, and say what shape the answer
+should take:
 
 ```
-I cannot price these endpoints, so I cannot estimate this run:
+I need the real cost of one API call for these endpoints:
 
-  vendor::drug_detail        (host: api.example-vendor.com, path: /v2/drugs/detail)
-  vendor::clinical_trials    (host: api.example-vendor.com, path: /v2/trials)
+  vendor::drug_detail        POST https://api.example-vendor.com/v2/drugs/detail
+  vendor::clinical_trials    GET  https://api.example-vendor.com/v2/trials
 
-For each one, what is the real unit price in USD per request?
-(If the vendor bills per record, per token, or per page instead, give me the
- unit and the average units per request and I will convert it.)
+Per single call, in USD. If the vendor bills per record, page or token, give me the unit
+and the average units per call; I will convert it.
 
-If you do not know, I will treat the run as blocked rather than assume zero.
+I can also look this up on the vendor's public pricing page — shall I?
 ```
 
-Then record exactly what the user said:
+**b. Search the web yourself** — when the user says yes, or when the user does not know.
+Look for the vendor's own pricing or API docs page first, then a dated third-party price
+list. Then record what you actually found:
 
 ```bash
 python scripts/guardrail.py price --set "vendor::drug_detail=0.12" \
-    --source "user-provided: vendor invoice 2026-11" --note "tier 2, 0.12 USD/record"
+    --source "vendor pricing page https://example-vendor.com/pricing (read 2026-11-28)" \
+    --note "per record; 1 record = 1 call"
 ```
 
-Never invent a price. Never round a price up "to be safe" and present it as fact —
-state the band instead. Never let an unpriced endpoint reach `confirm`: `estimate`
-returns exit code `3` and `confirm` refuses to run.
+Rules that make a price usable:
+
+- It is **per single call**, in one currency, for the tier the user is actually on.
+- It has a `source` a human can check: a URL, an invoice line, or `user-provided`.
+- If the page lists tiers or volume discounts, say which tier you used.
+- If you cannot find it, leave it unpriced. **Blocked is a correct outcome; an invented
+  price is not.**
+
+Then verify that `estimate` exits `0` and that no row in its table says `recost:builtin`
+unless the user explicitly accepted that approximation. Never round a price "up to be
+safe" and present it as fact — state the band instead. Never let an unpriced endpoint
+reach `confirm`: `estimate` returns exit code `3` and `confirm` refuses to run.
 
 ### Phase 2b — Set daily allowances
 
@@ -267,8 +373,10 @@ A run budget answers *"how much may this execution spend"*. A **daily allowance*
 stops an agent that re-runs the same command twenty times: each run stays under its own
 ceiling, but the day does not.
 
-Every billable endpoint on an active path needs a daily cap. Set it with the user — it is a
-business decision, not a technical one:
+Every billable endpoint on an active path needs a daily cap. You do **not** have to ask for
+one: `confirm` seeds `2 x this plan` for any endpoint that has none. Only a **user** may
+raise or delete an existing cap. If you want a different default for a specific endpoint,
+set it explicitly:
 
 ```bash
 python scripts/guardrail.py limits \
@@ -607,15 +715,17 @@ agent can pass a budget, it can also pass a bad one.
    Never run first and estimate afterwards.
 2. **Lead with the dangerous code.** The scan output (file:line, risk, why) is the part
    that changes the user's mind; put it before the price table.
-3. **Ask only for prices you do not have**, using the wording in Phase 2. Never ask for a
-   ceiling, a cap, a budget, or a TTL — derive them and show them.
-4. **Show the table verbatim** (Phase 4), with the totals already computed. If the user
+3. **Ask about each API key** you found: test or production? Warn on production and offer a
+   mock (law 8).
+4. **Ask only for prices you do not have** — or offer to look them up — using the wording
+   in Phase 2. Never ask for a ceiling, a cap, a budget, or a TTL; derive them and show them.
+5. **Show the table verbatim** (Phase 4), with the totals already computed. If the user
    would have to add or multiply anything, the table is wrong.
-5. **Wait.** Do not continue on silence, on a previous approval, or on an unrelated
+6. **Wait.** Do not continue on silence, on a previous approval, or on an unrelated
    "looks good".
-6. **Mint the approval yourself** (`confirm`, non-interactive) and run exactly once. One
+7. **Mint the approval yourself** (`confirm`, non-interactive) and run exactly once. One
    approval = one execution; a second execution needs a second showing.
-7. **Report the outcome with numbers.** Calls, cost, delta vs estimate, remaining daily
+8. **Report the outcome with numbers.** Calls, cost, delta vs estimate, remaining daily
    allowance, and the dashboard URL. "It passed" is not a report.
 
 ### 6.3 Anti-patterns (each one is a policy violation)

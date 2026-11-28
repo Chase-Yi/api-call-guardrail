@@ -4,12 +4,13 @@
 
 Built on the [`recost`](https://pypi.org/project/recost/) Python SDK for runtime interception, wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
 
-```
-  scan ─────────► price ──► estimate ──► SHOW ──► run ──► dashboard
-   │               │           │          │        │          │
-   ├ config → code │      USD/call   calls×price  agent     per-run ceiling
-   ├ danger score  │      (ask the   explicit     mints     + daily allowance
-   └ fan-out flags │       user)     arithmetic   approval  + actual cost
+```mermaid
+flowchart LR
+    A["scan<br/>config to code, danger score, keys"] --> B["price<br/>USD for one API call"]
+    B --> C["estimate<br/>calls x price"]
+    C --> D["show<br/>human says go"]
+    D --> E["run<br/>run ceiling + daily cap"]
+    E --> F["dashboard<br/>actual calls and cost"]
 ```
 
 ---
@@ -39,8 +40,8 @@ and the user only says go or no-go.
 
 | Step | The agent does | The user does |
 |---|---|---|
-| Discover | `scan` → config-to-code map, dangerous-code list | reads the danger list |
-| Price | fills the catalog; **asks only for prices it cannot know** | supplies a price, if asked |
+| Discover | `scan` → config-to-code map, dangerous-code list, **credentials list** | reads the danger list; answers test-vs-production for each key |
+| Price | fills the catalog with the **real cost of one call** — asks the user, or searches the vendor's pricing page | supplies a price, or says "look it up" |
 | Estimate | writes the multiplier chain, computes calls and cost | — |
 | Show | prints calls, cost, ceiling, seeded daily cap | **yes / reduce scope / cancel** |
 | Run | `confirm` (no prompts) then `run` once | — |
@@ -85,6 +86,7 @@ guardrail.start()          # refuses to start without an approval when require_a
 |---|---|
 | Static discovery of call sites, enclosing loops, retry wrappers, fan-out flags | `scripts/guardrail.py scan` |
 | **Config reverse-mapping**: `.env` / YAML / TOML / properties keys → the code that reads them, with secrets redacted | `scripts/guardrail.py scan` |
+| **Credential triage**: every API key is listed with its location, so the agent can ask test-vs-production and recommend revoking production keys | `scripts/guardrail.py scan` |
 | **Dangerous-code scoring**: every call site rated CRITICAL/HIGH/MEDIUM/LOW with reasons, including helpers called from loop depth ≥2 | `scripts/guardrail.py scan` |
 | Price catalog: recost built-ins + your overrides + custom vendor rules | `.api-guardrail/pricing.json` |
 | Explicit multiplier-chain estimation with low/expected/high bands | `scripts/guardrail.py estimate` |
@@ -120,6 +122,9 @@ explicitly with `guardrail.track("provider::endpoint", n=1)`.
 6. **No knobs for the agent to turn.** `confirm` takes no budget, no cap, no TTL — if the
    agent can pass a limit, it can also pass a bad one.
 7. **Evidence, not vibes.** A run ends with per-endpoint calls and cost, not "it passed".
+8. **Credentials come first.** A production key inside a development loop is how a test run
+   becomes an invoice — and how a secret becomes public. Every key gets classified before
+   the first call.
 
 ## Repository layout
 

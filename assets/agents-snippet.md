@@ -8,8 +8,9 @@
 # 1. Discover: what can spend money, and which lines are dangerous?
 python tools/api-cost-guardrail/scripts/guardrail.py --root . scan --top 40
 
-# 2. Price what the catalog does not know (ask the user — this is data, not a setting)
-python tools/api-cost-guardrail/scripts/guardrail.py --root . price --set "provider::endpoint=<USD>" --source "<where it came from>"
+# 2. Price ONE API call: ask the user, or search the vendor's pricing page
+#    (recost built-in numbers are rough averages - never budget with them)
+python tools/api-cost-guardrail/scripts/guardrail.py --root . price --set "provider::endpoint=<USD>" --source "<URL, invoice, or user-provided>"
 
 # 3. What will this run cost?
 python tools/api-cost-guardrail/scripts/guardrail.py --root . estimate --plan .api-guardrail/plans/<plan>.json
@@ -43,6 +44,8 @@ allowance, and the dashboard URL. "It passed" is not a report.
 
 - Never run a paid path "to see if it works". Scan and estimate first, always.
 - Never treat a missing price as `$0`. Ask; if there is no answer, the run is blocked.
+- Never budget with a `recost:builtin` price, or with a per-record figure as if it were per call.
+- Never run a paid path with a production key you have not warned about.
 - Never ask the user to pick a ceiling, budget, cap, or TTL — derive and show them.
 - Never run before the user has seen the numbers in this conversation.
 - Never edit `.api-guardrail/plans/*.json` after it was approved (the approval dies).
@@ -50,6 +53,28 @@ allowance, and the dashboard URL. "It passed" is not a report.
 - Never remove `guardrail.start()`, set `GUARDRAIL_DISABLE=1`, or bypass the runtime.
 - Never clear a paid cache "for a clean run".
 - Never report "the test passed" without the cost numbers.
+
+## Prices: always the cost of ONE API call
+
+- Every price is USD for a single call. If the vendor bills per record, page or token,
+  convert it and show the conversion.
+- Get it from the user, an invoice line, or the vendor's public pricing page — and put that
+  in `--source`. Offer to look it up yourself when the user does not know.
+- Never use a `recost:builtin` number as a budget figure. It is a rough average for ranking
+  endpoints, nothing more.
+- No price → no run. A blocked estimate (exit `3`) is a correct outcome.
+
+## API keys: classify every one
+
+`scan` lists every key it found and where it is read. For **each** key, ask the user:
+
+> `SOME_API_KEY` — is this a test key or a production key?
+
+- **test / sandbox** — note it and continue.
+- **production** — warn, then recommend: revoke and rotate it; move it out of the repository
+  (`.env` + `.gitignore`, or a secret manager); use the vendor's sandbox or a mock API for
+  development and tests; treat it as leaked if it was ever committed.
+- Never print, log or copy a key value. Never put one in a plan, approval or report.
 
 ## Daily allowances
 

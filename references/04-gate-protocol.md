@@ -26,6 +26,26 @@ logs/paid_api_runs/<run_id>/
 
 ## 2. Approval schema
 
+How a plan becomes, or fails to become, a run:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Estimated
+    Estimated --> Shown: estimate printed to the user
+    Shown --> Approved: human says go
+    Shown --> Reduced: reduce scope
+    Shown --> Cancelled: human cancels
+    Reduced --> Estimated: plan edited, re-estimated
+    Approved --> Running: guardrail.py run
+    Approved --> Void: plan or prices changed
+    Running --> Reported: process exits
+    Running --> Breached: run ceiling or daily cap crossed
+    Breached --> Reported
+    Reported --> [*]
+    Cancelled --> [*]
+    Void --> [*]
+```
+
 ```json
 {
   "version": 1,

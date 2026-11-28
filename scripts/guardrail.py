@@ -481,6 +481,8 @@ class Scanner:
         # config reverse-mapping
         self.config_entries: Dict[str, Dict[str, Any]] = {}
         self.config_usages: Dict[str, List[Dict[str, Any]]] = {}
+        # credential-like keys: names and locations only, never values
+        self.credentials: Dict[str, Dict[str, Any]] = {}
         # call-graph amplification: "function called from inside a loop"
         self.loop_calls: Dict[str, List[Dict[str, Any]]] = {}
 
@@ -521,8 +523,10 @@ class Scanner:
                 "high": sum(1 for f in self.findings if f["risk"] == "HIGH"),
                 "config_keys": len(self.config_entries),
                 "config_linked": sum(1 for f in self.findings if f.get("config_keys")),
+                "credentials": len(self.credentials),
             },
             "config_map": sorted(self.config_entries.values(), key=lambda e: e["key"]),
+            "credentials": sorted(self.credentials.values(), key=lambda c: c["key"]),
             "call_sites": self.findings,
             "dangerous": dangerous,
             "fanout_signals": self.fanout[:400],
@@ -599,6 +603,13 @@ class Scanner:
             entry["defined_in"].append({"file": rel, "line": line})
             if secret:
                 entry["value_preview"] = "***redacted***"
+                cred = self.credentials.setdefault(norm, {
+                    "key": key,
+                    "kind": "env" if path.name.lower().startswith(".env") else "config",
+                    "defined_in": [],
+                    "used_in": [],
+                })
+                cred["defined_in"].append({"file": rel, "line": line})
             elif looks_like_url:
                 entry["value_preview"] = raw_value[:120]
 
@@ -701,6 +712,8 @@ class Scanner:
     def _link_config_to_calls(self) -> None:
         for norm, entry in self.config_entries.items():
             entry["used_in"] = self.config_usages.get(norm, [])[:20]
+        for norm, cred in self.credentials.items():
+            cred["used_in"] = self.config_usages.get(norm, [])[:20]
 
         for finding in self.findings:
             lo, hi = finding["window"]
@@ -1527,8 +1540,30 @@ def cmd_scan(args: argparse.Namespace) -> int:
     print(f"dangerous     : {summary['critical']} CRITICAL, {summary['high']} HIGH")
     print(f"config keys   : {summary['config_keys']} indexed, "
           f"{summary['config_linked']} call sites resolved through them")
+    print(f"credentials   : {summary['credentials']} key-like settings found")
     print(f"literal hosts : {', '.join(hosts) if hosts else '(none -- hosts come from config)'}")
     print(f"inventory     : {paths.inventory.relative_to(paths.root)}")
+
+    # -- credentials: ask the user about each one --------------------------
+    credentials = result.get("credentials", [])
+    if credentials:
+        print()
+        rule("CREDENTIALS  (ask the user about each key before running anything)")
+        rows = []
+        for cred in credentials:
+            declared = (f"{cred['defined_in'][0]['file']}:{cred['defined_in'][0]['line']}"
+                        if cred.get("defined_in") else "-")
+            read_at = ", ".join(f"{u['file']}:{u['line']}" for u in cred.get("used_in", [])[:2]) or "-"
+            rows.append([cred["key"], declared, read_at, "test key or production key?"])
+        table(["key", "declared at", "read at", "question for the user"], rows,
+              ["l", "l", "l", "l"])
+        print()
+        print("For every PRODUCTION key: warn the user, then recommend all four steps --")
+        print("  1. revoke and rotate it (anything local can spend real money)")
+        print("  2. keep it out of the repository (.env + .gitignore, or a secret manager)")
+        print("  3. use the vendor's sandbox, or a mock API, for development and tests")
+        print("  4. if it was ever committed or logged, treat it as leaked: rotate first")
+        print("Never print, log, or copy the value itself.")
 
     # -- configuration -> code reverse map -------------------------------
     config_map = result["config_map"]

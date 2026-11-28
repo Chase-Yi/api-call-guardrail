@@ -15,6 +15,16 @@ local mode — to an NDJSON file on disk.
 Requires Python ≥ 3.9. Extras: `recost[fastapi]`, `recost[flask]`, `recost[local]`,
 `recost[all]`.
 
+```mermaid
+flowchart LR
+    A["your code<br/>requests / httpx / aiohttp"] --> B["recost patches<br/>4 HTTP symbols"]
+    B --> C["RawEvent<br/>metadata only, no headers or bodies"]
+    C --> D["ProviderRegistry<br/>host + path to provider, endpoint, price"]
+    D --> E["Aggregator<br/>time-window buckets"]
+    E --> F["local NDJSON<br/>~/.recost/local-telemetry"]
+    E --> G["cloud API<br/>api.recost.dev"]
+```
+
 ## Exactly what is intercepted
 
 | Library | Patched symbol |

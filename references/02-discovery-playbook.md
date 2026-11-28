@@ -142,8 +142,49 @@ for account in ACCOUNTS:
 A line-level scan reports `fetch_detail` as safe. The scanner follows the one hop and
 reports `src/client.py:10` as `CRITICAL`, citing `src/pipeline.py:13` as the caller.
 
+```mermaid
+flowchart LR
+    P["pipeline.py<br/>3 nested loops"] -->|calls fetch_detail each iteration| H["client.py<br/>fetch_detail"]
+    H -->|one POST per call| V["vendor API<br/>billed per request"]
+```
+
 Report the list to the user as-is: risk, location, host-or-config-key, and the reason.
 Do not paraphrase it into "there are some loops".
+
+## 4c. Credential triage
+
+The config index also records every key-like setting it saw. `scan` prints them under
+`CREDENTIALS`, with the file and line where each is declared and read. Values never appear.
+
+For **each** key, ask one question before the first run:
+
+> `VENDOR_API_KEY` — declared at `.env:2`, read at `src/client.py:6`.
+> Is this a **test** key or a **production** key?
+
+| Answer | Next step |
+|---|---|
+| test / sandbox | note it in the plan and continue |
+| production | warn, then recommend the four steps below |
+| not sure | treat it as production until confirmed |
+
+For a production key:
+
+1. A dev or test loop bills against it, and may touch real customer data.
+2. If it was ever committed, pasted into a chat or logged, treat it as leaked — revoke and
+   rotate **first**, clean history second.
+3. Move it out of the repository: `.env` + `.gitignore`, or a secret manager; commit only
+   `.env.example` with placeholders.
+4. Use the vendor's sandbox or a **mock API** for development and tests. A mock cannot bill,
+   leak, or rate-limit you. Offer to build one (recorded fixture, stub server) — it removes
+   the recurring cost permanently.
+
+Practical checks worth running:
+
+```bash
+git ls-files | grep -Ei '\.env$|\.env\.' # a committed .env is a leak
+```
+
+Never print a key, never put one in a plan or report, and never "temporarily" hard-code one.
 
 ## 5. Token-priced endpoints
 
