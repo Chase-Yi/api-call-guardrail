@@ -43,7 +43,8 @@ license: MIT
 >    rerun the program just to price it.
 > 5. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
 >    the original program), count every outbound attempt (retries included) once, and report
->    daily cumulative totals by API type after the run.
+>    daily cumulative totals by API type after the run. For token-priced LLM calls, record
+>    prompt/completion tokens and use the LLM token cost function, never a per-call price.
 > 6. Never store or print secret values; never invent a price; never present a per-run total.
 > 7. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >    project path, and daily totals, so the next task starts from the same discipline.
@@ -63,8 +64,9 @@ generated inside the project under `.api-guardrail/`:
 | `.api-guardrail/registry.json` | The project record: keys, API call types, risk, optional prices, and the standing monitoring policy. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | One line per actual outbound API attempt. Counts are accumulated **per day**, never per run. |
 | `scripts/api_call_scanner.py` | Candidate scanner for `.env` reads, Python AST calls, and TypeScript/JavaScript regex hits. |
-| `scripts/api_call_counter.py` | Python counter template: append an attempt and read the daily total. |
-| `scripts/api_call_counter.mjs` | Node.js counter template with the same ledger rules. |
+| `scripts/api_price.py` | Separate per-call and LLM token price functions, including text-based token estimation. |
+| `scripts/api_call_counter.py` | Python counter template: append an attempt, optional LLM tokens, and read the daily total. |
+| `scripts/api_call_counter.mjs` | Node.js counter template with the same ledger and optional LLM token rules. |
 | `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling. |
 
 All executable examples live in `scripts/`. Use them as templates for the project under
@@ -338,12 +340,18 @@ Include every paid outbound call: direct HTTP, SDK clients, generated clients, G
 clients, WebSocket/SSE connections, shell/CLI calls, and SDK helpers behind a project wrapper.
 Exclude calls to the local dashboard and other localhost monitoring endpoints.
 
+Classify the billing model before grouping the type: an LLM endpoint that bills separately for
+input and output tokens is `llm_tokens`; an endpoint with one price per request is `per_call`.
+Do not treat an LLM token price as one call price.
+
 For each type, identify the **core call logic**: the one function, client method, or wrapper
 where the outbound request is actually made. Record:
 
 - the exact `file:line` of the outbound expression;
 - the enclosing function and its entrypoint;
 - the env key and client construction;
+- the billing model: `per_call` or `llm_tokens`;
+- for `llm_tokens`, the input and output token prices and the token unit;
 - any loop, retry, pagination, concurrency, queue, or batch multiplier;
 - whether the call is mocked, recorded, or live;
 - confidence (`high`, `medium`, `low`) and what remains unknown.
@@ -399,10 +407,10 @@ once per row"). If there is no waste finding, say that explicitly.
 
 Show this before asking questions:
 
-| API type | Core call logic | Key name | Risk | Why | Confidence | Unit price (optional) |
-|---|---|---|---|---|---|---|
-| `vendor::order_detail` | `src/vendor.py:42` | `VENDOR_API_KEY` | HIGH | 500-row loop with retries; same reference payload fetched per row | high | `0.12 CNY / call` |
-| `llm::chat_completion` | `src/llm.ts:18` | `LLM_API_KEY` | LOW | one call per run; no duplicate data found | medium | _(blank)_ |
+| API type | Billing | Core call logic | Key name | Risk | Why | Confidence | Price (optional) |
+|---|---|---|---|---|---|---|---|
+| `vendor::order_detail` | `per_call` | `src/vendor.py:42` | `VENDOR_API_KEY` | HIGH | 500-row loop with retries; same reference payload fetched per row | high | `0.12 CNY / call` |
+| `llm::chat_completion` | `llm_tokens` | `src/llm.ts:18` | `LLM_API_KEY` | LOW | one call per run; no duplicate data found | medium | `USD 0.50 in / 1.50 out per 1M` |
 
 If the core call logic is not visible, the language is outside Python/TypeScript/JavaScript,
 or the transport is hidden behind a binary/SDK, say so explicitly and ask the user. Do not
@@ -421,9 +429,13 @@ secret value.
 Ask:
 
 1. For every key: **is this a test key or a production key?**
-2. If known, for every API type: **what is the price for one call, and in what unit?**
+2. For a `per_call` API type: **what is the price for one call, and in what unit?**
    This is optional. Use the user's unit verbatim (for example `CNY`, `USD`, `credits`).
    Do not convert it to another currency. A blank price is a complete answer.
+3. For an `llm_tokens` API type: **what are the input and output prices, and in what token
+   unit?** Ask for both rates. If the user gives a price per 1K tokens or per token, convert
+   it to a per-1M rate with `scripts/api_price.py`'s `to_per_million`; do not convert currency.
+   A blank LLM price is also a complete answer.
 
 If the user does not answer the key question, mark it **production** and say so. If the user
 does not supply a price, leave the price blank; the run remains count-only. Do not ask again
@@ -450,6 +462,7 @@ existing record; do not erase previously approved entries.
   "api_calls": [
     {
       "type": "vendor::order_detail",
+      "pricing_mode": "per_call",
       "core_logic": "src/vendor.py:42",
       "risk": "HIGH",
       "risk_reason": "500-row loop with 2 retries; same reference payload fetched per row",
@@ -466,6 +479,7 @@ existing record; do not erase previously approved entries.
     },
     {
       "type": "llm::chat_completion",
+      "pricing_mode": "llm_tokens",
       "core_logic": "src/llm.py:18",
       "risk": "LOW",
       "risk_reason": "one call per run; no duplicate data found",
@@ -478,7 +492,11 @@ existing record; do not erase previously approved entries.
         "waste_finding": "none found"
       },
       "key": "LLM_API_KEY",
-      "price": null
+      "price": {
+        "unit": "USD",
+        "input_per_million": 0.5,
+        "output_per_million": 1.5
+      }
     }
   ],
   "policy": {
@@ -555,10 +573,31 @@ ask for a price, wait for a price, or refuse to run because a price is missing. 
 price and cost fields. If the user provided a price earlier, include the optional cost estimate;
 otherwise show `Unknown`. Then show a table like this:
 
-| API type | Risk | Key environment | Estimated calls | Unit price | Estimated cost |
-|---|---|---|---:|---|---:|
-| `vendor::order_detail` | HIGH | production | 1,500 | `0.12 CNY / call` | `180.00 CNY` |
-| `llm::chat_completion` | LOW | test | 1 | `Unknown` | `Unknown` |
+| API type | Billing | Risk | Key environment | Estimated calls | Unit price | Estimated cost |
+|---|---|---|---|---|---:|---|---:|
+| `vendor::order_detail` | `per_call` | HIGH | production | 1,500 | `0.12 CNY / call` | `180.00 CNY` |
+| `llm::chat_completion` | `llm_tokens` | LOW | test | 1 | `Unknown` | `Unknown` |
+
+For an LLM type, show token estimates separately:
+
+| API type | Prompt tokens | Completion tokens | Input rate | Output rate | Estimated cost |
+|---|---:|---:|---|---|---:|
+| `llm::chat_completion` | 1,200 | 300 | `USD 0.50 / 1M` | `USD 1.50 / 1M` | `USD 0.001050` |
+
+Use the correct calculation function for the billing model:
+
+| Billing model | Function | Use when |
+|---|---|---|
+| `per_call` | `scripts/api_price.py::per_call_cost(amount, calls)` | Ordinary request-priced API |
+| `llm_tokens` | `scripts/api_price.py::llm_cost_from_tokens(prompt_tokens, completion_tokens, input_per_million, output_per_million)` | Provider returned token usage |
+| `llm_tokens` | `scripts/api_price.py::llm_cost_from_text(prompt_text, completion_text, input_per_million, output_per_million)` | No usage available; estimate from input/output text |
+
+Never calculate an LLM cost with `per_call_cost`, and never calculate an ordinary API with
+`llm_cost_from_tokens`. For LLM calls, prefer provider usage fields; if they are absent,
+estimate tokens from the actual prompt and completion text with
+`api_price.estimate_tokens` (or `llm_cost_from_text`) and call the result an estimate. State
+the estimated prompt/completion token counts and the basis of the estimate so the user can
+replace them with provider usage later.
 
 Rules:
 
@@ -622,23 +661,31 @@ Append one JSON line per attempt from the **copy** to the original project ledge
 
 ```json
 {"ts":"2026-11-29T10:15:02.123Z","type":"vendor::order_detail","n":1}
+{"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
 ```
 
 `n` is the number of attempts represented by the line; normally `1`. Use the exact API type
-from the registry. Do not write key values or request payloads. Do not create per-run files.
+from the registry. For `llm_tokens` types, record prompt and completion tokens as well. Prefer
+the provider's usage fields; if unavailable, estimate from the actual input and output text
+with `api_price.estimate_tokens` and set `token_source` to `estimated`. Do not write key values
+or request payloads. Do not create per-run files.
 
 ### 7.3 Python template
 
 Use `scripts/api_call_counter.py` in the copy. Import `record_api_call` and call it immediately
 before the single shared outbound wrapper. The function takes the API type from the registry,
-appends one line to the current local day's ledger, and returns the ledger path. The module also
-exposes `read_day(day, root=...)` and `total_calls(day, root=...)` for reconciliation.
+appends one line to the current local day's ledger, and returns the ledger path. For an
+`llm_tokens` type, also pass `prompt_tokens`, `completion_tokens`, and `token_source`
+(`actual` or `estimated`); prefer provider usage, otherwise use
+`api_price.estimate_tokens` on the actual prompt and completion text. The module also exposes
+`read_day`, `read_usage`, and `total_calls` for reconciliation.
 
 ### 7.4 Node.js template
 
 Use `scripts/api_call_counter.mjs` in the copy. Import `recordApiCall` and call it immediately
-before the outbound request. It exports `readDay` and `totalCalls` with the same ledger
-semantics.
+before the outbound request. For `llm_tokens` types pass `promptTokens`, `completionTokens`,
+and `tokenSource` in the options. It exports `readDay`, `readUsage`, and `totalCalls` with the
+same ledger semantics.
 
 ### 7.5 HTTP fallback
 
@@ -668,6 +715,10 @@ After it finishes, read the dashboard state and report the **daily cumulative** 
 | API type | Risk | Calls today | Unit price | Estimated cost today |
 |---|---|---:|---|---:|
 | `vendor::order_detail` | HIGH | 1,498 | `0.12 CNY / call` | `179.76 CNY` |
+
+For an `llm_tokens` type, report prompt tokens, completion tokens, whether the counts are
+`actual` or `estimated`, and the token-derived cost. If token usage is missing, show the cost as
+`Unknown` and do not fall back to a per-call price.
 
 State the date and make clear that these are **daily totals**, not totals for one run. If a
 price is missing, show `Unknown` in the price/cost fields; never show `$0` and never hide the
@@ -761,6 +812,7 @@ a secret value, credential, request payload, or response body in memory.
 - [ ] The counter was added only to a copy under `.api-guardrail/temp/`; the original source is unchanged.
 - [ ] The retained copy has `INSTRUMENTATION.md` and is excluded from git.
 - [ ] The central counter records every outbound attempt in the daily ledger.
+- [ ] LLM types are marked `llm_tokens`, record prompt/completion tokens, and use `llm_cost_from_tokens` or `llm_cost_from_text`—not `per_call_cost`.
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
 - [ ] The long-term memory block was refreshed after the run with the date, project path, and daily total.

@@ -36,6 +36,36 @@ shown as `Unknown`, never as zero or omitted. Prices use the user's supplied uni
 (`CNY`, `USD`, etc.) without conversion. The dashboard rereads the registry on
 every refresh, so a price added later updates the cost without rerunning the program.
 
+## Price calculation
+
+`api_price.py` contains two deliberately separate calculation paths.
+
+Ordinary request-priced APIs:
+
+```python
+from api_price import per_call_cost
+
+cost = per_call_cost(0.12, 1500)  # 180.0
+```
+
+Token-priced LLM APIs:
+
+```python
+from api_price import llm_cost_from_tokens, llm_cost_from_text, estimate_tokens, to_per_million
+
+# Prefer usage returned by the provider.
+cost = llm_cost_from_tokens(1200, 300, 0.50, 1.50)
+
+# If usage is unavailable, estimate from the actual prompt and completion text.
+cost = llm_cost_from_text("the prompt text", "the completion text", 0.50, 1.50)
+
+# Convert a user's per-1K or per-token price to a per-1M rate first.
+input_per_million = to_per_million(0.0005, "1K")
+```
+
+Never call `per_call_cost` for an LLM token price, and never call
+`llm_cost_from_tokens` for an ordinary per-request API.
+
 ## Python counter
 
 Copy `api_call_counter.py` into the instrumented copy under
@@ -46,7 +76,15 @@ Call the recorder in the one wrapper that actually sends the request:
 from api_call_counter import record_api_call
 
 record_api_call("vendor::order_detail")
-response = client.post(url, json=payload)
+
+response = llm_client.chat.completions.create(...)
+usage = response.usage
+record_api_call(
+    "llm::chat_completion",
+    prompt_tokens=usage.prompt_tokens,
+    completion_tokens=usage.completion_tokens,
+    token_source="actual",
+)
 ```
 
 Read the daily total for reconciliation:
@@ -73,6 +111,11 @@ Use the ESM template directly:
 import { recordApiCall, totalCalls } from "./scripts/api_call_counter.mjs";
 
 recordApiCall("vendor::order_detail");
+recordApiCall("llm::chat_completion", {
+  promptTokens: 1200,
+  completionTokens: 300,
+  tokenSource: "actual",
+});
 const total = totalCalls();
 ```
 
@@ -100,9 +143,12 @@ Each line is one JSON object in `.api-guardrail/daily/YYYY-MM-DD.jsonl`:
 
 ```json
 {"ts":"2026-11-29T10:15:02.123Z","type":"vendor::order_detail","n":1}
+{"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
 ```
 
 - Use the exact API type from `.api-guardrail/registry.json`.
+- `llm_tokens` rows must record prompt and completion tokens; use provider usage when available,
+  otherwise estimate from the actual text and mark the source `estimated`.
 - Call the recorder immediately before each outbound attempt.
 - Retries and failed attempts count once each.
 - `n` is normally `1`; it exists only for an already-performed batch write.

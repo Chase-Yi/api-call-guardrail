@@ -11,6 +11,9 @@
 // Usage:
 //   import { recordApiCall, totalCalls } from "./scripts/api_call_counter.mjs";
 //   recordApiCall("vendor::order_detail");
+//   recordApiCall("llm::chat_completion", {
+//     promptTokens: 1200, completionTokens: 300, tokenSource: "actual",
+//   });
 //   console.log(totalCalls());
 
 import fs from "node:fs";
@@ -19,6 +22,8 @@ import process from "node:process";
 
 const MAX_TYPE_LENGTH = 200;
 const MAX_BATCH = 1_000_000;
+const MAX_TOKENS = 1_000_000_000;
+const TOKEN_SOURCES = new Set(["actual", "estimated"]);
 const DEFAULT_ROOT = process.env.API_GUARDRAIL_ROOT || ".";
 
 export function projectRoot(root) {
@@ -53,26 +58,51 @@ function cleanCount(value) {
   return count;
 }
 
-export function recordApiCall(apiType, { n = 1, root } = {}) {
+function cleanTokens(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "boolean") return null;
+  const count = Number(value);
+  if (!Number.isFinite(count) || !Number.isInteger(count) || count < 0 || count > MAX_TOKENS) return null;
+  return count;
+}
+
+export function recordApiCall(
+  apiType,
+  { n = 1, promptTokens, completionTokens, tokenSource, root } = {},
+) {
   const type = cleanType(apiType);
   if (!type) throw new Error("apiType must be a non-empty, single-line string");
   const count = cleanCount(n);
   if (count === null) throw new Error("n must be an integer between 1 and 1000000");
+  const prompt = cleanTokens(promptTokens);
+  const completion = cleanTokens(completionTokens);
+  if (promptTokens !== undefined && promptTokens !== null && prompt === null) {
+    throw new Error("promptTokens must be a non-negative integer");
+  }
+  if (completionTokens !== undefined && completionTokens !== null && completion === null) {
+    throw new Error("completionTokens must be a non-negative integer");
+  }
+  if (tokenSource !== undefined && tokenSource !== null && !TOKEN_SOURCES.has(tokenSource)) {
+    throw new Error("tokenSource must be actual or estimated");
+  }
 
   const day = localDay();
   const directory = path.join(projectRoot(root), ".api-guardrail", "daily");
   const file = path.join(directory, `${day}.jsonl`);
   fs.mkdirSync(directory, { recursive: true });
   const row = { ts: new Date().toISOString(), type, n: count };
+  if (prompt !== null) row.prompt_tokens = prompt;
+  if (completion !== null) row.completion_tokens = completion;
+  if (tokenSource) row.token_source = tokenSource;
   fs.appendFileSync(file, `${JSON.stringify(row)}\n`, "utf8");
   return file;
 }
 
-export function readDay(day = localDay(), { root } = {}) {
+export function readUsage(day = localDay(), { root } = {}) {
   if (!validDay(day)) throw new Error("day must be a real date in YYYY-MM-DD form");
   const file = path.join(projectRoot(root), ".api-guardrail", "daily", `${day}.jsonl`);
-  const counts = {};
-  if (!fs.existsSync(file)) return counts;
+  const usage = {};
+  if (!fs.existsSync(file)) return usage;
   const text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -86,9 +116,26 @@ export function readDay(day = localDay(), { root } = {}) {
     const type = cleanType(row.type ?? row.api_type);
     const count = cleanCount(row.n ?? row.count ?? 1);
     if (!type || count === null) continue;
-    counts[type] = (counts[type] || 0) + count;
+    if (!usage[type]) {
+      usage[type] = { calls: 0, prompt_tokens: 0, completion_tokens: 0, has_tokens: false, token_source: "" };
+    }
+    usage[type].calls += count;
+    for (const field of ["prompt_tokens", "completion_tokens"]) {
+      const raw = row[field];
+      const tokens = cleanTokens(raw);
+      if (raw !== undefined && raw !== null && tokens !== null) {
+        usage[type][field] += tokens;
+        usage[type].has_tokens = true;
+      }
+    }
+    if (TOKEN_SOURCES.has(row.token_source)) usage[type].token_source = row.token_source;
   }
-  return counts;
+  return usage;
+}
+
+export function readDay(day = localDay(), { root } = {}) {
+  const usage = readUsage(day, { root });
+  return Object.fromEntries(Object.entries(usage).map(([type, item]) => [type, item.calls]));
 }
 
 export function totalCalls(day = localDay(), { root } = {}) {

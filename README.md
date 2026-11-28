@@ -29,8 +29,9 @@ no package install step, and no external network dependency.
 5. **Save the answers** in `.api-guardrail/registry.json`, a project-level record that later
    tasks read first. The standing guardrail rules are stored there as policy.
 6. **Estimate before every run**: show API type, risk, key environment, and estimated calls,
-   plus optional estimated cost if a price is known. Wait for an explicit **Run**. A missing
-   price never blocks the run.
+   plus optional estimated cost if a price is known. Token-priced LLM calls use input/output
+   token counts and a separate LLM cost function; ordinary calls use a per-call function. Wait
+   for an explicit **Run**. A missing price never blocks the run.
 7. **Count actual attempts** into a daily ledger, start the local dashboard, run once, and
    report **daily cumulative** totals by API type. There are no per-run call totals.
 
@@ -42,6 +43,7 @@ skills/api-call-guardrail/
   scripts/
     README.md                    usage examples and the ledger contract
     api_call_scanner.py          Python AST + TypeScript/JavaScript regex scanner
+    api_price.py                 separate per-call and LLM token price functions
     api_call_counter.py          Python counter and daily-total template
     api_call_counter.mjs         Node.js counter and daily-total template
     dashboard_template.py        EPAM-style liquid-glass daily dashboard

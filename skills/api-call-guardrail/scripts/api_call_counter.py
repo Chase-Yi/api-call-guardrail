@@ -13,6 +13,8 @@ value to this module.
 
 CLI examples:
     python scripts/api_call_counter.py record --type vendor::order_detail
+    python scripts/api_call_counter.py record --type llm::chat_completion \
+        --prompt-tokens 1200 --completion-tokens 300 --token-source actual
     python scripts/api_call_counter.py total
     python scripts/api_call_counter.py total --day 2026-11-29 --json
 """
@@ -30,6 +32,8 @@ from typing import Any, Dict, Optional
 
 MAX_TYPE_LENGTH = 200
 MAX_BATCH = 1_000_000
+MAX_TOKENS = 1_000_000_000
+TOKEN_SOURCES = {"actual", "estimated"}
 
 
 def project_root(root: Optional[os.PathLike[str] | str] = None) -> Path:
@@ -81,15 +85,38 @@ def _valid_count(value: Any) -> Optional[int]:
     return count
 
 
+def _valid_tokens(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        count = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        count = int(value)
+    elif isinstance(value, str) and value.strip().isdigit():
+        count = int(value.strip())
+    else:
+        return None
+    if count < 0 or count > MAX_TOKENS:
+        return None
+    return count
+
+
 def record_api_call(
     api_type: str,
     n: int = 1,
+    prompt_tokens: Optional[int] = None,
+    completion_tokens: Optional[int] = None,
+    token_source: Optional[str] = None,
     root: Optional[os.PathLike[str] | str] = None,
 ) -> Path:
     """Append one daily-ledger line and return the ledger path.
 
     ``n`` is normally 1. Use a larger value only when one already-performed
     batch is recorded as a single write; every attempt still counts once.
+    For LLM calls, pass prompt/completion token counts and mark whether they
+    are provider ``actual`` values or a text-based ``estimated`` value.
     """
     clean_type = _valid_type(api_type)
     if clean_type is None:
@@ -97,33 +124,47 @@ def record_api_call(
     count = _valid_count(n)
     if count is None:
         raise ValueError("n must be an integer between 1 and 1000000")
+    prompt = _valid_tokens(prompt_tokens)
+    completion = _valid_tokens(completion_tokens)
+    if prompt_tokens is not None and prompt is None:
+        raise ValueError("prompt_tokens must be a non-negative integer")
+    if completion_tokens is not None and completion is None:
+        raise ValueError("completion_tokens must be a non-negative integer")
+    if token_source is not None and token_source not in TOKEN_SOURCES:
+        raise ValueError("token_source must be actual or estimated")
 
     day = local_day()
     path = project_root(root) / ".api-guardrail" / "daily" / f"{day}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    row = {
+    row: Dict[str, Any] = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "type": clean_type,
         "n": count,
     }
+    if prompt is not None:
+        row["prompt_tokens"] = prompt
+    if completion is not None:
+        row["completion_tokens"] = completion
+    if token_source is not None:
+        row["token_source"] = token_source
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(row, separators=(",", ":")) + "\n")
         handle.flush()
     return path
 
 
-def read_day(
+def read_usage(
     day: Optional[str] = None,
     root: Optional[os.PathLike[str] | str] = None,
-) -> Dict[str, int]:
-    """Return ``{api_type: actual_calls}`` for one local day."""
+) -> Dict[str, Dict[str, Any]]:
+    """Return calls and optional LLM token usage per API type for one day."""
     day = day or local_day()
     if not valid_day(day):
         raise ValueError("day must be a real date in YYYY-MM-DD form")
     path = project_root(root) / ".api-guardrail" / "daily" / f"{day}.jsonl"
-    counts: Dict[str, int] = {}
+    usage: Dict[str, Dict[str, Any]] = {}
     if not path.is_file():
-        return counts
+        return usage
     with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             line = line.strip()
@@ -141,8 +182,33 @@ def read_day(
             count = _valid_count(row.get("n", row.get("count", 1)))
             if count is None:
                 continue
-            counts[api_type] = counts.get(api_type, 0) + count
-    return counts
+            item = usage.setdefault(api_type, {
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "has_tokens": False,
+                "token_source": "",
+            })
+            item["calls"] += count
+            for field in ("prompt_tokens", "completion_tokens"):
+                raw_tokens = row.get(field)
+                tokens = _valid_tokens(raw_tokens)
+                if raw_tokens is not None and tokens is not None:
+                    item[field] += tokens
+                    item["has_tokens"] = True
+            source = row.get("token_source")
+            if source in TOKEN_SOURCES:
+                item["token_source"] = source
+    return usage
+
+
+def read_day(
+    day: Optional[str] = None,
+    root: Optional[os.PathLike[str] | str] = None,
+) -> Dict[str, int]:
+    """Return ``{api_type: actual_calls}`` for one local day."""
+    usage = read_usage(day=day, root=root)
+    return {api_type: item["calls"] for api_type, item in usage.items()}
 
 
 def total_calls(
@@ -161,6 +227,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     record_parser = subparsers.add_parser("record", help="append one attempt")
     record_parser.add_argument("--type", required=True, help="registered API type")
     record_parser.add_argument("--n", type=int, default=1, help="attempts represented (default: 1)")
+    record_parser.add_argument("--prompt-tokens", type=int, default=None, help="LLM input tokens")
+    record_parser.add_argument("--completion-tokens", type=int, default=None, help="LLM output tokens")
+    record_parser.add_argument("--token-source", choices=sorted(TOKEN_SOURCES), default=None,
+                               help="whether token counts are actual or estimated")
 
     total_parser = subparsers.add_parser("total", help="print daily totals")
     total_parser.add_argument("--day", default=None, help="YYYY-MM-DD (default: local today)")
@@ -169,7 +239,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "record":
-            path = record_api_call(args.type, args.n, root=args.root)
+            path = record_api_call(
+                args.type,
+                args.n,
+                prompt_tokens=args.prompt_tokens,
+                completion_tokens=args.completion_tokens,
+                token_source=args.token_source,
+                root=args.root,
+            )
             print(path)
             return 0
         day = args.day or local_day()

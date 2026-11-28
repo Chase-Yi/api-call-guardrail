@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
+from api_price import llm_cost_from_tokens, per_call_cost
+
 DEFAULT_PORT = 8787
 MAX_BODY = 64 * 1024
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -167,16 +169,35 @@ def load_registry(root: Path) -> Dict[str, Any]:
                 continue
             api_type = api_type.strip()
             price_raw = item.get("price")
+            pricing_mode = str(item.get("pricing_mode") or "").strip().lower()
+            if not pricing_mode and isinstance(price_raw, dict):
+                pricing_mode = str(price_raw.get("mode") or "").strip().lower()
+            if not pricing_mode and isinstance(price_raw, dict):
+                if "input_per_million" in price_raw or "output_per_million" in price_raw:
+                    pricing_mode = "llm_tokens"
+            if pricing_mode not in {"per_call", "llm_tokens"}:
+                pricing_mode = "per_call"
             price: Optional[Dict[str, Any]] = None
             if isinstance(price_raw, dict):
-                amount = finite_number(price_raw.get("amount"))
                 unit = price_raw.get("unit")
-                if amount is not None and isinstance(unit, str) and unit.strip():
-                    price = {
-                        "amount": amount,
-                        "unit": " ".join(unit.split())[:40],
-                        "per": str(price_raw.get("per") or "call")[:40],
-                    }
+                unit_text = " ".join(unit.split())[:40] if isinstance(unit, str) else ""
+                if pricing_mode == "llm_tokens":
+                    input_price = finite_number(price_raw.get("input_per_million"))
+                    output_price = finite_number(price_raw.get("output_per_million"))
+                    if input_price is not None and output_price is not None and unit_text:
+                        price = {
+                            "unit": unit_text,
+                            "input_per_million": input_price,
+                            "output_per_million": output_price,
+                        }
+                else:
+                    amount = finite_number(price_raw.get("amount"))
+                    if amount is not None and unit_text:
+                        price = {
+                            "amount": amount,
+                            "unit": unit_text,
+                            "per": str(price_raw.get("per") or "call")[:40],
+                        }
             risk = str(item.get("risk") or "UNKNOWN").strip().upper()
             if risk not in RISK_ORDER:
                 risk = "UNKNOWN"
@@ -189,6 +210,7 @@ def load_registry(root: Path) -> Dict[str, Any]:
                 "risk_reviewed_at": str(item.get("risk_reviewed_at") or ""),
                 "risk_evidence": evidence if isinstance(evidence, dict) else {},
                 "key": str(item.get("key") or ""),
+                "pricing_mode": pricing_mode,
                 "price": price,
             }
     policy = raw.get("policy")
@@ -202,16 +224,31 @@ def load_registry(root: Path) -> Dict[str, Any]:
     }
 
 
-def read_counts(root: Path, day: str) -> Dict[str, int]:
-    """Sum actual attempts from one day's JSONL ledger.
+def _token_count(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(amount) or amount < 0 or not amount.is_integer():
+        return None
+    if amount > 1_000_000_000:
+        return None
+    return int(amount)
 
-    Only ``type``/``api_type`` and integer ``n``/``count`` fields are used.
-    Malformed lines are ignored rather than taking down the dashboard.
+
+def read_usage(root: Path, day: str) -> Dict[str, Dict[str, Any]]:
+    """Sum calls and optional LLM token usage from one day's JSONL ledger.
+
+    Only ``type``/``api_type``, integer ``n``/``count``, and optional
+    ``prompt_tokens``/``completion_tokens`` fields are used. Malformed lines
+    are ignored rather than taking down the dashboard.
     """
     path = ledger_path(root, day)
-    counts: Dict[str, int] = {}
+    usage: Dict[str, Dict[str, Any]] = {}
     if not path.is_file():
-        return counts
+        return usage
     try:
         with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
             for line in handle:
@@ -238,26 +275,62 @@ def read_counts(root: Path, day: str) -> Dict[str, int]:
                 # API attempts are whole calls. Accept integral JSON numbers only.
                 if not amount.is_integer() or amount > 1_000_000_000:
                     continue
-                counts[api_type] = counts.get(api_type, 0) + int(amount)
+                item = usage.setdefault(api_type, {
+                    "calls": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "has_tokens": False,
+                    "token_source": "",
+                })
+                item["calls"] += int(amount)
+                for field in ("prompt_tokens", "completion_tokens"):
+                    raw_tokens = row.get(field)
+                    tokens = _token_count(raw_tokens)
+                    if raw_tokens is not None and tokens is not None:
+                        item[field] += tokens
+                        item["has_tokens"] = True
+                if row.get("token_source") in {"actual", "estimated"}:
+                    item["token_source"] = row["token_source"]
     except OSError:
-        return counts
-    return counts
+        return usage
+    return usage
+
+
+def read_counts(root: Path, day: str) -> Dict[str, int]:
+    """Backward-compatible helper returning calls per API type."""
+    return {api_type: item["calls"] for api_type, item in read_usage(root, day).items()}
 
 
 def build_state(root: Path, day: str) -> Dict[str, Any]:
     registry = load_registry(root)
-    counts = read_counts(root, day)
+    usage = read_usage(root, day)
     api_calls: Dict[str, Dict[str, Any]] = registry["api_calls"]
     keys: Dict[str, Dict[str, Any]] = registry["keys"]
-    types = sorted(set(api_calls) | set(counts))
+    types = sorted(set(api_calls) | set(usage))
     rows: List[Dict[str, Any]] = []
     for api_type in types:
         api = api_calls.get(api_type, {})
         price = api.get("price")
-        amount = finite_number(price.get("amount")) if isinstance(price, dict) else None
+        pricing_mode = str(api.get("pricing_mode") or "per_call")
         unit = price.get("unit", "") if isinstance(price, dict) else ""
-        calls = counts.get(api_type, 0)
-        cost = round(amount * calls, 6) if amount is not None else None
+        usage_item = usage.get(api_type, {})
+        calls = int(usage_item.get("calls", 0))
+        prompt_tokens = int(usage_item.get("prompt_tokens", 0))
+        completion_tokens = int(usage_item.get("completion_tokens", 0))
+        has_tokens = bool(usage_item.get("has_tokens"))
+        amount = finite_number(price.get("amount")) if isinstance(price, dict) else None
+        input_price = finite_number(price.get("input_per_million")) if isinstance(price, dict) else None
+        output_price = finite_number(price.get("output_per_million")) if isinstance(price, dict) else None
+        if pricing_mode == "llm_tokens":
+            priced = input_price is not None and output_price is not None
+            cost = (
+                llm_cost_from_tokens(prompt_tokens, completion_tokens, input_price, output_price)
+                if priced and has_tokens
+                else None
+            )
+        else:
+            priced = amount is not None
+            cost = per_call_cost(amount, calls) if priced else None
         key_name = str(api.get("key") or "")
         key_info = keys.get(key_name, {})
         risk_reviewed_at = str(api.get("risk_reviewed_at") or "")
@@ -278,11 +351,18 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
             "key_environment": str(key_info.get("environment") or "unknown"),
             "declared_at": str(key_info.get("declared_at") or ""),
             "calls": calls,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "has_tokens": has_tokens,
+            "token_source": str(usage_item.get("token_source") or ""),
+            "pricing_mode": pricing_mode,
             "price_amount": amount,
+            "input_price_per_million": input_price,
+            "output_price_per_million": output_price,
             "price_unit": str(unit or ""),
             "price_per": str(price.get("per") or "call") if isinstance(price, dict) else "call",
             "cost": cost,
-            "priced": amount is not None,
+            "priced": priced,
         })
     rows.sort(key=lambda item: (
         RISK_ORDER.get(item["risk"], RISK_ORDER["UNKNOWN"]),
@@ -295,8 +375,10 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
     units = {item["price_unit"] for item in active if item["priced"]}
     if not active:
         cost_note = "no calls recorded for this day"
-    elif any(item["cost"] is None for item in active):
+    elif any(not item["priced"] for item in active):
         cost_note = "some active types have an unknown price"
+    elif any(item["pricing_mode"] == "llm_tokens" and not item["has_tokens"] for item in active):
+        cost_note = "some active LLM calls have no token usage"
     elif len(units) != 1:
         cost_note = "active types use different price units; no combined total"
     else:
@@ -542,6 +624,19 @@ function esc(s){return String(s===undefined||s===null?"":s).replace(/&/g,"&amp;"
 function num(n){return (n===null||n===undefined)?"—":Number(n).toLocaleString();}
 function amount(n){return (n===null||n===undefined)?"—":Number(n).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:6});}
 function money(n,unit){if(n===null||n===undefined)return "—";return `${unit?esc(unit)+" ":""}${amount(n)}`;}
+function priceLabel(r){
+  if(r.pricing_mode==="llm_tokens"){
+    if(!r.priced) return "Unknown";
+    return `${esc(r.price_unit)} ${amount(r.input_price_per_million)} in / ${amount(r.output_price_per_million)} out per 1M`;
+  }
+  return r.priced?`${esc(r.price_unit)} ${amount(r.price_amount)} / ${esc(r.price_per)}`:"Unknown";
+}
+function tokenLabel(r){
+  if(r.pricing_mode!=="llm_tokens") return "";
+  if(!r.has_tokens) return '<div class="env">tokens unknown</div>';
+  const source=r.token_source?` · ${esc(r.token_source)}`:"";
+  return `<div class="env">${num(r.prompt_tokens)} in · ${num(r.completion_tokens)} out${source}</div>`;
+}
 function riskClass(risk){const r=String(risk||"UNKNOWN").toLowerCase();return ["critical","high","medium","low"].includes(r)?r:"unknown";}
 function envClass(env){const e=String(env||"").toLowerCase();return e==="production"?"production":e==="test"?"test":"";}
 function render(d){
@@ -569,8 +664,8 @@ function render(d){
     <td class="mono">${esc(r.type)}</td>
     <td><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env">${esc(r.risk_reason)}</div>`:""}<div class="env">${r.risk_reviewed_at?`reviewed ${esc(r.risk_reviewed_at)}`:"risk review time missing"}</div>${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}</td>
     <td>${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
-    <td class="num">${num(r.calls)}</td>
-    <td class="price">${r.priced?`${esc(r.price_unit)} ${amount(r.price_amount)} / ${esc(r.price_per)}`:"Unknown"}</td>
+    <td class="num">${num(r.calls)}${tokenLabel(r)}</td>
+    <td class="price">${priceLabel(r)}</td>
     <td class="num cost">${r.cost===null?"Unknown":money(r.cost,r.price_unit)}</td>
     <td class="mono">${esc(r.core_logic||"—")}</td>
   </tr>`).join("");
@@ -607,7 +702,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.3.5"
+    server_version = "api-call-guardrail/2.4.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
