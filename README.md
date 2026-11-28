@@ -28,8 +28,9 @@ built for these two stacks, and we neither claim nor test anything else.
 
 **A mixed repository is still one project.** Frontend TypeScript/JavaScript plus a Python
 backend gets one inventory — the scanner reads both — one price plan, one approval and one
-dashboard. Wire every entrypoint that can spend money (the Python service and the Node job);
-`guardrail.py check` then shows a runtime row for each.
+dashboard. The agent states which side owns the paid call (`python`, `ts/js`, or `both`), wires
+that entrypoint (or both), and prices a browser-side call even though a browser cannot be
+instrumented. `guardrail.py check` then shows a runtime row for each side.
 
 ## What it teaches an agent
 
@@ -186,9 +187,9 @@ Yes, and the skill is built so you can check it rather than trust it:
 
 ## Requirements
 
-The gate itself is standard-library Python 3.9+ — copying this skill installs nothing. The
-runtime interceptor is a separate package, and **the agent installs the right one for your
-stack, with your permission, as part of its first-time setup in the repository**:
+The gate itself is a standard-library Python 3.9+ program — copying this skill installs
+nothing. The runtime interceptor is a separate package, and **the agent installs the right
+one for your stack, with your permission, as part of its first-time setup in the repository**:
 
 | Your stack | What it installs | The command it shows you first |
 |---|---|---|
@@ -202,8 +203,8 @@ continues **count-only** (calls counted and capped, cost not tracked) or with ex
 `guardrail.track()` calls, and on Python `guardrail.py check` keeps failing its `recost
 installed` row so nobody mistakes the run for protected.
 
-On Node the SDK is only telemetry; **the brake is the runtime this skill ships**. Copy
-`assets/node/guardrail.cjs` (and `guardrail.mjs` for ESM) into the project — typically
+For a Node project the SDK is only telemetry; **the brake is the runtime this skill ships**.
+Copy `assets/node/guardrail.cjs` (and `guardrail.mjs` for ESM) into the project — typically
 `tools/api-cost-guardrail/` — and require it on the first line of every entrypoint that can
 spend money. It enforces the same ceiling, the same daily ledger and the same `breach.json`
 as the Python runtime, so one `guardrail.py run` protects either stack.
@@ -238,7 +239,7 @@ A call no interceptor can see is metered explicitly by the application.
 ```
 skills/api-call-guardrail/
     SKILL.md                 the instructions the agent follows, including the exact
-                             commands it runs and the memory it must keep
+                             commands it runs and the files it must never write
     references/              eight failure patterns, recost internals, discovery and
                              credential triage, estimation math, gate protocol,
                              dashboard spec, agent adapters, personalisation
@@ -253,8 +254,8 @@ SECURITY.md                  what the skill touches, with whose permission, and 
                              never does
 ```
 
-The repository is laid out as `skills/<name>/SKILL.md`. That is the layout the skills CLI
-(`npx skills`) and the Claude Code plugin marketplace both scan, which is why the skill is
+The repository is laid out as `skills/<name>/SKILL.md`. That is the layout the public skills
+index (skills.sh) and the Claude Code plugin marketplace both scan, which is why the skill is
 discoverable and installable without you copying files by hand.
 
 ## Install
@@ -282,23 +283,20 @@ Keep the folder intact. The scripts load `assets/` from the directory above them
 **Verify what you install.** Every route here copies files from a GitHub repository into your
 agent's skills directory, so read `skills/api-call-guardrail/scripts/` once before you install.
 There are three standard-library Python files and two dependency-free Node files, no build
-step, no post-install hook and no
-network code beyond `127.0.0.1`. For byte-for-byte reproducibility, clone the repository and
-check out a specific commit before copying.
+step, no post-install hook and no network code beyond `127.0.0.1`. For byte-for-byte
+reproducibility, clone the repository and check out a specific commit before copying.
 
-If your agent prefers a package manager, tell it that `npx skills add Chase-Yi/api-cost-guardrail`
-in the prompt above is an acceptable substitute for the copy. Node.js 22.20 or later is needed
-for that route.
+### Other install routes
 
-### If you would rather run one command yourself
+The skill's page on [skills.sh](https://skills.sh/Chase-Yi/api-cost-guardrail) lists the
+current one-line install command for each agent, and the Claude Code marketplace entry is
+`api-cost-guardrail` (repository `Chase-Yi/api-cost-guardrail`). Both copy the same folder;
+the plain-git route below is the one you can verify line by line.
 
-| You use | Command |
-|---|---|
-| `npx skills` (any supported agent, per project) | `npx skills add Chase-Yi/api-cost-guardrail` |
-| `npx skills`, user-level, Claude Code only | `npx skills add Chase-Yi/api-cost-guardrail -g -a claude-code` |
-| `npx skills`, user-level, GitHub Copilot only | `npx skills add Chase-Yi/api-cost-guardrail -g -a github-copilot` |
-| Claude Code plugin marketplace | `/plugin marketplace add Chase-Yi/api-cost-guardrail` then `/plugin install api-cost-guardrail@api-cost-guardrail` |
-| Plain git | clone the repository, copy `skills/api-call-guardrail/` into the skills directory for your agent |
+### If you would rather install it yourself
+
+Clone the repository, then copy `skills/api-call-guardrail/` into the skills directory for
+your agent. Nothing is executed and no dependency is installed by the copy.
 
 ### Where the folder goes
 
@@ -315,8 +313,8 @@ writing that file, so it will show you the text and stop there.
 ## What it does not do
 
 The skill never writes your agent configuration. No `AGENTS.md`, no `CLAUDE.md`, no
-`copilot-instructions.md`, no Cursor rules, no memory entry, no `sitecustomize.py` or startup
-hook — not on its own, and not after asking. Persistence is your edit, not the agent's.
+`copilot-instructions.md`, no Cursor rules, no memory entry, no process-wide startup hook —
+not on its own, and not after asking. Persistence is your edit, not the agent's.
 
 It also does not stop a determined developer, it does not price asynchronous billing (per-record
 storage, or output tokens beyond the p90 you assumed), and it cannot see traffic that bypasses

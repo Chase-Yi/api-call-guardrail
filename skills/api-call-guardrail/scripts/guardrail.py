@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -261,7 +261,8 @@ URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
 
 LOOP_PY_RE = re.compile(r"^\s*(for|while)\b")
 RETRY_HINT_RE = re.compile(
-    r"(@retry|tenacity|\bbackoff\b|max_retries|max_attempts|Retry\(|retry_count|"
+    r"(@retry|tenacity|\bbackoff\b|max_retries|max_attempts|maxRetries|Retry\(|retry_count|"
+    r"axios-retry|pRetry|p-retry|retr(?:y|ies)\s*:|"
     r"while\s+.*retr|for\s+\w*attempt\w*\s+in|for\s+_\s+in\s+range\(\s*\d*\s*\)\s*:\s*#\s*retr)",
     re.IGNORECASE,
 )
@@ -520,12 +521,12 @@ def runtime_is_wired(root: Path) -> Tuple[bool, str]:
     return node_runtime_is_wired(root)
 
 
-def node_sdk_version(root: Path) -> str:
-    """The installed `@recost-dev/node`, or the declared range if it is only in package.json."""
+def node_sdk_version(root: Path) -> Tuple[bool, str]:
+    """Is `@recost-dev/node` installed, and which version? Declared-only is not installed."""
     doc = read_json(root / "node_modules" / "@recost-dev" / "node" / "package.json", {}) or {}
     version = doc.get("version") if isinstance(doc, dict) else None
     if version:
-        return f"@recost-dev/node {version}"
+        return True, f"@recost-dev/node {version}"
     manifest = read_json(root / "package.json", {}) or {}
     if isinstance(manifest, dict):
         deps: Dict[str, Any] = {}
@@ -533,8 +534,8 @@ def node_sdk_version(root: Path) -> str:
             if isinstance(manifest.get(key), dict):
                 deps.update(manifest[key])
         if "@recost-dev/node" in deps:
-            return f"declared {deps['@recost-dev/node']} (not installed)"
-    return ""
+            return False, f"declared {deps['@recost-dev/node']} (not installed)"
+    return False, ""
 
 
 def find_repo_root(start: Optional[Path] = None) -> Path:
@@ -1445,6 +1446,9 @@ def _js_block_kinds(toks: List[Tuple[str, str, int]], pairs: Dict[int, int]) \
                 if open_p is not None and open_p >= 1:
                     head = toks[open_p - 1]
                     word = head[1].lower()
+                    if word == "await" and open_p >= 2:
+                        head = toks[open_p - 2]
+                        word = head[1].lower()
                     if word in {"for", "while", "do"}:
                         kind = "loop"
                         line = head[2]
@@ -1489,9 +1493,12 @@ def _js_bare_loop_ranges(toks: List[Tuple[str, str, int]], pairs: Dict[int, int]
     for i, tok in enumerate(toks):
         if not (tok[0] == "id" and tok[1] in {"for", "while"}):
             continue
-        if i + 1 >= len(toks) or toks[i + 1][1] != "(":
+        k = i + 1
+        if k < len(toks) and toks[k][0] == "id" and toks[k][1] == "await":
+            k += 1
+        if k >= len(toks) or toks[k][1] != "(":
             continue
-        close = pairs.get(i + 1)
+        close = pairs.get(k)
         if close is None or close + 1 >= len(toks):
             continue
         body = close + 1
@@ -1688,7 +1695,7 @@ class JsScanner:
         in_loops = self._names_called_in_loops(toks, opens, blocks, parens, bare_loops)
 
         hits: List[Dict[str, Any]] = []
-        seen_line: set = set()
+        seen_sites: set = set()
         for i, tok in enumerate(toks):
             if not (tok[0] == "punct" and tok[1] == "("):
                 continue
@@ -1699,9 +1706,9 @@ class JsScanner:
             line_no = toks[callee[1]][2] if callee else tok[2]
             if line_no < 1 or line_no > len(lines):
                 continue
-            if (line_no, kind) in seen_line:
+            if (line_no, kind, callee[1] if callee else i) in seen_sites:
                 continue
-            seen_line.add((line_no, kind))
+            seen_sites.add((line_no, kind, callee[1] if callee else i))
             args = _js_arg_tokens(toks, i, pairs)
             urls: List[str] = []
             for akind, aval, _ln in args:
@@ -2172,7 +2179,6 @@ class Scanner:
                 if existing is None:
                     hit["found_by"] = [marker]
                     self.findings.append(hit)
-                    by_line[(hit["file"], hit["line"])] = hit
                     if marker == "js":
                         self.js_only_sites += 1
                     else:
@@ -2182,6 +2188,9 @@ class Scanner:
                     self.js_confirmed += 1
                 else:
                     self.confirmed_by_both += 1
+                # One merge per regex row: a second call site on the same line gets
+                # its own finding instead of being folded into the first.
+                by_line.pop((hit["file"], hit["line"]), None)
                 if marker not in existing["found_by"]:
                     existing["found_by"].append(marker)
                 if hit["in_loop"]:
@@ -3934,8 +3943,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         add("recost installed", bool(recost_ver), recost_ver or "not installed", "pip install recost")
 
     if node_wired:
-        node_ver = node_sdk_version(paths.root)
-        add("node sdk", bool(node_ver), node_ver or "not installed",
+        node_installed, node_detail = node_sdk_version(paths.root)
+        add("node sdk", node_installed, node_detail or "not installed",
             "npm install @recost-dev/node")
 
     if py_wired or not node_wired:

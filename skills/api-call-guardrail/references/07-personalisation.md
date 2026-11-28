@@ -14,7 +14,7 @@ guardrail — **in the order that keeps the safety properties intact.**
 | **L2 — vendored copy** | `tools/api-cost-guardrail/` — a copy of the skill's `scripts/` that the project owns and may patch | yes (it is yours) | full diff, §5 |
 | **L3 — editing the installed skill** | `~/.claude/skills/…` or `.github/skills/…` | **no** | **never** |
 
-**L3 is never allowed.** `npx skills update` overwrites the installed folder, the published
+**L3 is never allowed.** Updating the installed skill overwrites the folder, the published
 hash stops matching what the audit page describes, and the next reader inherits an
 unreviewed change in a directory they believe is upstream. If a change is worth keeping,
 it is worth vendoring.

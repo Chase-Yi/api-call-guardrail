@@ -20,8 +20,8 @@ human or automated — can check each claim against the code.
   prohibition and repeats it at the end. Persistence is a change the user makes by pasting
   `assets/agents-snippet.md` themselves; the skill only tells them the text exists.
 - **No memory entry, no user-scoped or global configuration.**
-- **No `sitecustomize.py`, `.pth` file, shell profile, or any other startup hook.** A program
-  that cannot be edited is wrapped by an explicit launcher script inside the project
+- **No process-wide import hook, shell profile, or other startup hook.** A program that
+  cannot be edited is wrapped by an explicit launcher script inside the project
   (`python .api-guardrail/boot.py <entrypoint>`), which affects exactly one command line.
 - **No settings, CI or ignore-file edits** unless you asked for that specific change.
 
