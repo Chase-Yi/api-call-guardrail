@@ -157,3 +157,38 @@ accounts 3 × payloads 500 × retries 3 × dimensions 1 = 4,500 units
 4,500 calls × $0.12 = $540.00      ceiling $810.00 / 4,950 calls
 reduced scope: 1 account × 5 payloads = $0.60
 ```
+
+## 11. Count-only mode — when there is no price
+
+A missing price must not stop work. It changes what you measure, not whether you run.
+
+**What still works.** The multiplier chain, the per-endpoint call counts, the hard call
+ceiling, the daily call allowance, the dashboard, and the run-log line. All of it is
+price-independent.
+
+**What does not.** `usd_expected`, the band, and the cost ceiling. They are `null`, and every
+renderer prints `-` or `not tracked` rather than `$0.00`.
+
+**The one number you ask the user for.** With no price there is nothing to derive a ceiling
+from, so the call ceiling is the user's decision:
+
+```
+expected 4,500 calls  ->  "How many calls may this run make?"  ->  user says 5,000
+confirm --count-only --budget-calls 5000
+```
+
+If the user asks you to propose one, propose `expected × 1.2` and read it back.
+
+**What you may never do in count-only mode**
+
+| Temptation | Why it is wrong |
+|---|---|
+| Use `recost:builtin` to "estimate anyway" | a rough average presented as money is a lie with decimals |
+| Print `$0.00` because the runtime summed zero | zero is a real price; unknown is not zero |
+| Skip the ceiling because there is no cost | call count *is* the spend proxy; the cap is the brake |
+| Retro-fill the run with a price you found later | that is a guess wearing a timestamp |
+| Stay in count-only after the user supplies a price | re-estimate and confirm in cost mode; the run log keeps both |
+
+**What to report afterwards.** `actual calls` vs the ceiling, per-endpoint counts, what is
+left of today's allowance, and the sentence *"cost is not tracked for this run — read it off
+the vendor's invoice"*. Nothing else.

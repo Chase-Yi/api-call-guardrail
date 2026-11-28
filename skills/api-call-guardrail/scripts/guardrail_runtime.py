@@ -65,7 +65,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +477,7 @@ class BudgetGuard:
     exclude_patterns: List[str] = field(default_factory=list)
     enabled: bool = True
     daily: Optional[DailyLedger] = None
+    pricing_mode: str = "cost"
 
     attempts: int = 0
     unpriced_attempts: int = 0
@@ -606,8 +607,13 @@ class BudgetGuard:
                 bucket["unpriced"] += 1
                 if not self._warned:
                     self._warned = True
-                    print(f"[guardrail] WARNING: unpriced endpoint {key}; counting as $0.00",
-                          flush=True)
+                    if self.pricing_mode == "count-only":
+                        print(f"[guardrail] count-only run: {key} has no price; calls are "
+                              f"counted against the call ceiling, cost is not tracked",
+                              flush=True)
+                    else:
+                        print(f"[guardrail] WARNING: unpriced endpoint {key}; "
+                              f"counting as $0.00", flush=True)
             else:
                 self.usd += price
                 bucket["usd"] += price
@@ -774,9 +780,10 @@ class BudgetGuard:
             "run_id": self.run_id,
             "generated_at": _now_iso(),
             "started_at": self.started_at,
+            "pricing_mode": self.pricing_mode,
             "attempts": self.attempts,
             "unpriced_attempts": self.unpriced_attempts,
-            "usd": round(self.usd, 6),
+            "usd": None if self.pricing_mode == "count-only" else round(self.usd, 6),
             "max_usd": self.max_usd,
             "max_calls": self.max_calls,
             "tripped": self.tripped,
@@ -961,6 +968,8 @@ def start(
             "GUARDRAIL_MAX_CALLS", budget.get("max_calls"))
         resolved_on_breach = on_breach or os.environ.get("GUARDRAIL_ON_BREACH") \
             or budget.get("on_breach") or config.get("budget", {}).get("on_breach", "raise")
+        resolved_pricing_mode = (os.environ.get("GUARDRAIL_PRICING_MODE")
+                                 or (approval or {}).get("pricing_mode") or "cost")
 
         daily_raw = config.get("daily_limits") or {}
         daily_enabled = True
@@ -985,6 +994,7 @@ def start(
             exclude_hosts=list(config.get("exclude_hosts", ["localhost", "127.0.0.1"])),
             exclude_patterns=list(config.get("exclude_patterns", [])),
             daily=daily_ledger,
+            pricing_mode=str(resolved_pricing_mode),
         )
 
         # -- recost telemetry ---------------------------------------------

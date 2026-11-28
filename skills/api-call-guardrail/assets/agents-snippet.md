@@ -87,7 +87,23 @@ endpoint cost inside it. Read it with `guardrail.py log` before quoting a "typic
   in `--source`. Offer to look it up yourself when the user does not know.
 - Never use a `recost:builtin` number as a budget figure. It is a rough average for ranking
   endpoints, nothing more.
-- No price → no run. A blocked estimate (exit `3`) is a correct outcome.
+
+### When no price exists — count-only mode, not a dead end
+
+If neither the user nor a verifiable page gives you a per-call price:
+
+1. Say it: "I can only monitor call counts for this endpoint, not cost. How many calls may
+   this run make? That number becomes the hard ceiling."
+2. Use the user's number:
+
+   ```bash
+   python tools/api-cost-guardrail/scripts/guardrail.py --root . estimate --plan <plan>.json --count-only
+   python tools/api-cost-guardrail/scripts/guardrail.py --root . confirm --plan <plan>.json \
+       --count-only --budget-calls <N from the user>
+   ```
+
+3. Report **calls only** and say `cost not tracked`. Never print `$0.00`, never estimate a
+   price "for reference", never retro-fill a later price into an old run.
 
 ## API keys: classify every one
 

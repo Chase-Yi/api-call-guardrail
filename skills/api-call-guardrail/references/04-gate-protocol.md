@@ -58,6 +58,7 @@ stateDiagram-v2
   "expires_at": "2026-12-05T10:15:00Z",
   "approved_by": "user",
   "confirmation_method": "typed-amount",
+  "pricing_mode": "cost",
   "plan_path": ".api-guardrail/plans/nightly.json",
   "plan_sha256": "9f2c…",
   "prices_sha256": "31ab…",
@@ -75,6 +76,11 @@ stateDiagram-v2
   "guardrail_version": "1.0.0"
 }
 ```
+
+`pricing_mode` is `"cost"` or `"count-only"`. A count-only approval has the same shape with
+three differences: `usd_low`, `usd_expected`, `usd_high` are `null`; `scope.unpriced_endpoints`
+lists the endpoints with no price; and `budget.max_usd` is `null` while `budget.max_calls` is
+**the number the user chose** (`confirm --count-only` refuses to run without it).
 
 ## 3. Verification rules
 
@@ -168,6 +174,8 @@ must have received a go-ahead. That is what `SKILL.md` §4 Phase 4 and §6.2 enf
 ```
 
 - Defaults: `max_calls = expected × 1.1`, `max_usd = usd_high`.
+- Count-only runs: `max_usd` is `null` and `max_calls` is whatever the user typed — there is
+  no price to derive a cost ceiling from, so the call ceiling is the only brake.
 - Checked **before** each request is sent, using the catalog price for that URL.
 - The call that would cross a ceiling is blocked **and not counted**: the counters, the daily
   ledger and the run log only contain calls that were actually allowed out.

@@ -45,13 +45,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
 DEFAULT_RUNS_DIR = "logs/paid_api_runs"
 ASSET_PRICES = "recost_builtin_prices.json"
 RUN_LOG_NAME = "api_call_log.jsonl"
+MODE_COST = "cost"
+MODE_COUNT_ONLY = "count-only"
 
 EXIT_OK = 0
 EXIT_GATE_BLOCKED = 2
@@ -222,6 +224,15 @@ def money(usd: Optional[float]) -> str:
     return f"${usd:,.2f}"
 
 
+def cost_text(usd: Optional[float], tracked: bool = True) -> str:
+    """Money when the price is known, an explicit label when it is not.
+
+    A count-only run must never render as `$0.00`: that reads as "free", which is the
+    one thing a run with unknown prices is not.
+    """
+    return money(usd) if tracked else "not tracked"
+
+
 def count(n: Optional[float]) -> str:
     if n is None:
         return "?"
@@ -344,11 +355,13 @@ def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
     started = manifest.get("started_at") or actual.get("started_at") or actual_doc.get("finished_at")
     ended = actual_doc.get("finished_at") or actual.get("ended_at")
     endpoints: Dict[str, Dict[str, Any]] = {}
+    pricing_mode = actual_doc.get("pricing_mode", MODE_COST)
+    count_only = pricing_mode == MODE_COUNT_ONLY
     for bucket in actual.get("by_endpoint", []) or []:
         key = f"{bucket.get('provider')}::{bucket.get('endpoint')}"
         endpoints[key] = {
             "calls": int(bucket.get("calls", 0) or 0),
-            "usd": round(float(bucket.get("usd", 0.0) or 0.0), 6),
+            "usd": None if count_only else round(float(bucket.get("usd", 0.0) or 0.0), 6),
         }
     command = manifest.get("command")
     if isinstance(command, (list, tuple)):
@@ -363,9 +376,10 @@ def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
         "protected": bool(actual_doc.get("protected")),
         "breached": bool(actual_doc.get("breached")),
         "predicted_calls": _whole(predicted.get("calls")),
-        "predicted_usd": predicted.get("usd_expected"),
+        "predicted_usd": None if count_only else predicted.get("usd_expected"),
         "calls_total": int(actual.get("calls", 0) or 0),
-        "usd_total": round(float(actual.get("usd", 0.0) or 0.0), 6),
+        "usd_total": None if count_only else round(float(actual.get("usd", 0.0) or 0.0), 6),
+        "pricing_mode": pricing_mode,
         "endpoints": endpoints,
         "command": command,
     }
@@ -1071,12 +1085,15 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
         "usd_high": effective_high,
         "contingency_pct": contingency_pct,
         "unpriced": unpriced,
+        "priced_endpoints": sum(1 for e in endpoints_out if e["usd"] is not None),
+        "total_endpoints": len(endpoints_out),
         "catalog_hash": catalog.catalog_hash(),
         "priced": not unpriced,
     }
 
 
-def render_estimate(plan: Dict[str, Any], est: Dict[str, Any]) -> None:
+def render_estimate(plan: Dict[str, Any], est: Dict[str, Any],
+                    count_only: bool = False) -> None:
     print()
     rule(f"ESTIMATE  {plan.get('name') or plan.get('entrypoint') or 'unnamed plan'}")
     if plan.get("entrypoint"):
@@ -1095,7 +1112,10 @@ def render_estimate(plan: Dict[str, Any], est: Dict[str, Any]) -> None:
     rows = []
     for e in est["endpoints"]:
         price = "-" if e["usd_per_call"] is None else f"{money(e['usd_per_call'])}/call"
-        usd = "UNPRICED" if e["usd"] is None else money(e["usd"])
+        if e["usd"] is None:
+            usd = "-" if count_only else "UNPRICED"
+        else:
+            usd = money(e["usd"])
         rows.append([
             f"{e['provider']}/{e['endpoint']}",
             f"x{e['calls_per_unit']:g}",
@@ -1109,20 +1129,37 @@ def render_estimate(plan: Dict[str, Any], est: Dict[str, Any]) -> None:
 
     print()
     rule()
-    print(f"{'TOTAL':<34}{count(est['calls_total']):>12} calls  {money(est['usd_expected'])}")
-    print(f"bands: low {money(est['usd_low'])} | expected {money(est['usd_expected'])} | "
-          f"high {money(est['usd_high'])} (contingency {est['contingency_pct']:g}%)")
+    total = f"{count(est['calls_total'])} calls"
+    if count_only:
+        print(f"{'TOTAL':<34}{total:>12}   cost not tracked (count-only)")
+        print("mode: COUNT-ONLY -- no unit price is known, so calls are counted and capped;")
+        print("      cost is not measured, and must never be shown as $0.00.")
+    else:
+        print(f"{'TOTAL':<34}{total:>12}  {money(est['usd_expected'])}")
+        print(f"bands: low {money(est['usd_low'])} | expected {money(est['usd_expected'])} | "
+              f"high {money(est['usd_high'])} (contingency {est['contingency_pct']:g}%)")
 
     if est["unpriced"]:
         print()
-        print("UNPRICED ENDPOINTS -- this run cannot be approved until a unit price is supplied:")
+        if count_only:
+            print("Endpoints with no unit price (counted, not priced):")
+        else:
+            print("UNPRICED ENDPOINTS -- a cost-mode run cannot be approved until a unit "
+                  "price is supplied:")
         for u in est["unpriced"]:
             print(f"  - {u['provider']}::{u['endpoint']}")
         print()
-        print("Ask the user for the real unit price, then record it:")
+        print("If the user can supply the real unit price, record it and re-estimate:")
         for u in est["unpriced"]:
             print(f'  {self_cmd("price", "--set")} '
                   f'{u["provider"]}::{u["endpoint"]}=<USD_PER_CALL> --source "user-provided"')
+        if not count_only:
+            print()
+            print("If the user cannot supply a price, run in count-only mode instead:")
+            print("  " + self_cmd("estimate", "--plan", "<plan>.json", "--count-only"))
+            print("  then ask the user for the maximum number of calls this run may make, and:")
+            print("  " + self_cmd("confirm", "--plan", "<plan>.json", "--count-only",
+                                    "--budget-calls", "<N from the user>"))
     print()
 
 
@@ -1133,10 +1170,15 @@ def render_estimate(plan: Dict[str, Any], est: Dict[str, Any]) -> None:
 def build_approval(paths: Paths, plan_path: Path, plan: Dict[str, Any],
                    est: Dict[str, Any], approved_by: str, method: str,
                    budget_usd: Optional[float], budget_calls: Optional[float],
-                   ttl_days: float) -> Dict[str, Any]:
+                   ttl_days: float, pricing_mode: str = MODE_COST) -> Dict[str, Any]:
     run_id = new_run_id()
-    max_usd = float(budget_usd) if budget_usd is not None else est["usd_high"]
-    max_calls = float(budget_calls) if budget_calls is not None else est["calls_total"] * 1.1
+    count_only = pricing_mode == MODE_COUNT_ONLY
+    if count_only:
+        max_usd = None
+        max_calls = float(budget_calls) if budget_calls is not None else None
+    else:
+        max_usd = float(budget_usd) if budget_usd is not None else est["usd_high"]
+        max_calls = float(budget_calls) if budget_calls is not None else est["calls_total"] * 1.1
     return {
         "version": SCHEMA_VERSION,
         "run_id": run_id,
@@ -1145,16 +1187,18 @@ def build_approval(paths: Paths, plan_path: Path, plan: Dict[str, Any],
                       .isoformat(timespec="seconds").replace("+00:00", "Z"),
         "approved_by": approved_by,
         "confirmation_method": method,
+        "pricing_mode": pricing_mode,
         "plan_path": str(plan_path),
         "plan_sha256": sha256_obj(plan),
         "prices_sha256": est["catalog_hash"],
         "scope": {
             "units": est["units"],
             "calls": est["calls_total"],
-            "usd_low": est["usd_low"],
-            "usd_expected": est["usd_expected"],
-            "usd_high": est["usd_high"],
+            "usd_low": None if count_only else est["usd_low"],
+            "usd_expected": None if count_only else est["usd_expected"],
+            "usd_high": None if count_only else est["usd_high"],
             "currency": est["currency"],
+            "unpriced_endpoints": list(est["unpriced"]) if count_only else [],
             "endpoints": [
                 {"provider": e["provider"], "endpoint": e["endpoint"], "calls": e["calls"]}
                 for e in est["endpoints"]
@@ -1897,22 +1941,26 @@ def cmd_estimate(args: argparse.Namespace) -> int:
     plan = _load_plan(plan_path)
     catalog = PricingCatalog(paths)
     est = compute_estimate(plan, catalog)
+    count_only = bool(getattr(args, "count_only", False))
     daily_warnings = daily_headroom_warnings(paths, est)
+    mode = MODE_COUNT_ONLY if count_only else MODE_COST
 
     if args.json:
-        print(json.dumps({"plan": plan, "estimate": est,
+        print(json.dumps({"plan": plan, "estimate": est, "pricing_mode": mode,
                           "daily_warnings": daily_warnings}, indent=2, ensure_ascii=False))
     else:
-        render_estimate(plan, est)
+        render_estimate(plan, est, count_only=count_only)
         _print_daily_warnings(daily_warnings)
 
     if not args.no_write:
         stored = dict(est)
         stored["plan_name"] = plan.get("name")
+        stored["pricing_mode"] = mode
         write_json(paths.state / "estimates" / f"{plan_path.stem}.estimate.json", stored)
 
-    if est["unpriced"]:
-        print("BLOCKED: unpriced endpoints. Ask the user for the unit price, then `price --set`.",
+    if est["unpriced"] and not count_only:
+        print("BLOCKED in cost mode: unpriced endpoints. Either ask the user for the unit "
+              "price, or re-run with --count-only and a call ceiling the user chose.",
               file=sys.stderr)
         return EXIT_UNPRICED
     return EXIT_OK
@@ -1967,13 +2015,25 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     plan = _load_plan(plan_path)
     catalog = PricingCatalog(paths)
     est = compute_estimate(plan, catalog)
+    count_only = bool(getattr(args, "count_only", False))
+    mode = MODE_COUNT_ONLY if count_only else MODE_COST
 
-    if est["unpriced"]:
+    if count_only:
+        if args.budget_calls is None:
+            die("count-only mode needs the call ceiling the user chose: --budget-calls <N>. "
+                "Ask the user how many calls this run may make, then pass their number.",
+                EXIT_USAGE)
+        if args.budget_usd is not None:
+            die("--budget-usd has no meaning in count-only mode (no prices are known). "
+                "Drop it, or price the endpoints and confirm in cost mode.", EXIT_USAGE)
+    elif est["unpriced"]:
         render_estimate(plan, est)
-        print("Refusing to confirm: the estimate contains unpriced endpoints.", file=sys.stderr)
+        print("Refusing to confirm in cost mode: the estimate contains unpriced endpoints.\n"
+              "Either record a price, or confirm with --count-only --budget-calls <N> "
+              "after the user has set the call ceiling.", file=sys.stderr)
         return EXIT_UNPRICED
 
-    render_estimate(plan, est)
+    render_estimate(plan, est, count_only=count_only)
 
     # Daily caps: fill the blanks from this plan so the agent never has to ask
     # the user for a number. Existing caps are left exactly as they are.
@@ -1983,7 +2043,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         created_caps, existing_caps = _auto_seed_daily_limits(paths, est)
     _print_daily_warnings(daily_headroom_warnings(paths, est))
 
-    if args.budget_usd is not None and args.budget_usd < est["usd_expected"]:
+    if not count_only and args.budget_usd is not None and args.budget_usd < est["usd_expected"]:
         warn(f"budget {money(args.budget_usd)} is BELOW the expected cost "
              f"{money(est['usd_expected'])}; the circuit breaker will trip mid-run")
 
@@ -1996,22 +2056,27 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         if not sys.stdin.isatty():
             die("--strict-human needs a TTY. Omit it and let the agent mint the approval.",
                 EXIT_USAGE)
+        expected_value = float(args.budget_calls) if count_only else float(est["usd_expected"])
+        wanted = count(expected_value) if count_only else money(expected_value)
         print()
-        print("Type the expected total to approve this run "
-              f"(exactly `{money(est['usd_expected'])}`), or press Enter to abort:")
+        print("Type the call ceiling to approve this run" if count_only else
+              "Type the expected total to approve this run",
+              f"(exactly `{wanted}`), or press Enter to abort:")
         try:
             typed = input("> ").strip()
         except (EOFError, KeyboardInterrupt):
             typed = ""
-        if typed.replace(",", "") not in {f"{est['usd_expected']:.2f}",
-                                          money(est['usd_expected']),
-                                          f"{est['usd_expected']:.2f}".replace('.', '')}:
+        normalise = lambda raw: raw.replace(",", "").replace("$", "").strip()  # noqa: E731
+        accepted = {normalise(wanted), normalise(f"{expected_value:g}"),
+                    normalise(f"{expected_value:.2f}")}
+        if normalise(typed) not in accepted:
             print("Not confirmed. Nothing was approved.")
             return EXIT_GATE_BLOCKED
         method = "typed-amount"
 
     approval = build_approval(paths, plan_path, plan, est, approved_by, method,
-                              args.budget_usd, args.budget_calls, args.ttl_days)
+                              args.budget_usd, args.budget_calls, args.ttl_days,
+                              pricing_mode=mode)
     run_id = approval["run_id"]
     approval_path = paths.approvals / f"{run_id}.json"
     write_json(approval_path, approval)
@@ -2021,11 +2086,17 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     print()
     rule("APPROVED")
     print(f"run_id     : {run_id}")
-    print(f"calls      : {count(est['calls_total'])}  "
-          f"(hard ceiling {count(approval['budget']['max_calls'])})")
-    print(f"cost       : {money(est['usd_expected'])} expected, "
-          f"band {money(est['usd_low'])}-{money(est['usd_high'])}")
-    print(f"budget     : {money(approval['budget']['max_usd'])} hard ceiling")
+    if count_only:
+        print("mode       : COUNT-ONLY -- calls are counted and capped, cost is not tracked")
+        print(f"calls      : {count(est['calls_total'])} estimated, "
+              f"hard ceiling {count(approval['budget']['max_calls'])} (the user's number)")
+        print("cost       : not tracked (no unit price known)")
+    else:
+        print(f"calls      : {count(est['calls_total'])}  "
+              f"(hard ceiling {count(approval['budget']['max_calls'])})")
+        print(f"cost       : {money(est['usd_expected'])} expected, "
+              f"band {money(est['usd_low'])}-{money(est['usd_high'])}")
+        print(f"budget     : {money(approval['budget']['max_usd'])} hard ceiling")
     if created_caps:
         print("daily caps : seeded from this plan (reset at local midnight)")
         for item in created_caps:
@@ -2090,17 +2161,29 @@ def cmd_run(args: argparse.Namespace) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     budget = approval.get("budget", {})
+    pricing_mode = approval.get("pricing_mode", MODE_COST)
+    count_only = pricing_mode == MODE_COUNT_ONLY
     env = os.environ.copy()
     env.update({
         "GUARDRAIL_RUN_ID": run_id,
         "GUARDRAIL_APPROVAL": str(approval_path),
         "GUARDRAIL_ROOT": str(paths.root),
-        "GUARDRAIL_MAX_USD": str(budget.get("max_usd", 0)),
-        "GUARDRAIL_MAX_CALLS": str(budget.get("max_calls", 0)),
+        "GUARDRAIL_MAX_CALLS": str(budget.get("max_calls") or ""),
         "GUARDRAIL_ON_BREACH": str(budget.get("on_breach", "raise")),
         "GUARDRAIL_REQUIRE_APPROVAL": "1",
+        "GUARDRAIL_PRICING_MODE": pricing_mode,
         "GUARDRAIL_PROJECT_ID": (read_json(paths.config, {}) or {}).get("project_id", ""),
     })
+    if budget.get("max_usd") is not None:
+        env["GUARDRAIL_MAX_USD"] = str(budget["max_usd"])
+    else:
+        env.pop("GUARDRAIL_MAX_USD", None)
+    if count_only:
+        # No price is known, so the only brake is the call ceiling. Unpriced calls are
+        # counted, never priced, and never rendered as $0.00.
+        env["GUARDRAIL_ALLOW_UNPRICED"] = "1"
+    else:
+        env.pop("GUARDRAIL_ALLOW_UNPRICED", None)
     if args.dry_run:
         env["GUARDRAIL_DRY_RUN"] = "1"
 
@@ -2108,7 +2191,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         keys = [
             "GUARDRAIL_RUN_ID", "GUARDRAIL_APPROVAL", "GUARDRAIL_ROOT", "GUARDRAIL_MAX_USD",
             "GUARDRAIL_MAX_CALLS", "GUARDRAIL_ON_BREACH", "GUARDRAIL_REQUIRE_APPROVAL",
-            "GUARDRAIL_PROJECT_ID",
+            "GUARDRAIL_PRICING_MODE", "GUARDRAIL_ALLOW_UNPRICED", "GUARDRAIL_PROJECT_ID",
         ]
         for key in keys:
             print(f"{key}={env.get(key, '')}")
@@ -2118,7 +2201,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     print()
     rule("RUN")
     print(f"run_id   : {run_id}")
-    print(f"budget   : {money(budget.get('max_usd'))} / {count(budget.get('max_calls'))} calls")
+    if count_only:
+        print(f"budget   : {count(budget.get('max_calls'))} calls "
+              f"(count-only: cost is not tracked)")
+    else:
+        print(f"budget   : {money(budget.get('max_usd'))} / {count(budget.get('max_calls'))} calls")
     print(f"command  : {' '.join(args.cmd)}")
     print()
 
@@ -2129,6 +2216,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "command": args.cmd,
         "cwd": str(Path.cwd()),
         "approval_path": str(approval_path),
+        "pricing_mode": pricing_mode,
         "budget": budget,
         "scope": approval.get("scope"),
         "host": {"os": platform.platform(), "python": platform.python_version(),
@@ -2200,6 +2288,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "telemetry_dir": str(local_dir),
         "telemetry_source": telemetry_source,
         "protected": runtime_started,
+        "pricing_mode": pricing_mode,
+        "cost_tracked": not count_only,
     }
     if breached:
         actual_doc["breach"] = read_json(enforce_no_breach)
@@ -2219,17 +2309,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"elapsed   : {elapsed:.1f}s")
     print(f"calls     : {count(actuals['calls'])} actual vs "
           f"{count((approval.get('scope') or {}).get('calls'))} approved")
-    print(f"cost      : {money(actuals['usd'])} actual vs "
-          f"{money((approval.get('scope') or {}).get('usd_expected'))} expected")
+    if count_only:
+        print("cost      : not tracked -- no unit price was known for this run; take the money "
+              "from the vendor's own invoice")
+    else:
+        print(f"cost      : {money(actuals['usd'])} actual vs "
+              f"{money((approval.get('scope') or {}).get('usd_expected'))} expected")
     if actuals["errors"]:
         print(f"errors    : {actuals['errors']} failed requests")
     if actuals["by_endpoint"]:
         print()
         rows = [[f"{b['provider']}/{b['endpoint']}", count(b["calls"]),
-                 money(b["usd"]), str(b["errors"]), f"{b['avg_latency']:.0f} ms"]
+                 ("-" if count_only else money(b["usd"])), str(b["errors"]),
+                 f"{b['avg_latency']:.0f} ms"]
                 for b in actuals["by_endpoint"]]
-        table(["provider/endpoint", "calls", "cost", "errors", "avg latency"], rows,
-              ["l", "r", "r", "r", "r"])
+        table(["provider/endpoint", "calls", "cost" if not count_only else "cost (n/a)",
+               "errors", "avg latency"], rows, ["l", "r", "r", "r", "r"])
     else:
         print()
         if runtime_started:
@@ -2255,16 +2350,20 @@ def cmd_run(args: argparse.Namespace) -> int:
                 key,
                 count(usage["calls"].get(key, 0)),
                 count(max_calls) if max_calls is not None else "-",
-                money(usage["usd"].get(key, 0.0)),
-                money(max_usd) if max_usd is not None else "-",
+                ("-" if count_only else money(usage["usd"].get(key, 0.0))),
+                ("-" if count_only else (money(max_usd) if max_usd is not None else "-")),
             ])
         print()
         if daily_rows:
             print("Daily allowance (local midnight reset):")
             table(["endpoint", "calls today", "cap", "spent today", "cap $"], daily_rows,
                   ["l", "r", "r", "r", "r"])
-        print(f"All endpoints today: {count(usage['total_calls'])} calls, "
-              f"{money(usage['total_usd'])}")
+        if count_only:
+            print(f"All endpoints today: {count(usage['total_calls'])} calls "
+                  f"(cost not tracked)")
+        else:
+            print(f"All endpoints today: {count(usage['total_calls'])} calls, "
+                  f"{money(usage['total_usd'])}")
     print()
     print(f"run log   : {run_log}  (one line per run: window, calls, cost per endpoint)")
 
@@ -2310,6 +2409,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     predicted = approval.get("scope", {})
     actual = actual_doc.get("actual", {})
     budget = actual_doc.get("budget", {})
+    count_only = actual_doc.get("pricing_mode") == MODE_COUNT_ONLY
 
     lines = [
         f"# API cost report -- {args.run_id}",
@@ -2334,7 +2434,13 @@ def cmd_report(args: argparse.Namespace) -> int:
             return "-"
         return f"{(a - p) / p * 100:+.1f}%"
     lines.append(f"| calls | {count(p_calls)} | {count(a_calls)} | {_delta(a_calls, p_calls)} |")
-    lines.append(f"| cost | {money(p_usd)} | {money(a_usd)} | {_delta(a_usd, p_usd)} |")
+    if count_only:
+        lines.append("| cost | not tracked | not tracked | - |")
+        lines.append("")
+        lines.append("> Count-only run: no unit price was known, so calls were counted and "
+                     "capped but cost was not measured. Take the money from the vendor invoice.")
+    else:
+        lines.append(f"| cost | {money(p_usd)} | {money(a_usd)} | {_delta(a_usd, p_usd)} |")
     lines.append("")
     lines.append("## Breakdown")
     lines.append("")
@@ -2342,7 +2448,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     lines.append("|---|---:|---:|---:|---:|")
     for b in actual.get("by_endpoint", []):
         lines.append(f"| `{b['provider']}/{b['endpoint']}` | {count(b['calls'])} | "
-                     f"{money(b['usd'])} | {b['errors']} | {b['avg_latency']:.0f} ms |")
+                     f"{'-' if count_only else money(b['usd'])} | {b['errors']} | "
+                     f"{b['avg_latency']:.0f} ms |")
     lines.append("")
     if actual_doc.get("breached"):
         lines.append("## Breach")
@@ -2425,7 +2532,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     except SystemExit:
         priced = 0
     add("prices recorded", priced > 0, f"{priced} endpoint(s) with a real price",
-        self_cmd("price", "--set", "'provider::endpoint=<USD>'", "--source", "'<url | invoice | user>'"))
+        self_cmd("price", "--set", "'provider::endpoint=<USD>'", "--source", "'<url | invoice | user>'")
+        + "   (or run count-only with a call ceiling the user sets)")
 
     limits = daily_config(paths)
     default_set = bool(limits["default"].get("max_calls") or limits["default"].get("max_usd"))
@@ -2464,13 +2572,14 @@ def cmd_log(args: argparse.Namespace) -> int:
     rows = []
     for e in selected:
         duration = float(e.get("duration_s") or 0.0)
+        tracked = e.get("usd_total") is not None
         rows.append([
             str(e.get("run_id") or "-")[:26],
             str(e.get("started_at") or "-")[:19],
             str(e.get("ended_at") or "-")[:19],
             (f"{duration:.1f}s" if duration < 10 else f"{duration:.0f}s"),
             count(e.get("calls_total")),
-            money(e.get("usd_total")),
+            cost_text(e.get("usd_total"), tracked),
             "BREACH" if e.get("breached") else ("" if e.get("protected") else "unprotected"),
         ])
     print()
@@ -2478,9 +2587,13 @@ def cmd_log(args: argparse.Namespace) -> int:
     table(["run_id", "started", "ended", "dur", "calls", "cost", ""], rows,
           ["l", "l", "l", "r", "r", "r", "l"])
     total_calls = sum(int(e.get("calls_total") or 0) for e in entries)
-    total_usd = sum(float(e.get("usd_total") or 0.0) for e in entries)
+    tracked_entries = [e for e in entries if e.get("usd_total") is not None]
+    total_usd = sum(float(e.get("usd_total") or 0.0) for e in tracked_entries)
+    cost_part = money(total_usd) if tracked_entries else "cost not tracked"
     print()
-    print(f"{len(entries)} run(s) on record: {count(total_calls)} calls, {money(total_usd)}")
+    print(f"{len(entries)} run(s) on record: {count(total_calls)} calls, {cost_part}"
+          + (f" across {len(tracked_entries)} priced run(s)"
+             if 0 < len(tracked_entries) < len(entries) else ""))
     print(f"log file : {paths.api_call_log()}")
     print()
     return EXIT_OK
@@ -2560,10 +2673,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="host=api.x.com path=/v1/foo provider=x endpoint=foo usd=0.12")
     p.set_defaults(func=cmd_price)
 
-    p = sub.add_parser("estimate", help="estimate calls + cost for a plan")
+    p = sub.add_parser("estimate", help="estimate calls + cost for a plan (or calls only)")
     p.add_argument("--plan", required=True)
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--no-write", action="store_true")
+    p.add_argument("--count-only", action="store_true",
+                   help="calls only: the user cannot supply a per-call price. Exits 0 with "
+                        "unpriced endpoints instead of blocking.")
     p.set_defaults(func=cmd_estimate)
 
     p = sub.add_parser("confirm", help="mint an approval for a plan")
@@ -2577,6 +2693,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--by", help="who approved (default: agent)")
     p.add_argument("--budget-usd", type=float, help="tighten the hard ceiling (default: high band)")
     p.add_argument("--budget-calls", type=float, help="tighten the hard call ceiling (default: expected x1.1)")
+    p.add_argument("--count-only", action="store_true",
+                   help="calls-only run: no price is known, so --budget-calls is required and "
+                        "--budget-usd is refused")
     p.add_argument("--ttl-days", type=float, default=7.0)
     p.set_defaults(func=cmd_confirm)
 

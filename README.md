@@ -89,7 +89,9 @@ cannot obtain on its own.
 - **Price catalog with provenance.** Every price carries where it came from: your invoice, a
   vendor page with a date, or a rough built-in average that is clearly labelled as such.
 - **Explicit estimation.** A named multiplier chain with a source on every factor, and
-  low / expected / high bands. Nothing is a single opaque number.
+  low / expected / high bands. Nothing is a single opaque number. When no price can be
+  found, the run continues in **count-only** mode: calls estimated and capped, cost shown
+  as not tracked rather than as zero.
 - **Approval bound to the plan.** Editing the plan or the prices voids the approval.
 - **Two brakes.** A ceiling per run and a per-endpoint daily allowance, both checked before
   the request leaves the process, both shared across runs, both latched once crossed.
@@ -124,8 +126,10 @@ no interceptor can see is metered explicitly by the application.
 
 ## Design principles
 
-1. **Fail closed.** A missing price blocks the run; it is never `$0`. A missing approval
-   raises instead of proceeding. An unprotected run is reported as a failure.
+1. **Fail closed on the money, never on the work.** A missing price is never `$0`: the agent
+   switches to count-only mode, says so, asks you for a call ceiling, and reports calls only.
+   A missing approval raises instead of proceeding. An unprotected run is reported as a
+   failure.
 2. **The estimate is an audit trail.** Every multiplier carries a source; every price carries
    provenance. A rough built-in average is labelled as one.
 3. **Danger before cost.** "This line can run 40,000 times" changes a decision faster than

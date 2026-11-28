@@ -221,6 +221,9 @@ async function poll(){
 
   // banners
   const banners = [];
+  if (d.pricing_mode === "count-only") banners.push(`<div class="banner" style="background:rgba(210,153,34,.08);border-color:rgba(210,153,34,.3);color:#e3b341">
+    <span>&#8226;</span><div><b>Count-only run.</b> No unit price was known, so calls are counted and capped but
+    cost is not tracked. Take the money from the vendor's own invoice.</div></div>`);
   if (d.breach) banners.push(`<div class="banner bad"><span>&#9888;</span><div><b>Budget breach.</b>
     ${esc(d.breach.reason)}<br><span class="mono">tripped ${esc(d.breach.tripped_at)} ·
     ${num(d.breach.attempts)} calls · ${money(d.breach.usd)} spent</span></div></div>`);
@@ -237,7 +240,9 @@ async function poll(){
   const avgLat = (a.by_endpoint || []).reduce((s,x)=>s+x.avg_latency,0) / Math.max(1,(a.by_endpoint||[]).length);
   const kpi = [];
   kpi.push(card("calls", num(calls), p.calls ? `predicted ${num(p.calls)}` : "actual"));
-  kpi.push(card("cost", money(usd), p.usd_expected !== undefined ? `predicted ${money(p.usd_expected)}` : "actual"));
+  kpi.push(card("cost", d.pricing_mode === "count-only" ? "not tracked" : money(usd),
+    d.pricing_mode === "count-only" ? "count-only run" :
+    (p.usd_expected !== undefined ? `predicted ${money(p.usd_expected)}` : "actual")));
   kpi.push(card("errors", num(a.errors || 0), calls ? `${(100*(a.errors||0)/calls).toFixed(1)}% of calls` : "-"));
   kpi.push(card("avg latency", avgLat ? Math.round(avgLat) + " ms" : "-", "across endpoints"));
   document.getElementById("kpis").innerHTML = kpi.join("");
@@ -410,6 +415,8 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
         "generated_at": G.now_iso(),
         "project_id": config.get("project_id"),
         "run_id": run_id,
+        "pricing_mode": (actual_doc.get("pricing_mode")
+                         or approval.get("pricing_mode") or runtime.get("pricing_mode") or "cost"),
         "telemetry_dir": str(local_dir),
         "actual": actual,
         "predicted": approval.get("scope"),

@@ -11,7 +11,7 @@ description: >
   interception, then enforces a mandatory human confirmation gate, a runtime circuit
   breaker, and a local dashboard that opens after every run.
 license: MIT
-version: 1.3.2
+version: 1.4.0
 ---
 
 # API Cost Guardrail
@@ -23,7 +23,7 @@ version: 1.3.2
 | 1 | **Refuse to re-run a paid loop on autopilot** | When the instruction means executing a billable program again — fix and re-run, retry, re-run the batch, "just once more" — the agent stops, loads this skill, and puts the risk and the numbers in front of the user. It never obeys its way into a large bill. |
 | 2 | **Watch every paid API call** | Count the calls, price them, and report the real cost of each run and of each day, per endpoint. |
 | 3 | **Spot dangerous code** | A call inside nested loops, inside a retry wrapper, or inside a helper that is itself called from a loop turns one action into thousands of billed requests. The agent finds those lines and names them. |
-| 4 | **Show the numbers before spending** | Show the estimated call count and cost, wait for a go-ahead, then run under a hard ceiling and a daily allowance. |
+| 4 | **Show the numbers before spending** | Show the estimated call count and cost, wait for a go-ahead, then run under a hard ceiling and a daily allowance. **If no unit price exists, run count-only:** say plainly that only calls are tracked, ask the user for the call ceiling, and never let the run appear to cost $0. |
 | 5 | **Treat every API key as a risk** | Ask, for each key found in the project, whether it is a **test** key or a **production** key. For a production key: warn the user, recommend revoking and rotating it, and suggest using a mock API for development and tests. |
 
 > **The rule:** no agent runs code that can reach a billable API until a human has seen a
@@ -76,7 +76,8 @@ Any code path that calls a paid API (HTTP, LLM SDK, vendor SDK) must be handled 
    user what the repetition costs before anything runs.
 1. Scan the repo for call sites, loops, retries and API keys before running anything.
 2. Price ONE API call (ask the user, or search the vendor's pricing page). Never use a
-   rough built-in average as a budget.
+   rough built-in average as a budget. If no price can be found, say so and run count-only
+   under a call ceiling the user sets — never report such a run as $0.00.
 3. Estimate the call count and cost, show both to the user, wait for an explicit go-ahead.
 4. Run under a hard ceiling and a per-endpoint daily allowance. If either is crossed, the
    run stops at once — no "let it finish", no automatic retry.
@@ -197,7 +198,7 @@ These are not suggestions. Violating any one of them invalidates the run.
 |---|---|---|
 | 0 | **Never repeat a paid run without a new decision.** If the instruction would execute the same billable program a second or nth time, stop and escalate with numbers (§1b). | "I'll just run it once more to check." |
 | 1 | **Discover before you run.** Static-scan the repository for outbound call sites before the first execution. | "I'll just run it and see." |
-| 2 | **A price is never assumed, and it always means one API call.** Every price must be the real charge for **a single call**, with a `source`: the user's number, an invoice line, or a public pricing page. A missing price blocks the run. recost's built-in numbers are rough averages and are never used as a budget figure. | Guessing a price, defaulting to `$0`, citing `recost:builtin` as if it were the vendor's price, or budgeting with a per-record/per-token figure as if it were per-call. |
+| 2 | **A price is never assumed, and it always means one API call.** When a price exists, it must be the real charge for **a single call**, with a `source`: the user's number, an invoice line, or a public pricing page. recost's built-in numbers are rough averages and are never used as a budget figure. **When no price exists, do not invent one — and do not block the work either:** say so, and run count-only under a call ceiling the user sets (Phase 2). | Guessing a price, defaulting to `$0`, citing `recost:builtin` as if it were the vendor's price, budgeting with a per-record figure as if it were per-call, or refusing to run at all when the user simply does not know the price. |
 | 3 | **The estimate is an explicit arithmetic chain.** Every multiplier is named and sourced. | A single opaque "about $200" number. |
 | 4 | **The numbers are shown before every run.** The agent prints the estimated call count and cost, waits for a go-ahead, then mints the approval itself — it never makes the user supply a budget, a cap, or a TTL. | Running without showing the estimate; or asking the user to do arithmetic or pick limits. |
 | 5 | **Every run has a hard ceiling, and every endpoint has a daily one.** Cost and call ceilings are enforced in-process, before the HTTP request leaves the process. Daily allowances are shared across runs and reset at local midnight. | Soft warnings, post-hoc reporting, and "it's under budget" when it is the tenth run today. |
@@ -595,8 +596,37 @@ Rules that make a price usable:
 
 Then verify that `estimate` exits `0` and that no row in its table says `recost:builtin`
 unless the user explicitly accepted that approximation. Never round a price "up to be
-safe" and present it as fact — state the band instead. Never let an unpriced endpoint
-reach `confirm`: `estimate` returns exit code `3` and `confirm` refuses to run.
+safe" and present it as fact — state the band instead.
+
+#### If the user cannot supply a price: count-only mode
+
+A missing price is **not** a reason to stop the work. It is a reason to change what you
+measure. In count-only mode the run still gets an estimate, a hard ceiling, a daily
+allowance, a dashboard and a run-log line — only the money column is gone.
+
+1. **Say it plainly, once:** *"I can't verify a per-call price for `vendor::lookup`, so I
+   can monitor how many calls this run makes, but not what it costs. How many calls may
+   this run make? That number becomes the hard ceiling."*
+2. **Use the user's number.** If they ask you to propose one, propose `estimated calls`
+   plus about 20%, read it back, and get a yes. Do not quietly pick it yourself.
+3. Then:
+
+   ```bash
+   python scripts/guardrail.py estimate --plan <plan>.json --count-only
+   python scripts/guardrail.py confirm  --plan .api-guardrail/plans/<plan>.json \
+       --count-only --budget-calls <N from the user>
+   ```
+
+   `confirm --count-only` **refuses without `--budget-calls`**, and refuses `--budget-usd`:
+   with no price there is no cost ceiling to derive, so the call ceiling is the one limit
+   you are allowed to ask the user for.
+4. **In every report, say "cost not tracked".** A count-only run must never appear as
+   `$0.00` — not in a message, not in the dashboard, not in the run log, not in a summary
+   you write three days later. If the user later supplies a real price, record it and
+   re-estimate; do not retro-fill the old run with a guess.
+
+Everything else is unchanged in count-only mode: the same estimate table (cost column reads
+`-`), the same daily allowance (call caps only), the same call ceiling, the same run log.
 
 ### Phase 2b — Set daily allowances
 
@@ -691,9 +721,10 @@ Then:
 python scripts/guardrail.py estimate --plan .api-guardrail/plans/nightly.json
 ```
 
-The command prints the chain and the per-endpoint table and fails with exit code `3`
-if anything is unpriced. Show the rendered table to the user **verbatim** — do not
-summarise it into a sentence.
+The command prints the chain and the per-endpoint table. It fails with exit code `3` when
+an endpoint has no price and no price source — that is the signal to switch to count-only
+(`--count-only`), where it exits `0` and the cost column reads `-`. Show the rendered table
+to the user **verbatim** — do not summarise it into a sentence.
 
 Expect to iterate on the plan with the user. Each iteration is cheap; each unapproved
 run is not.
@@ -739,6 +770,26 @@ Present this to the user, verbatim (it is what `estimate` prints, plus the ceili
 Proceed? (yes / reduce scope / cancel)
 ```
 
+**The count-only variant of the same table.** When no price exists, the table keeps the
+call rows and drops the money rows — and asks for the ceiling in the same message:
+
+```
+## Paid API run — confirmation (count-only)
+
+| | |
+|---|---|
+| what will run | `python src/run_batch.py` |
+| endpoints | `vendor/lookup` — **no price known** |
+| multiplier chain | payloads 3 × retries 1 = 3 units |
+| **expected calls** | **3** |
+| **cost** | **not tracked** — no per-call price |
+| hard ceiling | **3 calls** — the number you give me |
+| daily cap | vendor::lookup 7 calls (seeded, resets at midnight) |
+| dangerous code (from scan) | `src/client.py:10` — helper called from loop depth 3 |
+
+How many calls may this run make? That number becomes the hard ceiling.
+```
+
 Then stop and wait. **Do not run until the user answers.** On "reduce scope", edit the plan,
 re-run `estimate`, and present the new table — the plan hash changes, so the old approval
 dies automatically. On "cancel", delete the approval.
@@ -752,7 +803,9 @@ Never ask the user to:
 - re-supply a price you already recorded — read it back out of `pricing.json`.
 
 Asking for a **price** the catalog does not contain is different and expected: that is data
-only the user has. Asking for a **limit** is not.
+only the user has. Asking for a **limit** is not — with one exception: in count-only mode
+there is no price from which to derive a call ceiling, so you do ask the user for **that one
+number**, and you use their answer verbatim (Phase 2).
 
 ### Phase 5 — Run, then report
 
@@ -772,7 +825,9 @@ budget into the child environment, executes it, then:
 4. **opens the local dashboard in the browser.**
 
 Report to the user with the actual numbers, not a stack trace. Use
-`guardrail.py report --run-id …` to produce the markdown artifact.
+`guardrail.py report --run-id …` to produce the markdown artifact. A count-only run reports
+**calls only**, says `cost: not tracked`, and tells the user to read the money off the
+vendor invoice — it never prints `$0.00`.
 
 If the child must be launched some other way (a test runner, an IDE, a container),
 export the environment instead and run normally:
@@ -1008,6 +1063,7 @@ start at §1b and say what the repetition costs before you reach step 1.
 | Per-endpoint daily cap reached | `DailyLimitExceeded`, every later call blocked (latched), `breach.json` with `kind: "daily_limit"`, exit 4 |
 | Global daily cap reached | same as above, across all endpoints |
 | Endpoint has no price, `block_unpriced: true` | `UnpricedCall` on the first attempt |
+| Count-only run (`pricing_mode: "count-only"`) | no cost ceiling; unpriced calls are counted against the call ceiling; `actual.json` gets `cost_tracked: false` and the run log writes `usd_total: null` |
 | `GUARDRAIL_ALLOW_UNPRICED=1` | unpriced calls counted as $0 with one loud warning |
 | `GUARDRAIL_DISABLE=1` | fully inert — a deliberate, audited choice only |
 | `on_breach: "exit"` | `os._exit(4)` after writing the snapshot (batch jobs) |
@@ -1061,7 +1117,8 @@ If the telemetry is empty after a run, in this order:
 - [ ] `guardrail.py init` executed; `config.json` has the right `project_id` and `logs_dir`
 - [ ] `guardrail.py scan` executed; config → code map reviewed; every `CRITICAL`/`HIGH`
       call site reported to the user with file:line and reason
-- [ ] every billable endpoint on the run path has a price with a `source`
+- [ ] every billable endpoint on the run path has a price with a `source` — or the run is
+      count-only, with a call ceiling the **user** chose
 - [ ] `estimate` exits `0`, not `3`, and prints no daily-allowance warnings
 - [ ] the plan's `dimensions` each carry a `source`
 - [ ] the user was shown the confirmation table (expected calls, expected cost, ceiling,
@@ -1143,7 +1200,8 @@ keep in mind that none of them is optional because the run "looks small".
    again, stop and show the loop and the money (§1b). Never obey first and explain later.
 3. **Estimate, then wait.** Call count, cost, ceiling and daily cap — shown to the user, then
    an explicit go-ahead. Silence is not approval, a previous approval is not approval, and
-   "looks fine" is not approval.
+   "looks fine" is not approval. Count-only runs replace cost with the call ceiling the user
+   gave you, and say "cost not tracked" everywhere afterwards.
 4. **Run once, under the ceiling.** The program refuses to start without an approval, and the
    request that would cross this run's ceiling or today's allowance is refused before it is
    sent.
@@ -1205,7 +1263,8 @@ Any code path that calls a paid API (HTTP, LLM SDK, vendor SDK) must be handled 
    user what the repetition costs before anything runs.
 1. Scan the repo for call sites, loops, retries and API keys before running anything.
 2. Price ONE API call (ask the user, or search the vendor's pricing page). Never use a
-   rough built-in average as a budget.
+   rough built-in average as a budget. If no price can be found, say so and run count-only
+   under a call ceiling the user sets — never report such a run as $0.00.
 3. Estimate the call count and cost, show both to the user, wait for an explicit go-ahead.
 4. Run under a hard ceiling and a per-endpoint daily allowance. If either is crossed, the
    run stops at once — no "let it finish", no automatic retry.
