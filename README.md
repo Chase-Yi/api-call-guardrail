@@ -71,8 +71,10 @@ python skills/api-call-guardrail/scripts/dashboard_template.py --root .
 
 It binds to `127.0.0.1:8787`, reads the project record and the selected day's ledger, and
 displays daily totals by API type. It uses only the Python standard library and sends nothing
-off the machine. The EPAM dark/cyan liquid-glass template can be adapted for a project, but
-the daily aggregation, local-only binding, and registry fields should remain.
+off the machine. If no API type has a price, the cost card and price/cost columns are hidden;
+calls remain visible. A supplied price is shown in the user's own unit (`CNY`, `USD`, etc.).
+The EPAM dark/cyan liquid-glass template can be adapted for a project, but the daily
+aggregation, local-only binding, and registry fields should remain.
 
 ## Core guarantees
 

@@ -216,6 +216,7 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
     ))
     total_calls = sum(item["calls"] for item in rows)
     active = [item for item in rows if item["calls"] > 0]
+    has_price = any(item["priced"] for item in rows)
     units = {item["price_unit"] for item in active if item["priced"]}
     if not active:
         cost_note = "no calls recorded for this day"
@@ -239,6 +240,7 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
         "cost_complete": cost_complete,
         "cost_note": cost_note,
         "total_unit": total_unit,
+        "has_price": has_price,
         "policy": registry["policy"],
     }
 
@@ -397,6 +399,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pill.unknown{background:rgba(255,255,255,.06);color:var(--fg2);border:1px solid var(--glass-line)}
   .env{color:var(--fg2);font-size:11px}.env.production{color:#ff9aaa}.env.test{color:var(--accent3)}
   .empty{color:var(--fg3);text-align:center;padding:34px 10px;font-size:13px}
+  .no-price .price-only{display:none}
   .banner{border-radius:12px;padding:11px 14px;margin-bottom:18px;font-size:12.5px;
           border:1px solid rgba(255,176,32,.3);background:rgba(255,176,32,.08);color:#f5d58a;
           -webkit-backdrop-filter:blur(14px) saturate(150%);backdrop-filter:blur(14px) saturate(150%)}
@@ -438,7 +441,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <div id="banner"></div>
 <div class="grid">
   <div class="card"><div class="k" id="callsLabel">calls · selected day</div><div class="v" id="calls">—</div><div class="m" id="callsNote">actual attempts in the daily ledger</div></div>
-  <div class="card"><div class="k" id="costLabel">estimated cost · selected day</div><div class="v" id="cost">—</div><div class="m" id="costNote">only when every active type has a price</div></div>
+  <div class="card price-only" id="costCard"><div class="k" id="costLabel">estimated cost · selected day</div><div class="v" id="cost">—</div><div class="m" id="costNote">only when every active type has a price</div></div>
   <div class="card"><div class="k">API types in view</div><div class="v" id="types">—</div><div class="m">registered types plus any ledger type</div></div>
   <div class="card"><div class="k">dashboard</div><div class="v" id="clock">—</div><div class="m">127.0.0.1 only · no external requests</div></div>
 </div>
@@ -446,7 +449,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <h2>Daily API call totals</h2>
   <div class="tablewrap">
     <table>
-      <thead><tr><th>API type</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th>unit price</th><th class="num" id="costHead">estimated cost · selected day</th><th>core call logic</th></tr></thead>
+      <thead><tr><th>API type</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th class="price-only">unit price</th><th class="num price-only" id="costHead">estimated cost · selected day</th><th>core call logic</th></tr></thead>
       <tbody id="rows"><tr><td colspan="7" class="empty">waiting for the first record…</td></tr></tbody>
     </table>
   </div>
@@ -469,6 +472,8 @@ function riskClass(risk){const r=String(risk||"UNKNOWN").toLowerCase();return ["
 function envClass(env){const e=String(env||"").toLowerCase();return e==="production"?"production":e==="test"?"test":"";}
 function render(d){
   const suffix = d.day === localDay() ? "today" : d.day;
+  const hasPrice = Boolean(d.has_price);
+  document.body.classList.toggle("no-price", !hasPrice);
   document.getElementById("callsLabel").textContent = `calls · ${suffix}`;
   document.getElementById("costLabel").textContent = `estimated cost · ${suffix}`;
   document.getElementById("callsHead").textContent = `calls · ${suffix}`;
@@ -486,14 +491,15 @@ function render(d){
   if(!d.ledger_present) banners.push("No ledger for this day yet. Instrumented calls will create it.");
   document.getElementById("banner").innerHTML = banners.length ? `<div class="banner">${banners.map(esc).join("<br>")}</div>` : "";
   const body=document.getElementById("rows");
-  if(!d.rows.length){body.innerHTML='<tr><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
+  const colspan = hasPrice ? 7 : 5;
+  if(!d.rows.length){body.innerHTML=`<tr><td colspan="${colspan}" class="empty">No registered API types or records for this day.</td></tr>`;return;}
   body.innerHTML=d.rows.map(r=>`<tr>
     <td class="mono">${esc(r.type)}</td>
     <td><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env">${esc(r.risk_reason)}</div>`:""}</td>
     <td>${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
     <td class="num">${num(r.calls)}</td>
-    <td class="price">${r.priced?`${esc(r.price_unit)} ${amount(r.price_amount)} / ${esc(r.price_per)}`:"—"}</td>
-    <td class="num cost">${r.cost===null?"—":money(r.cost,r.price_unit)}</td>
+    <td class="price price-only">${r.priced?`${esc(r.price_unit)} ${amount(r.price_amount)} / ${esc(r.price_per)}`:""}</td>
+    <td class="num cost price-only">${r.cost===null?"":money(r.cost,r.price_unit)}</td>
     <td class="mono">${esc(r.core_logic||"—")}</td>
   </tr>`).join("");
 }
@@ -529,7 +535,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.3"
+    server_version = "api-call-guardrail/2.3.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

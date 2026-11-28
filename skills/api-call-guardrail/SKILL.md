@@ -540,8 +540,10 @@ After it finishes, read the dashboard state and report the **daily cumulative** 
 | `vendor::order_detail` | HIGH | 1,498 | `0.12 CNY / call` | `179.76 CNY` |
 
 State the date and make clear that these are **daily totals**, not totals for one run. If a
-price is missing, leave the cost blank/`-`; never show `$0`. Give the dashboard URL and say
-that it remains available for today's later executions.
+price is missing, leave the cost blank/`-`; never show `$0`. The dashboard hides the cost card
+and price/cost columns when no type has a price, showing call counts only; a supplied price is
+displayed in the user's own unit (`CNY`, `USD`, etc.). Give the dashboard URL and say that it
+remains available for today's later executions.
 
 ### 8.1 Close-out: refresh the long-term memory document — mandatory
 

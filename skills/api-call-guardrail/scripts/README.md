@@ -31,7 +31,9 @@ python scripts/dashboard_template.py --root . --port 8787
 The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the
 selected day's ledger, and keeps the EPAM dark/cyan liquid-glass presentation.
 Use `--no-open` when the coding agent will give the URL to the user instead of
-launching a browser.
+launching a browser. If no API type has a price, the cost card and price/cost
+columns are hidden; calls remain visible. Prices use the user's supplied unit
+(`CNY`, `USD`, etc.) without conversion.
 
 ## Python counter
 
