@@ -144,9 +144,10 @@ no interceptor can see is metered explicitly by the application.
 7. **Evidence, not vibes.** A run ends with per-endpoint calls and cost, not "it passed".
 8. **Credentials come first.** A production key inside a development loop is how a test run
    becomes an invoice — and how a secret becomes public.
-9. **Ask before you configure.** The only change this skill makes outside the task is a rule
-   block in your own instruction file, and it is offered, not imposed: the agent asks, shows
-   the text, appends it, and says which file it touched. See `SECURITY.md`.
+9. **Nothing is configured behind your back.** The skill writes only inside your project
+   (`.api-guardrail/`, `logs/paid_api_runs/`). It will not touch `AGENTS.md`, `CLAUDE.md`,
+   `copilot-instructions.md`, Cursor rules, memory entries or startup hooks — the snippet in
+   `assets/` is there for **you** to paste. See `SECURITY.md`.
 
 ## What's inside
 
@@ -186,10 +187,9 @@ Cursor — and it does the whole installation itself:
 > `<skills-dir>/api-cost-guardrail/SKILL.md`, with `references/`, `scripts/` and `assets/` next
 > to it.
 >
-> Then read that `SKILL.md` from top to bottom, follow its "Start here" reading order, and offer
-> to record its "remember this" block in this repository's instruction file — ask me first, and
-> append only that block. Finish by running its `check` command against this repository and
-> tell me which checks fail.
+> Then read that `SKILL.md` from top to bottom and run its `check` command against this
+> repository. Report which checks fail, and do not modify any instruction file, memory entry,
+> or agent configuration — if you think one should change, tell me and let me decide.
 
 Keep the folder intact. The scripts load `assets/` from the directory above themselves, so a
 `SKILL.md` copied on its own is not an installation — the agent will notice and say so.
@@ -217,15 +217,16 @@ for that route.
 | Codex, Cursor, and other agents that read `AGENTS.md` | `~/.agents/skills/` |
 
 For an agent that reads `AGENTS.md` but has no skills directory, point it at `SKILL.md` and
-paste `assets/agents-snippet.md` into `AGENTS.md`.
-
-However it is installed, the agent will *offer* to record the monitoring duty in your
-repository's instruction file (`AGENTS.md`, `CLAUDE.md`, `copilot-instructions.md`). It asks
-first, appends one block, and touches nothing else — you can decline, and you can remove it.
+paste `assets/agents-snippet.md` into `AGENTS.md` yourself — the skill forbids an agent from
+writing that file, so it will show you the text and stop there.
 
 ## What it does not do
 
-It does not stop a determined developer, it does not price asynchronous billing (per-record
+The skill never writes your agent configuration. No `AGENTS.md`, no `CLAUDE.md`, no
+`copilot-instructions.md`, no Cursor rules, no memory entry, no `sitecustomize.py` or startup
+hook — not on its own, and not after asking. Persistence is your edit, not the agent's.
+
+It also does not stop a determined developer, it does not price asynchronous billing (per-record
 storage, or output tokens beyond the p90 you assumed), and it cannot see traffic that bypasses
 all four patched HTTP symbols unless the application meters it explicitly. The static scan is
 heuristic: it finds the shapes that matter, not every possible one. Non-Python stacks get the

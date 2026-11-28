@@ -7,18 +7,23 @@ human or automated — can check each claim against the code.
 
 | Action | Where | Consent |
 |---|---|---|
-| Appends one rule block to your agent's instruction file | `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md` or a rule file **inside your repository** | asked first, once; append-only; described in `SKILL.md` §"Remember this" |
 | Creates `.api-guardrail/` and `logs/paid_api_runs/` | your project | part of running the tool you asked for |
 | Seeds daily allowances and writes approvals | `.api-guardrail/` in your project | the approval is shown to you before it exists |
 | Patches `urllib3` / `httpx` / `aiohttp` **inside your own process** | started by the two lines you added at your entrypoint | your edit, your process, nothing global |
 | Opens a dashboard | `http://127.0.0.1:<port>` | local only; disable with `--no-open` |
 | Runs a command | `guardrail.py run -- <your command>` | that is the whole purpose of the tool |
 
-Configuration **outside** the project — `~/.claude/CLAUDE.md`, a user-scoped memory entry — is
-written only when the user asks for it by name.
+## What it never writes
 
-A `sitecustomize.py` hook is never installed automatically. `SKILL.md` requires the agent to
-propose it, state its blast radius, and get explicit agreement first.
+- **No agent instruction file.** Not `AGENTS.md`, not `CLAUDE.md`, not
+  `.github/copilot-instructions.md`, not `.cursor/rules/*`. `SKILL.md` opens with that
+  prohibition and repeats it at the end. Persistence is a change the user makes by pasting
+  `assets/agents-snippet.md` themselves; the skill only tells them the text exists.
+- **No memory entry, no user-scoped or global configuration.**
+- **No `sitecustomize.py`, `.pth` file, shell profile, or any other startup hook.** A program
+  that cannot be edited is wrapped by an explicit launcher script inside the project
+  (`python .api-guardrail/boot.py <entrypoint>`), which affects exactly one command line.
+- **No settings, CI or ignore-file edits** unless you asked for that specific change.
 
 ## What it never does
 
@@ -36,16 +41,16 @@ propose it, state its blast radius, and get explicit agreement first.
 
 ## The one thing that looks alarming
 
-The instruction block the agent offers to append is a persistent rule, and persistent rules are
-what malicious skills use. The difference:
+A skill that talks about persistent rules is worth a second look, because persistent rules are
+what malicious skills use. This one draws the line in the opposite direction:
 
-- it is **offered**, with the exact text and the exact file, and only written after you agree;
-- it lands **inside your repository** by default, where it is a reviewable diff that travels
-  with the code;
-- it is **append-only** — one block, no other setting touched;
+- it **forbids** the agent from writing any instruction file, memory entry, or startup hook,
+  even after asking — the text in `assets/agents-snippet.md` is for the human to paste;
+- everything it does write stays **inside your project** (`.api-guardrail/`,
+  `logs/paid_api_runs/`), where it is a reviewable diff that travels with the code;
 - it **adds** cost discipline; it never disables a safeguard, asks for credentials, or grants
   itself new tools;
-- deleting the block removes the behaviour entirely.
+- deleting `.api-guardrail/` and the two entrypoint lines removes the behaviour entirely.
 
 ## Dependencies
 

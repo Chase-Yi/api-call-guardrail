@@ -65,7 +65,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +107,8 @@ def _now_iso() -> str:
 def _read_json(path: Path, default: Any = None) -> Any:
     try:
         import json
-        with path.open("r", encoding="utf-8") as fh:
+        # utf-8-sig: a BOM (Notepad, PowerShell) must not hide the whole config.
+        with path.open("r", encoding="utf-8-sig") as fh:
             return json.load(fh)
     except Exception:
         return default
@@ -332,7 +333,7 @@ class DailyLedger:
         try:
             if not path.exists():
                 return self
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
                 for line in fh:
                     line = line.strip()
                     if not line:
@@ -648,7 +649,7 @@ class BudgetGuard:
             "tripped_at": _now_iso(),
             "reason": reason,
             "attempts": self.attempts,
-            "usd": round(self.usd, 6),
+            "usd": None if self.pricing_mode == "count-only" else round(self.usd, 6),
             "max_usd": self.max_usd,
             "max_calls": self.max_calls,
             "by_endpoint": self.by_key,
@@ -977,6 +978,15 @@ def start(
             or budget.get("on_breach") or config.get("budget", {}).get("on_breach", "raise")
         resolved_pricing_mode = (os.environ.get("GUARDRAIL_PRICING_MODE")
                                  or (approval or {}).get("pricing_mode") or "cost")
+        # In count-only mode no prices exist by definition. Blocking every unpriced call
+        # would make the mode unusable when the program is started directly instead of
+        # through `guardrail.py run` (which sets GUARDRAIL_ALLOW_UNPRICED). The call
+        # ceiling is still enforced, so nothing is left unbounded.
+        resolved_block_unpriced = (not _bool_env("GUARDRAIL_ALLOW_UNPRICED")
+                                   if block_unpriced is None else block_unpriced)
+        if str(resolved_pricing_mode) == "count-only" \
+                and not _bool_env("GUARDRAIL_BLOCK_UNPRICED"):
+            resolved_block_unpriced = False
 
         daily_raw = config.get("daily_limits") or {}
         daily_enabled = True
@@ -996,8 +1006,7 @@ def start(
             max_usd=resolved_max_usd,
             max_calls=resolved_max_calls,
             on_breach=str(resolved_on_breach),
-            block_unpriced=(not _bool_env("GUARDRAIL_ALLOW_UNPRICED")
-                            if block_unpriced is None else block_unpriced),
+            block_unpriced=resolved_block_unpriced,
             exclude_hosts=list(config.get("exclude_hosts", ["localhost", "127.0.0.1"])),
             exclude_patterns=list(config.get("exclude_patterns", [])),
             daily=daily_ledger,

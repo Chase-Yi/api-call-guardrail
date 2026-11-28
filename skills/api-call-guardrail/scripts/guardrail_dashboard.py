@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -217,7 +218,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <div class="two">
   <div class="panel">
-    <h2>Cost by endpoint</h2>
+    <h2 id="epTitle">Cost by endpoint</h2>
     <div class="tablewrap">
       <table>
         <thead><tr>
@@ -296,14 +297,25 @@ async function poll(){
   document.getElementById("liveness").style.background = "var(--ok)";
   document.getElementById("mode").textContent = "live";
 
+  if (d.error) {
+    // A broken artifact must be visible, not a blank page with no explanation.
+    document.getElementById("subline").textContent = "read error";
+    document.getElementById("banners").innerHTML = `<div class="banner bad"><span>&#9888;</span><div>
+      <b>Could not read this run's artifacts.</b><br><span class="mono">${esc(d.error)}</span></div></div>`;
+    return;
+  }
+
   const a = d.actual || {};
   const p = d.predicted || {};
   const b = d.budget || {};
+  const timeline = d.timeline || [];
   const countOnly = d.pricing_mode === "count-only";
   document.body.classList.toggle("count-only", countOnly);
+  document.getElementById("epTitle").textContent =
+    countOnly ? "Calls by endpoint" : "Cost by endpoint";
   const start = a.started_at || d.generated_at || "";
   document.getElementById("subline").textContent =
-    `project ${d.project_id || "(default)"} · run ${currentRun || "all"} · ${d.timeline.length} windows` +
+    `project ${d.project_id || "(default)"} · run ${currentRun || "all"} · ${timeline.length} windows` +
     (start ? " · since " + start.replace("T"," ").replace("Z","") : "");
 
   // banners
@@ -334,8 +346,8 @@ async function poll(){
   document.getElementById("kpis").innerHTML = kpi.join("");
 
   // table
-  const rows = (a.by_endpoint || []).slice().sort((x,y)=> y.usd - x.usd || y.calls - x.calls);
-  const peakUsd = Math.max(1e-9, ...rows.map(r=>r.usd));
+  const rows = (a.by_endpoint || []).slice().sort((x,y)=> (y.usd||0) - (x.usd||0) || y.calls - x.calls);
+  const peakUsd = Math.max(1e-9, ...rows.map(r=>r.usd||0));
   document.getElementById("rows").innerHTML = rows.length ? rows.map(r => {
     const share = usd > 0 ? (100*r.usd/usd) : 0;
     const w = Math.max(2, 100*r.usd/peakUsd);
@@ -370,7 +382,7 @@ async function poll(){
       <i style="width:${maxCalls ? Math.min(100,100*calls/maxCalls) : 0}%"></i></div>`;
 
   // sparkline
-  const tl = d.timeline.slice(-60);
+  const tl = timeline.slice(-60);
   const peak = Math.max(1, ...tl.map(t=>t.calls));
   document.getElementById("spark").innerHTML = tl.length
     ? tl.map(t=>`<i style="height:${Math.max(3, 100*t.calls/peak)}%"
@@ -443,6 +455,15 @@ def _bind_server(paths: G.Paths, run_id: Optional[str],
     raise last if last is not None else OSError("no free port on 127.0.0.1")
 
 
+SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+
+
+def _clean_run_id(value: Optional[str]) -> Optional[str]:
+    """Only a run id that looks like one is allowed near a filesystem path."""
+    text = (value or "").strip()
+    return text if SAFE_RUN_ID.match(text) else None
+
+
 def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
     config = G.read_json(paths.config, {}) or {}
     project_id = config.get("project_id") or None
@@ -466,6 +487,9 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
     breach = G.read_json(run_dir / "breach.json", {}) if run_dir else {}
     runtime = G.read_json(run_dir / "runtime.json", {}) or {} if run_dir else {}
     actual_doc = G.read_json(run_dir / "actual.json", {}) or {} if run_dir else {}
+    pricing_mode = (actual_doc.get("pricing_mode")
+                    or approval.get("pricing_mode") or runtime.get("pricing_mode") or "cost")
+    count_only = pricing_mode == "count-only"
 
     # A program that meters calls itself (guardrail.track) leaves no recost windows behind,
     # but guardrail_runtime.stop() still writes runtime.json. Fall back to it, exactly like
@@ -478,7 +502,7 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
                 "endpoint": bucket.get("endpoint"),
                 "calls": bucket.get("attempts", 0),
                 "errors": 0,
-                "usd": bucket.get("usd", 0.0),
+                "usd": None if count_only else bucket.get("usd", 0.0),
                 "share": 0.0,
                 "p95_max": 0.0,
                 "avg_latency": 0.0,
@@ -487,13 +511,28 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
         actual = {
             "calls": int(runtime.get("attempts", 0) or 0),
             "errors": 0,
-            "usd": float(runtime.get("usd") or 0.0),
+            "usd": None if count_only else float(runtime.get("usd") or 0.0),
             "started_at": runtime.get("started_at"),
             "ended_at": runtime.get("generated_at"),
-            "by_endpoint": sorted(buckets, key=lambda x: -x["usd"]),
+            "by_endpoint": sorted(buckets, key=lambda x: (-(x.get("usd") or 0.0), -x["calls"])),
             "timeline": [],
             "telemetry_source": "runtime-guard",
         }
+
+    if count_only:
+        # No cost was measured for this run: a 0.0 total would read as "free" to anything
+        # that consumes /api/state directly.
+        actual["usd"] = None
+
+    # Last resort for a finished run: the reconciled record `guardrail.py run` wrote. Without
+    # this the panel says "no telemetry" for a run that plainly has numbers, whenever recost is
+    # not installed or its local telemetry directory has moved.
+    if not actual.get("calls") and (actual_doc.get("actual") or {}).get("calls"):
+        recorded = dict(actual_doc["actual"])
+        recorded.setdefault("timeline", [])
+        actual = recorded
+        if count_only:
+            actual["usd"] = None
 
     unpriced_calls = 0
     if runtime:
@@ -539,8 +578,7 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
         "root": str(paths.root),
         "project_id": config.get("project_id"),
         "run_id": run_id,
-        "pricing_mode": (actual_doc.get("pricing_mode")
-                         or approval.get("pricing_mode") or runtime.get("pricing_mode") or "cost"),
+        "pricing_mode": pricing_mode,
         "telemetry_dir": str(local_dir),
         "actual": actual,
         "predicted": approval.get("scope"),
@@ -578,12 +616,15 @@ def _runs_payload(paths: G.Paths) -> Dict[str, Any]:
         for run_dir in sorted([p for p in root.iterdir() if p.is_dir()], reverse=True)[:80]:
             actual = G.read_json(run_dir / "actual.json", {}) or {}
             approval = G.read_json(run_dir / "approval.json", {}) or {}
+            mode = actual.get("pricing_mode") or approval.get("pricing_mode") or "cost"
             runs.append({
                 "run_id": run_dir.name,
                 "started_at": (G.read_json(run_dir / "manifest.json", {}) or {}).get("started_at"),
                 "breached": bool(actual.get("breached")),
+                "pricing_mode": mode,
                 "calls": (actual.get("actual") or {}).get("calls"),
-                "usd": (actual.get("actual") or {}).get("usd"),
+                "usd": (None if mode == "count-only"
+                        else (actual.get("actual") or {}).get("usd")),
                 "predicted_calls": (approval.get("scope") or {}).get("calls"),
             })
     return {"runs": runs}
@@ -608,6 +649,17 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
                 # The browser navigated away or reloaded mid-response: nothing to report.
                 pass
 
+        def _cross_origin(self) -> bool:
+            """A page on some other site must not be able to poke this panel."""
+            origin = self.headers.get("Origin") or ""
+            if not origin:
+                return False
+            try:
+                host = (urlparse(origin).hostname or "").lower()
+            except ValueError:
+                return True
+            return host not in {"127.0.0.1", "localhost", "::1"}
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
@@ -623,13 +675,15 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
             setattr(self.server, "grace_until", None)
 
             if parsed.path in ("/", "/index.html"):
-                cfg = json.dumps({"run_id": default_run or ""})
+                # `</script>` inside a run id would end the inline config early.
+                cfg = json.dumps({"run_id": default_run or ""}).replace("<", "\\u003c")
                 html = INDEX_HTML.replace("__CFG__", cfg)
                 self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
                 return
 
             if parsed.path == "/api/state":
-                run_id = (query.get("run", [""])[0] or default_run or "").strip() or None
+                requested = _clean_run_id(query.get("run", [""])[0]) or _clean_run_id(default_run)
+                run_id = requested
                 try:
                     payload = _state_payload(paths, run_id)
                 except Exception as exc:  # never let the UI die on a bad artifact
@@ -649,6 +703,9 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
 
         def do_POST(self) -> None:  # noqa: N802
             # navigator.sendBeacon() always posts; treat it exactly like the GET form.
+            if self._cross_origin():
+                self._send(403, b'{"error":"cross-origin"}', "application/json")
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/api/bye":
                 setattr(self.server, "grace_until", time.time() + BYE_GRACE)

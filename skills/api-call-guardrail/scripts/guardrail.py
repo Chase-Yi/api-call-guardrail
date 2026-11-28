@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -332,7 +332,9 @@ def read_json(path: Path, default: Any = None, strict: bool = False) -> Any:
     because a broken plan is a user error worth stopping for.
     """
     try:
-        with path.open("r", encoding="utf-8") as fh:
+        # utf-8-sig: Notepad and PowerShell write a BOM on Windows, and a BOM would
+        # otherwise discard the whole file (plan, approval, pricing, runtime.json).
+        with path.open("r", encoding="utf-8-sig") as fh:
             return json.load(fh)
     except FileNotFoundError:
         return default
@@ -403,11 +405,14 @@ def rule(title: str = "", width: int = 78) -> None:
 def table(headers: List[str], rows: List[List[str]], aligns: Optional[List[str]] = None) -> None:
     if not rows:
         return
-    aligns = list(aligns or [])
-    aligns += ["l"] * (len(headers) - len(aligns))
+    # Widths follow the widest row, not the header count: a caller that builds a row with
+    # one extra cell must not crash the report it is printing.
+    cols = max([len(headers)] + [len(row) for row in rows])
+    headers = list(headers) + [""] * (cols - len(headers))
+    aligns = (list(aligns or []) + ["l"] * cols)[:cols]
     widths = [len(h) for h in headers]
     for row in rows:
-        for i, cell in enumerate(row):
+        for i, cell in enumerate(row[:cols]):
             widths[i] = max(widths[i], len(cell))
     fmt = "  ".join(
         ("{:<%d}" if a == "l" else "{:>%d}") % widths[i] for i, a in enumerate(aligns)
@@ -416,7 +421,8 @@ def table(headers: List[str], rows: List[List[str]], aligns: Optional[List[str]]
     print(header_line)
     print("  ".join("-" * w for w in widths))
     for row in rows:
-        print(fmt.format(*row))
+        cells = list(row[:cols]) + [""] * (cols - len(row))
+        print(fmt.format(*cells).rstrip())
 
 
 def _whole(value: Any) -> Any:
@@ -568,7 +574,7 @@ def read_api_call_log(paths: Paths) -> List[Dict[str, Any]]:
         write_api_call_log(paths)
     entries: List[Dict[str, Any]] = []
     if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -1176,7 +1182,12 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
                       "source": d.get("source", "")})
 
     if "units" in plan and not dims:
-        units = float(plan["units"])
+        try:
+            units = float(plan["units"])
+        except (TypeError, ValueError):
+            die(f"plan.units is not a number: {plan['units']!r}", EXIT_USAGE)
+        if units < 0:
+            die("plan.units is negative", EXIT_USAGE)
         chain.append({"name": "units", "count": units, "source": plan.get("units_source", "plan.units")})
 
     endpoints_out: List[Dict[str, Any]] = []
@@ -1187,7 +1198,13 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
     for e in plan.get("endpoints", []) or []:
         provider = e.get("provider", "unknown")
         endpoint = e.get("endpoint", "unknown")
-        per_unit = float(e.get("calls_per_unit", 1) or 1)
+        try:
+            per_unit = float(e.get("calls_per_unit", 1) or 1)
+        except (TypeError, ValueError):
+            die(f"endpoint {provider}::{endpoint} has a non-numeric calls_per_unit "
+                f"({e.get('calls_per_unit')!r})", EXIT_USAGE)
+        if per_unit < 0:
+            die(f"endpoint {provider}::{endpoint} has a negative calls_per_unit", EXIT_USAGE)
         calls = units * per_unit
         price = e.get("usd_per_call")
         source = "plan"
@@ -1199,7 +1216,13 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
             unpriced.append({"provider": provider, "endpoint": endpoint})
             usd = None
         else:
-            price = float(price)
+            try:
+                price = float(price)
+            except (TypeError, ValueError):
+                die(f"endpoint {provider}::{endpoint} has a non-numeric usd_per_call "
+                    f"({price!r})", EXIT_USAGE)
+            if price < 0:
+                die(f"endpoint {provider}::{endpoint} has a negative usd_per_call", EXIT_USAGE)
             usd = calls * price
 
         total_calls += calls
@@ -1406,7 +1429,7 @@ def iter_windows(local_dir: Path, project_id: Optional[str] = None) -> Iterable[
     pattern = f"{project_id}.jsonl" if project_id else "*.jsonl"
     for path in sorted(local_dir.glob(pattern)):
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
                 for line in fh:
                     line = line.strip()
                     if not line:
@@ -1520,7 +1543,7 @@ def read_daily_usage(paths: Paths, day: Optional[str] = None) -> Dict[str, Any]:
 
     if path.exists():
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
                 for line in fh:
                     line = line.strip()
                     if not line:
@@ -2006,6 +2029,8 @@ def cmd_price(args: argparse.Namespace) -> int:
             value = float(raw)
         except ValueError:
             die(f"--set value is not a number: {raw!r}", EXIT_USAGE)
+        if value < 0:
+            die(f"--set value is negative: {raw!r} -- a price cannot be below zero", EXIT_USAGE)
         doc = read_json(paths.pricing, {}) or {}
         doc.setdefault("overrides", {})[key] = {
             "usd_per_call": value,
@@ -2179,6 +2204,9 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         if args.budget_usd is not None:
             die("--budget-usd has no meaning in count-only mode (no prices are known). "
                 "Drop it, or price the endpoints and confirm in cost mode.", EXIT_USAGE)
+        if float(args.budget_calls) <= 0:
+            die("--budget-calls must be a positive number of calls; a ceiling of 0 would "
+                "block the very first request.", EXIT_USAGE)
     elif est["unpriced"]:
         render_estimate(plan, est)
         print("Refusing to confirm in cost mode: the estimate contains unpriced endpoints.\n"
@@ -2423,7 +2451,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "usd": float(runtime_doc.get("usd", 0.0) or 0.0),
             "started_at": runtime_doc.get("started_at"),
             "ended_at": runtime_doc.get("generated_at"),
-            "by_endpoint": sorted(by_endpoint, key=lambda x: -x["usd"]),
+            "by_endpoint": sorted(by_endpoint, key=lambda x: (-(x.get("usd") or 0.0), -x["calls"])),
             "timeline": [],
         }
         telemetry_source = "runtime-guard"
@@ -2755,13 +2783,17 @@ def cmd_status(args: argparse.Namespace) -> int:
         manifest = read_json(run_dir / "manifest.json", {}) or {}
         predicted = approval.get("scope", {}) or {}
         actuals = actual.get("actual", {}) or {}
+        # A count-only run has no price, so its cost columns must read "not tracked" --
+        # never "?" for the prediction and "$0.00" for the actual.
+        mode = actual.get("pricing_mode") or approval.get("pricing_mode") or MODE_COST
+        tracked = mode != MODE_COUNT_ONLY
         rows.append([
             run_dir.name,
             (manifest.get("started_at") or predicted.get("started_at") or "-")[:19],
             count(predicted.get("calls")),
             count(actuals.get("calls")) if actual else "-",
-            money(predicted.get("usd_expected")),
-            money(actuals.get("usd")) if actual else "-",
+            cost_text(predicted.get("usd_expected"), tracked),
+            cost_text(actuals.get("usd"), tracked) if actual else "-",
             str(actual.get("child_exit_code", "-")),
             "BREACH" if actual.get("breached") else "",
         ])
@@ -2903,6 +2935,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--no-open", action="store_true", help="do not open the local dashboard")
     p.set_defaults(func=cmd_log)
+
+    # `--root` on the parent parser only parses before the subcommand, which makes
+    # `guardrail.py scan --root .` fail even though `guardrail.py --root . scan` works.
+    # Accept it on every subcommand as well (SUPPRESS keeps the parent value otherwise).
+    for _name, _sub in sub.choices.items():
+        _sub.add_argument("--root", default=argparse.SUPPRESS, metavar="DIR",
+                          help="repository root (same as the global --root)")
 
     return parser
 

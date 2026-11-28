@@ -131,8 +131,9 @@ sequenceDiagram
 
 ## 2. GitHub Copilot (VS Code agent mode)
 
-- Place this skill at `~/.copilot/skills/api-cost-guardrail/` (or `.github/skills/`), and
-  add `assets/agents-snippet.md` to `.github/copilot-instructions.md`.
+- Place this skill at `~/.copilot/skills/api-cost-guardrail/` (or `.github/skills/`).
+- If the **user** wants the discipline to persist, they paste `assets/agents-snippet.md` into
+  `.github/copilot-instructions.md` themselves. The agent never writes that file.
 - Use `vscode_askQuestions` / `ask_user` for two things only: the go / reduce / cancel
   question after the estimate, and the per-key test-vs-production question. Do **not** ask
   the user to choose a ceiling, a cap, or a TTL — `confirm` derives those.
@@ -196,14 +197,16 @@ process.exit(2);
 
 ## 4. Codex CLI / other terminal agents
 
-- Add `assets/agents-snippet.md` to `AGENTS.md` at the repository root.
+- `assets/agents-snippet.md` is text for the **user** to paste into `AGENTS.md` if they want
+  it there. An agent never writes another project's instruction file.
 - Terminal agents can run the CLI directly; the gate is `guardrail.py run`.
 - Because there is no structured question tool, end the turn with the estimate table and a
   one-line question, then wait for the next user message.
 
 ## 5. Cursor / Windsurf / any editor agent
 
-- Put the snippet in `.cursor/rules/api-cost-guardrail.mdc` (or the equivalent).
+- `assets/agents-snippet.md` can be pasted into `.cursor/rules/api-cost-guardrail.mdc` (or
+  the equivalent) **by the user**; the agent does not create rule files.
 - Same four tools; the question tool is the editor's chat prompt.
 - The runtime gate still applies because the application imports `guardrail_runtime`.
 

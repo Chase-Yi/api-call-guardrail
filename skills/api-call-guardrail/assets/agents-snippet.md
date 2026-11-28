@@ -1,5 +1,9 @@
 # Paid API cost guardrail (paste into AGENTS.md / copilot-instructions.md)
 
+> **For humans, not for agents.** This file is reference text: copy it into your own
+> instruction file if you want the discipline to survive across sessions. An agent must not
+> write it for you, and `SKILL.md` forbids it from trying.
+
 > This repository can spend real money. Read this before running anything.
 
 ## If the request means "run it again"
