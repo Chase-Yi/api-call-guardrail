@@ -117,10 +117,13 @@ def load_registry(root: Path) -> Dict[str, Any]:
                         "unit": " ".join(unit.split())[:40],
                         "per": str(price_raw.get("per") or "call")[:40],
                     }
+            risk = str(item.get("risk") or "UNKNOWN").strip().upper()
+            if risk not in RISK_ORDER:
+                risk = "UNKNOWN"
             api_map[api_type] = {
                 "type": api_type,
                 "core_logic": str(item.get("core_logic") or ""),
-                "risk": str(item.get("risk") or "UNKNOWN").strip().upper(),
+                "risk": risk,
                 "risk_reason": str(item.get("risk_reason") or ""),
                 "key": str(item.get("key") or ""),
                 "price": price,
@@ -535,7 +538,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.3.1"
+    server_version = "api-call-guardrail/2.3.2"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

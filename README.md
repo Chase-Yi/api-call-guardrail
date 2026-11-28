@@ -21,7 +21,8 @@ no package install step, and no external network dependency.
 2. **Discover** API key names, API call types, and the core call logic in Python and
    TypeScript/JavaScript code using `.env` reverse mapping, regex scans, AST/parser scans,
    call-graph tracing, and manual code exploration.
-3. **Show a table** of API types, call sites, risk level, and the related key names.
+3. **Show a table** of API types, call sites, risk level, duplicate/wasteful-call findings, and
+   the related key names.
 4. **Ask** whether each key is a test key or a production key, and optionally ask for a
    per-call price and unit.
 5. **Save the answers** in `.api-guardrail/registry.json`, a project-level record that later

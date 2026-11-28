@@ -31,7 +31,8 @@ license: MIT
 > <!-- api-call-guardrail:begin -->
 > ## API call guardrail — standing procedure
 > 1. For every Python or TypeScript/JavaScript program that can make a billable API call:
->    discover key names, API call types, core call logic, and risk before running anything.
+>    discover key names, API call types, core call logic, and risk (including duplicate or
+>    wasteful calls) before running anything.
 > 2. Show the discovery and risk tables, then ask whether each key is test or production and
 >    optionally ask for the user's per-call price and unit.
 > 3. Save the approved answers in the project's `.api-guardrail/registry.json`.
@@ -339,24 +340,58 @@ where the outbound request is actually made. Record:
 If calls are scattered, propose one central wrapper and route them through it before
 instrumenting. Do not create one API type per `file:line`.
 
-### 3.9 Judge risk from the core logic
+### 3.9 Review for wasteful and duplicate calls
+
+Risk is not only "how many times can this line run". The agent must also review whether the
+call buys data that is already available, unchanged, or available in a cheaper batch. Look for:
+
+- The same endpoint and parameters called repeatedly in one execution, especially when the loop
+  variable is unused or the same IDs repeat.
+- Reference data fetched per row: country lists, category trees, schemas, exchange rates,
+  catalogue data, or configuration that is stable across rows and runs.
+- One-record-per-row calls where a batch or bulk endpoint exists.
+- Cache lookup performed after the request instead of before it; cache misses caused by a
+  duplicated request shape.
+- Re-fetching page one on every page, retrying a successful request, or a fallback chain that
+  calls the same service twice.
+- Polling, warm-up, health, or schema probes that hit a billable endpoint on every startup or
+  loop iteration.
+- Full refresh used where an incremental or changed-since query is available; oversized pages
+  or fields fetched but never used.
+- Multiple wrappers, services, UI renders, agent tool loops, queue retries, or test/CI paths
+  calling the same operation independently.
+- A token-priced call that resends the same long prompt or context without reuse.
+
+For each finding, record the call site, why it is redundant, whether the response can change,
+and the cheaper alternative (cache, batch, delta, fixture/replay, or removing the call). Do not
+edit the call site without the user's approval. Wasteful calls are still billable calls; count
+them and report them even when the amount is not yet known.
+
+### 3.10 Judge risk from the core logic and the waste review
+
+The coding agent makes this judgment, writes it into the project record, and records the reason.
+The dashboard does not infer a risk level and does not contain a per-API-type risk table.
 
 | Risk | Use when |
 |---|---|
-| **CRITICAL** | A production key in browser-visible code; an unbounded loop, retry, pagination, queue, or fan-out; or the number of calls cannot be bounded. |
-| **HIGH** | A loop, retry, pagination, batch, queue consumer, worker fan-out, or caller loop can multiply calls; or a production key is used in a development/test path. |
-| **MEDIUM** | Bounded repetition, user-triggered pagination, a bounded batch, or a test key on a repeated path. |
-| **LOW** | One call per execution, no loop/retry/fan-out, and a bounded request. |
-| **UNKNOWN** | The core logic, transport, or bound cannot be established; say so and ask. Do not downgrade to LOW by default. |
+| **CRITICAL** | A production key in browser-visible code; an unbounded loop, retry, pagination, queue, or fan-out; the same stable data re-fetched without a bound; or the number of calls cannot be bounded. |
+| **HIGH** | A loop, retry, pagination, batch, queue consumer, worker fan-out, or caller loop can multiply calls; repeated identical/reference-data calls at scale; one-row calls where a batch endpoint exists; duplicate wrappers or services; or a production key is used in a development/test path. |
+| **MEDIUM** | Bounded repetition, bounded duplicate/redundant calls, user-triggered pagination, a bounded batch, or a test key on a repeated path. |
+| **LOW** | One bounded call per execution, no loop/retry/fan-out, and no material duplicate or wasteful call found. |
+| **UNKNOWN** | The core logic, transport, waste pattern, or bound cannot be established; say so and ask. Do not downgrade to LOW by default. |
 
-### 3.10 Show the discovery table
+`risk_reason` must include both dimensions when applicable: the multiplier (for example
+"500-row loop × 3 retries") and the waste finding (for example "same reference payload fetched
+once per row"). If there is no waste finding, say that explicitly.
+
+### 3.11 Show the discovery table
 
 Show this before asking questions:
 
 | API type | Core call logic | Key name | Risk | Why | Confidence | Unit price (optional) |
 |---|---|---|---|---|---|---|
-| `vendor::order_detail` | `src/vendor.py:42` | `VENDOR_API_KEY` | HIGH | called inside a 500-row loop with retries | high | `0.12 CNY / call` |
-| `llm::chat_completion` | `src/llm.ts:18` | `LLM_API_KEY` | LOW | one call per run | medium | _(blank)_ |
+| `vendor::order_detail` | `src/vendor.py:42` | `VENDOR_API_KEY` | HIGH | 500-row loop with retries; same reference payload fetched per row | high | `0.12 CNY / call` |
+| `llm::chat_completion` | `src/llm.ts:18` | `LLM_API_KEY` | LOW | one call per run; no duplicate data found | medium | _(blank)_ |
 
 If the core call logic is not visible, the language is outside Python/TypeScript/JavaScript,
 or the transport is hidden behind a binary/SDK, say so explicitly and ask the user. Do not
@@ -406,7 +441,7 @@ existing record; do not erase previously approved entries.
       "type": "vendor::order_detail",
       "core_logic": "src/vendor.py:42",
       "risk": "HIGH",
-      "risk_reason": "called inside a 500-row loop and retried twice",
+      "risk_reason": "500-row loop with 2 retries; same reference payload fetched per row",
       "key": "VENDOR_API_KEY",
       "price": {"amount": 0.12, "unit": "CNY", "per": "call"}
     },
@@ -619,6 +654,7 @@ a secret value, credential, request payload, or response body in memory.
 - [ ] The standing guardrail procedure was written to the agent's long-term memory before discovery.
 - [ ] Keys found by name; no values stored or printed.
 - [ ] Every paid API type has a core call location, risk, and key.
+- [ ] Duplicate/unchanged-data and other wasteful-call findings are reviewed and recorded in `risk_reason`.
 - [ ] The user answered test/production for each key (or it is marked production).
 - [ ] Optional prices stored with the user's unit, or left blank.
 - [ ] `.api-guardrail/registry.json` contains the policy and is read at the start of later tasks.
