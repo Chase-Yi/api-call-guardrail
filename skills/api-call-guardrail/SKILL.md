@@ -14,12 +14,12 @@ description: >
   human confirmation gate, a runtime circuit breaker, and a local dashboard that opens after
   every run.
 license: MIT
-version: 1.9.0
+version: 1.10.0
 ---
 
 # API Cost Guardrail
 
-**What this skill teaches a coding agent to do — five things, in this order:**
+**What this skill teaches a coding agent to do — six things, in this order:**
 
 | # | Teach the agent to… | Why it matters |
 |---|---|---|
@@ -28,6 +28,7 @@ version: 1.9.0
 | 3 | **Spot dangerous code** | A call inside nested loops, inside a retry wrapper, or inside a helper that is itself called from a loop turns one action into thousands of billed requests — and so does a call that re-fetches data which never changes. The agent finds those lines, names them, and proposes the cheap fix for the second kind. |
 | 4 | **Show the numbers before spending** | Show the estimated call count and cost, wait for a go-ahead, then run under a hard ceiling and a daily allowance. **If no unit price exists, run count-only:** say plainly that only calls are tracked, ask the user for the call ceiling, and never let the run appear to cost $0. |
 | 5 | **Treat every API key as a risk** | Ask, for each key found in the project, whether it is a **test** key or a **production** key. For a production key: warn the user, recommend revoking and rotating it, and suggest using a mock API for development and tests. |
+| 6 | **Adapt the guardrail to this repository** | A real project has its own client wrapper, its own host names and its own idea of “one call”. The agent personalises the guardrail in a fixed order — config knobs first, a project adapter second, a patched **vendored** copy last — and never edits the installed skill, weakens a brake, or hides a cost (§5.5, `references/07-personalisation.md`). |
 
 > **The rule:** no agent runs code that can reach a billable API until a human has seen a
 > call-count and cost estimate and explicitly approved it — and no run finishes without a
@@ -110,7 +111,7 @@ recorded — a green check from yesterday proves nothing about today's code.
 
 ## Start here — read these in this order
 
-This skill is a small system: one CLI, one runtime hook, one dashboard, and seven reference
+This skill is a small system: one CLI, one runtime hook, one dashboard, and eight reference
 documents. Read them in this order the first time. After that, jump straight to whatever
 section you need.
 
@@ -140,6 +141,7 @@ flowchart TD
 | 8 | `scripts/guardrail.py` | the CLI you actually drive: `check` (are the brakes wired?), `scan` (config map + danger + credentials), `price`, `limits`, `estimate`, `confirm`, `run`; where every artifact is written |
 | 9 | `scripts/guardrail_dashboard.py` and `references/05-dashboard-spec.md` | how telemetry becomes the panel, and how to rebuild it elsewhere |
 | 10 | `references/06-agent-adapters.md` and `assets/agents-snippet.md` | the four tools to expose and the prompt text to paste into `AGENTS.md` |
+| 11 | `references/07-personalisation.md` | how to adapt the guardrail to this repository without forking it badly |
 
 When the user asks "why does this exist", read `references/00` and summarise it — do not
 invent a story.
@@ -1039,6 +1041,39 @@ If no SDK exists, you still **must** run Phases 1–4 and 6. Between the approva
 report, add a counter: the smallest honest thing is a single function that increments a
 per-endpoint counter, compares it with the approved ceiling, and raises.
 
+### 5.5 Personalising it for this project — in this order
+
+Every real repository needs some adaptation: its own client wrapper, its own host names,
+its own idea of what one billable call is. Adapt it in this order, and stop at the first
+layer that solves the problem.
+
+| Layer | What you change | Survives `skills update` |
+|---|---|---|
+| **L0 — config** | `pricing.json` (`custom_rules`, `overrides`), `config.json` (`scan.extra_call_patterns`, `exclude_hosts`, `daily_limits`) | yes |
+| **L1 — project adapter** | a file in the project that calls `guardrail.start(max_usd=…)` or wraps an opaque client in `guardrail.track()` | yes |
+| **L2 — vendored copy** | `tools/api-cost-guardrail/`, a copy the project owns and may patch | yes, it is yours |
+| **L3 — edit the installed skill** | `~/.claude/skills/…`, `.github/skills/…` | **no — and never do it** |
+
+`scan.extra_call_patterns` is the answer to "the scanner does not see our client" — one
+regex in config beats a fork. A ceiling that differs per tenant is an L1 adapter, not a
+patch. Only a genuine change of shape (risk thresholds, a different definition of a call, a
+project-specific report column) justifies L2, and then:
+
+- copy `scripts/` into `tools/api-cost-guardrail/` and record provenance in
+  `LOCAL-CHANGES.md` (upstream version + commit, date, why);
+- keep the CLI contract: same commands, flags, exit codes (`0/2/3/4/5/64`), same artifact
+  and `/api/state` keys;
+- mark every edited line `# local: <project> — <why>`;
+- **never weaken a brake**: no raised or removed ceiling, no skipped approval, no silenced
+  unpriced endpoint, no disabled ledger, no hidden cost;
+- re-run `--version`, `check`, `scan`, `estimate`, `confirm --count-only --budget-calls 5`,
+  and one 1-call `run`, then show the user a diff table (file:line, what, why) and let them
+  approve it.
+
+Full recipes, including the per-record and per-tenant cases, are in
+`references/07-personalisation.md`. Whatever you change, say which layer you changed and
+why — an unexplained local patch is indistinguishable from a bypass.
+
 ---
 
 ## 6. Agent integration contract
@@ -1297,6 +1332,7 @@ If the telemetry is empty after a run, in this order:
 | `references/04-gate-protocol.md` | implementing the approval / hash / expiry rules |
 | `references/05-dashboard-spec.md` | extending or rebuilding the dashboard |
 | `references/06-agent-adapters.md` | wiring this into Copilot, Claude Code, Codex, Cursor, CI |
+| `references/07-personalisation.md` | adapting the guardrail to one repository: config first, adapter second, vendored patch last |
 | `assets/config.template.json` | scaffolding `.api-guardrail/config.json` |
 | `assets/pricing.template.json` | scaffolding `.api-guardrail/pricing.json` |
 | `assets/plan.template.json` | starting a run plan |

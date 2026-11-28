@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -825,7 +825,7 @@ def _norm_key(name: str) -> str:
 
 
 class Scanner:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, extra_patterns: Optional[List[Dict[str, Any]]] = None) -> None:
         self.root = root
         self.findings: List[Dict[str, Any]] = []
         self.fanout: List[Dict[str, Any]] = []
@@ -838,6 +838,28 @@ class Scanner:
         self.credentials: Dict[str, Dict[str, Any]] = {}
         # call-graph amplification: "function called from inside a loop"
         self.loop_calls: Dict[str, List[Dict[str, Any]]] = {}
+        # compiled once: built-in shapes plus whatever this project added
+        self.patterns: List[Tuple[Any, str]] = []
+        self.extra_patterns: List[Dict[str, Any]] = []
+        self.bad_patterns: List[str] = []
+        for regex, kind in CALL_PATTERNS:
+            try:
+                self.patterns.append((re.compile(regex, re.IGNORECASE), kind))
+            except re.error:  # a broken built-in would be a bug; skip it rather than crash
+                continue
+        for item in extra_patterns or []:
+            if not isinstance(item, dict):
+                continue
+            regex = str(item.get("regex") or "").strip()
+            kind = str(item.get("kind") or "custom").strip()[:40] or "custom"
+            if not regex:
+                continue
+            try:
+                self.patterns.append((re.compile(regex, re.IGNORECASE), kind))
+                self.extra_patterns.append({"regex": regex, "kind": kind})
+            except re.error as exc:
+                self.bad_patterns.append(f"{regex} ({exc})")
+                warn(f"scan: ignoring extra_call_patterns entry {regex!r}: {exc}")
 
     # -- orchestration ---------------------------------------------------
 
@@ -883,6 +905,12 @@ class Scanner:
             "call_sites": self.findings,
             "dangerous": dangerous,
             "fanout_signals": self.fanout[:400],
+            "scan_patterns": {
+                "builtin": len(CALL_PATTERNS),
+                "custom": len(self.extra_patterns),
+                "custom_kinds": sorted({p["kind"] for p in self.extra_patterns}),
+                "rejected": self.bad_patterns,
+            },
         }
 
     # -- file iteration --------------------------------------------------
@@ -1019,8 +1047,8 @@ class Scanner:
                         self.config_usages.setdefault(norm, []).append(
                             {"file": rel, "line": idx + 1, "token": token})
 
-            for pattern, kind in CALL_PATTERNS:
-                if not re.search(pattern, line, re.IGNORECASE):
+            for pattern, kind in self.patterns:
+                if not pattern.search(line):
                     continue
                 url_hints = URL_RE.findall(line)
                 hosts = sorted({_split_url(u)[0] for u in url_hints if _split_url(u)[0]})
@@ -1887,6 +1915,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "exclude_hosts": ["localhost", "127.0.0.1"],
     "exclude_patterns": [],
     "entrypoints": [],
+    "scan": {
+        "_readme": [
+            "extra_call_patterns: teach the scanner this repository's own vendor SDK or client shapes.",
+            "Each entry is {\"regex\": \"\\\\bmy_vendor\\\\.[a-z_]+\\\\(\", \"kind\": \"my-vendor\"},",
+            "applied per line, case-insensitively, exactly like the built-in patterns.",
+            "Prefer this over editing scripts/: it survives `skills update` and is reviewable in a diff.",
+        ],
+        "extra_call_patterns": [],
+    },
 }
 
 
@@ -1941,7 +1978,12 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if not paths.config.exists():
         warn("no .api-guardrail/config.json yet -- run `guardrail.py init` first "
              "(scanning anyway, inventory will be written to the same place)")
-    scanner = Scanner(paths.root)
+    cfg = read_json(paths.config, {}) or {}
+    scan_cfg = cfg.get("scan") if isinstance(cfg.get("scan"), dict) else {}
+    extra = list(scan_cfg.get("extra_call_patterns") or [])
+    for regex in (getattr(args, "extra_pattern", None) or []):
+        extra.append({"regex": regex, "kind": "custom-cli"})
+    scanner = Scanner(paths.root, extra)
     result = scanner.run()
     write_json(paths.inventory, result)
 
@@ -1964,6 +2006,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
     print(f"credentials   : {summary['credentials']} key-like settings found")
     print(f"literal hosts : {', '.join(hosts) if hosts else '(none -- hosts come from config)'}")
     print(f"inventory     : {paths.inventory.relative_to(paths.root)}")
+    patterns = result.get("scan_patterns") or {}
+    if patterns.get("custom"):
+        print(f"custom shapes : {patterns['custom']} extra call pattern(s) from "
+              f"config -- {', '.join(patterns.get('custom_kinds') or [])}")
 
     # -- credentials: ask the user about each one --------------------------
     credentials = result.get("credentials", [])
@@ -2702,8 +2748,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import guardrail_dashboard as dash  # type: ignore
-    dash.serve(paths, run_id=args.run_id, port=args.port,
-               open_browser=not args.no_open, block=True)
+    try:
+        dash.serve(paths, run_id=args.run_id, port=args.port,
+                   open_browser=not args.no_open, block=True)
+    except OSError as exc:
+        die(f"cannot start the dashboard: {exc} (try --port on a free port)", EXIT_USAGE)
     return EXIT_OK
 
 
@@ -2771,6 +2820,24 @@ def cmd_check(args: argparse.Namespace) -> int:
         f"{caps} rule(s), enabled={limits['enabled']}",
         self_cmd("limits", "--set", "'provider::endpoint=2000'") +
         "   (or let `confirm` seed them)")
+
+    # Custom scan patterns are a project's own extension point: a broken regex would
+    # silently match nothing, so it is checked here like every other brake.
+    cfg = read_json(paths.config, {}) or {}
+    scan_cfg = cfg.get("scan") if isinstance(cfg.get("scan"), dict) else {}
+    declared = scan_cfg.get("extra_call_patterns") if isinstance(scan_cfg, dict) else None
+    declared = [p for p in declared if isinstance(p, dict)] if isinstance(declared, list) else []
+    bad_patterns = []
+    for item in declared:
+        regex = str(item.get("regex") or "")
+        try:
+            re.compile(regex, re.IGNORECASE)
+        except re.error as exc:
+            bad_patterns.append(f"{regex} ({exc})")
+    add("scan patterns", not bad_patterns,
+        (f"{len(declared)} extra pattern(s), all valid" if declared else "none configured (built-ins only)")
+        if not bad_patterns else f"{len(bad_patterns)} unusable: " + "; ".join(bad_patterns)[:80],
+        "fix .api-guardrail/config.json -> scan.extra_call_patterns")
 
     print()
     rule("CHECK  will this program actually be limited?")
@@ -2901,6 +2968,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("scan", help="static discovery of API call sites")
     p.add_argument("--top", type=int, default=30)
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--extra-pattern", action="append", metavar="REGEX",
+                   help="add a call-site regex for this run (same as scan.extra_call_patterns)")
     p.set_defaults(func=cmd_scan)
 
     p = sub.add_parser("price", help="inspect or extend the unit price catalog")

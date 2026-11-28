@@ -108,6 +108,11 @@ cannot obtain on its own.
   retry wrappers around it; the agent reads the same code for intent — what the loop is a
   batch of, which fetch is repeated, which branch is dead — and the two answers are
   cross-checked before anything runs.
+- **Personalisation without a fork.** A project can teach the scanner its own client shape
+  (`scan.extra_call_patterns`), price its own hosts, or wrap an opaque client — all in its
+  own config and code. A genuine change of shape goes into a **vendored** copy under
+  `tools/api-cost-guardrail/`, never into the installed skill, and never at the cost of a
+  brake. The protocol is in `references/07-personalisation.md`.
 - **Config reverse-mapping.** `.env`, YAML, TOML, INI and properties keys are traced to the
   code that reads them, so a host that never appears in the source is still found. Secret
   values are never printed.
@@ -192,7 +197,7 @@ skills/api-call-guardrail/
                              commands it runs and the memory it must keep
     references/              eight failure patterns, recost internals, discovery and
                              credential triage, estimation math, gate protocol,
-                             dashboard spec, agent adapters
+                             dashboard spec, agent adapters, personalisation
     scripts/                 the command-line tool, the in-process runtime that holds
                              the brakes, and the local dashboard
     assets/                  config, pricing and plan templates, a price snapshot,

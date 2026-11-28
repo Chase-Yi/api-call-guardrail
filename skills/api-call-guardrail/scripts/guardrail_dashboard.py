@@ -640,12 +640,13 @@ def _site_index(paths: G.Paths, catalog: Any) -> Dict[str, Any]:
         if not keys:
             unmapped += 1
             continue
+        reasons = site.get("risk_reasons")
         record = {
             "file": str(site.get("file") or "").replace("\\", "/"),
-            "line": int(site.get("line") or 0),
+            "line": G._int_or_zero(site.get("line")),
             "function": site.get("enclosing_function") or "",
             "risk": site.get("risk") or "LOW",
-            "reasons": (site.get("risk_reasons") or [])[:3],
+            "reasons": [str(r) for r in reasons][:3] if isinstance(reasons, list) else [],
         }
         for key in keys:
             bucket = sites.setdefault(key, [])
