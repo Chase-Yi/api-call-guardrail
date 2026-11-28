@@ -11,7 +11,7 @@ description: >
   interception, then enforces a mandatory human confirmation gate, a runtime circuit
   breaker, and a local dashboard that opens after every run.
 license: MIT
-version: 1.6.0
+version: 1.7.0
 ---
 
 # API Cost Guardrail

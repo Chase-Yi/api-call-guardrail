@@ -65,7 +65,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 
 # ---------------------------------------------------------------------------
@@ -826,6 +826,7 @@ class Runtime:
 
     def stop(self) -> None:
         """Flush telemetry and restore the HTTP libraries. Idempotent."""
+        global _runtime
         if getattr(self, "_stopped", False):
             return
         self._stopped = True  # type: ignore[attr-defined]
@@ -860,6 +861,12 @@ class Runtime:
         snapshot["recost_available"] = self.recost_available
         snapshot["approval_present"] = self.approval is not None
         _write_json(self.run_dir / "runtime.json", snapshot)
+
+        # Forget this runtime: patches are gone, so a later start() in the same process
+        # must build a new one instead of handing back an unprotected object.
+        with _lock:
+            if _runtime is self:
+                _runtime = None
 
     # -- helpers ---------------------------------------------------------
 
@@ -1083,8 +1090,11 @@ def _make_noop() -> Runtime:
 
 
 def stop() -> None:
-    if _runtime is not None:
-        _runtime.stop()
+    global _runtime
+    with _lock:
+        runtime, _runtime = _runtime, None
+    if runtime is not None:
+        runtime.stop()
 
 
 def snapshot() -> Dict[str, Any]:

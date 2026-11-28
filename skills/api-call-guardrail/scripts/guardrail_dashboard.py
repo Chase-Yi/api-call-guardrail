@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import socket
 import sys
 import threading
 import time
@@ -58,6 +57,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
     --accent:#00f6ff; --accent2:#00fff0; --accent3:#76cdd8;
     --ok:#00f6ff; --warn:#ffb020; --bad:#ff4d6d;
     --glow:0 0 22px rgba(0,246,255,.35);
+    --glass-blur:blur(24px) saturate(170%);
+    --glass-line:rgba(255,255,255,.14);
+    --glass-shadow:inset 0 1px 0 rgba(255,255,255,.22), inset 0 -1px 0 rgba(255,255,255,.05),
+                   0 20px 50px rgba(0,0,0,.45), 0 0 40px rgba(0,246,255,.05);
     --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
   }
   *{box-sizing:border-box}
@@ -77,7 +80,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
   h1{font-size:19px;margin:0;letter-spacing:.3px;font-weight:650}
   .sub{color:var(--fg2);font-size:12.5px;margin-top:3px}
   header{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;
-         border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px;flex-wrap:wrap}
+         flex-wrap:wrap;padding:16px 20px;margin-bottom:20px;border-radius:20px;
+         background:
+           radial-gradient(130% 120% at 6% -40%, rgba(255,255,255,.16), transparent 48%),
+           linear-gradient(160deg, rgba(255,255,255,.06), rgba(20,16,17,.58));
+         border:1px solid var(--glass-line);
+         -webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
+         box-shadow:var(--glass-shadow);position:relative;overflow:hidden}
+  header::after{content:"";position:absolute;left:12%;right:12%;top:0;height:1px;
+         background:linear-gradient(90deg,transparent,rgba(255,255,255,.65),transparent);
+         opacity:.5;pointer-events:none}
   .brand{display:flex;gap:12px;align-items:center}
   .brandmark{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;flex:none;
          background:linear-gradient(140deg,var(--accent2),var(--accent) 55%,#0e6d72);
@@ -88,27 +100,48 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .dot.live{animation:pulse 2s infinite}
   @keyframes pulse{0%,100%{opacity:1;box-shadow:0 0 0 4px rgba(0,246,255,.14),0 0 14px rgba(0,246,255,.6)}
                    50%{opacity:.45;box-shadow:0 0 0 7px rgba(0,246,255,.06),0 0 6px rgba(0,246,255,.25)}}
-  select,button{background:var(--panel);color:var(--fg);border:1px solid var(--line2);
-        border-radius:8px;padding:7px 11px;font-size:13px;font-family:inherit;cursor:pointer;
-        max-width:100%}
-  select:hover,button:hover{border-color:var(--accent);box-shadow:0 0 14px rgba(0,246,255,.22)}
+  select,button{background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.03));
+        -webkit-backdrop-filter:blur(14px) saturate(160%);backdrop-filter:blur(14px) saturate(160%);
+        color:var(--fg);border:1px solid rgba(255,255,255,.18);
+        border-radius:12px;padding:7px 12px;font-size:13px;font-family:inherit;cursor:pointer;
+        box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 6px 18px rgba(0,0,0,.35);
+        max-width:100%;transition:box-shadow .2s ease,border-color .2s ease}
+  select:hover,button:hover{border-color:var(--accent);box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 0 18px rgba(0,246,255,.28)}
+  select:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:20px}
-  .card{background:linear-gradient(180deg,rgba(35,31,32,.95),rgba(20,16,17,.92));
-        border:1px solid var(--line);border-radius:12px;padding:15px 17px;
-        box-shadow:inset 0 1px 0 rgba(0,246,255,.09), 0 10px 30px rgba(0,0,0,.35)}
+  .card{background:
+          radial-gradient(140% 110% at 6% -40%, rgba(255,255,255,.20), transparent 46%),
+          radial-gradient(90% 80% at 100% 130%, rgba(0,246,255,.10), transparent 58%),
+          linear-gradient(160deg, rgba(255,255,255,.055), rgba(20,16,17,.60));
+        border:1px solid var(--glass-line);border-radius:20px;padding:16px 18px;
+        -webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
+        box-shadow:var(--glass-shadow);position:relative;overflow:hidden;
+        transition:transform .25s ease,box-shadow .25s ease}
+  .card::after{content:"";position:absolute;left:14%;right:14%;top:0;height:1px;
+        background:linear-gradient(90deg,transparent,rgba(255,255,255,.7),transparent);
+        opacity:.55;pointer-events:none}
+  .card:hover{transform:translateY(-2px);
+        box-shadow:inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.06),
+                   0 26px 60px rgba(0,0,0,.5),0 0 46px rgba(0,246,255,.10)}
+  @media (prefers-reduced-motion: reduce){.card{transition:none}.card:hover{transform:none}}
   .card .k{color:var(--accent3);font-size:11px;text-transform:uppercase;letter-spacing:.9px;font-weight:600}
   .card .v{font:600 26px/1.2 var(--mono);margin-top:7px;font-variant-numeric:tabular-nums;
         color:#fff;text-shadow:var(--glow)}
   .card .m{color:var(--fg2);font-size:11.5px;margin-top:5px}
-  .panel{background:rgba(35,31,32,.72);border:1px solid var(--line);border-radius:12px;padding:17px 19px;
-         margin-bottom:18px;min-width:0;box-shadow:inset 0 1px 0 rgba(0,246,255,.06)}
+  .panel{background:
+           radial-gradient(140% 120% at 4% -50%, rgba(255,255,255,.14), transparent 46%),
+           linear-gradient(165deg, rgba(255,255,255,.045), rgba(20,16,17,.62));
+         border:1px solid var(--glass-line);border-radius:20px;padding:18px 20px;
+         margin-bottom:18px;min-width:0;position:relative;
+         -webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
+         box-shadow:var(--glass-shadow)}
   .tablewrap{overflow-x:auto;min-width:0}
   .panel h2{font-size:13px;margin:0 0 14px;color:var(--accent3);text-transform:uppercase;letter-spacing:.9px;font-weight:600}
   table{width:100%;border-collapse:collapse;font-size:13px}
   th{text-align:right;color:var(--fg2);font-weight:600;font-size:11px;text-transform:uppercase;
      letter-spacing:.7px;padding:7px 9px;border-bottom:1px solid var(--line2);white-space:nowrap}
   th:first-child,td:first-child{text-align:left}
-  td{padding:8px 9px;border-bottom:1px solid rgba(0,246,255,.08);font-variant-numeric:tabular-nums;text-align:right}
+  td{padding:8px 9px;border-bottom:1px solid rgba(0,246,255,.08);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
   td:first-child{text-align:left;font-family:var(--mono);font-size:12.5px;color:#dff9fb}
   tr:last-child td{border-bottom:none}
   tr:hover td{background:rgba(0,246,255,.055)}
@@ -124,12 +157,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
            background:linear-gradient(90deg,var(--accent2),var(--accent));
            box-shadow:0 0 16px rgba(0,246,255,.45);transition:width .5s}
   .gauge.over>i{background:linear-gradient(90deg,#ff4d6d,#ff8fa3);box-shadow:0 0 16px rgba(255,77,109,.5)}
-  .spark{display:flex;align-items:flex-end;gap:2px;height:74px;margin-top:8px}
+  .spark{display:flex;align-items:flex-end;gap:2px;height:74px;margin-top:8px;min-height:0}
   .spark>i{flex:1;background:linear-gradient(180deg,var(--accent),rgba(0,255,240,.25));
            border-radius:2px 2px 0 0;min-height:1px;position:relative;opacity:.9}
   .spark>i:hover{opacity:1;box-shadow:0 0 10px rgba(0,246,255,.6)}
   .two{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:18px;min-width:0}
+  .two>.panel{align-self:start}
   @media(max-width:980px){.two{grid-template-columns:minmax(0,1fr)}}
+  @media(max-width:900px){
+    th,td{padding:6px 5px;font-size:12px}
+    .panel{padding:15px 14px}
+    .card{padding:14px 15px}
+  }
+  @media(max-width:700px){
+    /* the $ caps are usually unset; drop them before the call cap and usage bar */
+    #dailyPanel th:nth-child(6),#dailyPanel td:nth-child(6),
+    #dailyPanel th:nth-child(7),#dailyPanel td:nth-child(7){display:none}
+  }
   .empty{color:var(--fg3);text-align:center;padding:34px 10px;font-size:13px}
   .banner{border-radius:10px;padding:13px 16px;margin-bottom:18px;font-size:13px;
           display:flex;gap:12px;align-items:flex-start;border:1px solid}
@@ -138,6 +182,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .mono{font-family:var(--mono)}
   footer{color:var(--fg3);font-size:11.5px;margin-top:26px;border-top:1px solid var(--line);padding-top:14px}
   a{color:var(--accent)}
+  @supports not ((backdrop-filter: blur(4px)) or (-webkit-backdrop-filter: blur(4px))){
+    .card,.panel,header{background:#231f20}
+    select,button{background:#2b2627}
+  }
   .selwrap{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
   @media(max-width:620px){
     body{padding:16px 14px 48px}
@@ -253,13 +301,13 @@ async function poll(){
 
   // banners
   const banners = [];
-  if (d.pricing_mode === "count-only") banners.push(`<div class="banner" style="background:rgba(210,153,34,.08);border-color:rgba(210,153,34,.3);color:#e3b341">
+    if (d.pricing_mode === "count-only") banners.push(`<div class="banner" style="background:rgba(210,153,34,.08);border-color:rgba(210,153,34,.3);color:#e3b341">
     <span>&#8226;</span><div><b>Count-only run.</b> No unit price was known, so calls are counted and capped but
     cost is not tracked. Take the money from the vendor's own invoice.</div></div>`);
   if (d.breach) banners.push(`<div class="banner bad"><span>&#9888;</span><div><b>Budget breach.</b>
     ${esc(d.breach.reason)}<br><span class="mono">tripped ${esc(d.breach.tripped_at)} ·
     ${num(d.breach.attempts)} calls · ${money(d.breach.usd)} spent</span></div></div>`);
-  if (d.unpriced_calls) banners.push(`<div class="banner bad"><span>&#9888;</span><div>
+  if (d.unpriced_calls && d.pricing_mode !== "count-only") banners.push(`<div class="banner bad"><span>&#9888;</span><div>
     <b>${num(d.unpriced_calls)} calls hit endpoints with no known price.</b> They are excluded from the cost total.
     Add them with <span class="mono">guardrail.py price --set provider::endpoint=&lt;USD&gt;</span>.</div></div>`);
   if (!a.calls) banners.push(`<div class="banner" style="background:rgba(210,153,34,.08);border-color:rgba(210,153,34,.3);color:#e3b341">
@@ -372,16 +420,20 @@ timer = setInterval(poll, 3000);
 """
 
 
-def _free_port(preferred: int) -> int:
+def _bind_server(paths: G.Paths, run_id: Optional[str],
+                 preferred: int) -> tuple:
+    """Bind the first free port at or above ``preferred`` (no check-then-bind race)."""
+    handler = make_handler(paths, run_id)
+    last: Optional[OSError] = None
     for port in range(preferred, preferred + 40):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    return preferred
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+            server.daemon_threads = True
+            return server, port
+        except OSError as exc:
+            last = exc
+            continue
+    raise last if last is not None else OSError("no free port on 127.0.0.1")
 
 
 def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
@@ -538,12 +590,16 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
             return
 
         def _send(self, code: int, body: bytes, content_type: str) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # The browser navigated away or reloaded mid-response: nothing to report.
+                pass
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
@@ -658,8 +714,7 @@ def serve(paths: G.Paths, run_id: Optional[str] = None, port: Optional[int] = No
         # Single instance per project: a second launch is a duplicate, not a second panel.
         print(f"[guardrail] dashboard already running on http://127.0.0.1:{existing}/")
         return None
-    chosen = _free_port(port or DEFAULT_PORT)
-    server = ThreadingHTTPServer(("127.0.0.1", chosen), make_handler(paths, run_id))
+    server, chosen = _bind_server(paths, run_id, port or DEFAULT_PORT)
     setattr(server, "last_seen", time.time())
     setattr(server, "grace_until", None)
     url = f"http://127.0.0.1:{chosen}/" + (f"?run={run_id}" if run_id else "")

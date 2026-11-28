@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -403,7 +403,8 @@ def rule(title: str = "", width: int = 78) -> None:
 def table(headers: List[str], rows: List[List[str]], aligns: Optional[List[str]] = None) -> None:
     if not rows:
         return
-    aligns = aligns or ["l"] * len(headers)
+    aligns = list(aligns or [])
+    aligns += ["l"] * (len(headers) - len(aligns))
     widths = [len(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):
