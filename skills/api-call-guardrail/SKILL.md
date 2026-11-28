@@ -7,14 +7,14 @@ description: >
   reaches a paid API; whenever a task involves loops, retries, batches, pagination, or
   concurrency over a paid endpoint; or whenever the user asks for call-count estimates,
   cost estimates, spend limits, budget alerts, or a local API monitoring dashboard.
-  It pairs two detection methods that check each other: `guardrail.py scan` plus your own
-  reading of the code (file:line for every call site, loops, retries, config-to-code map,
-  credentials, and calls that re-fetch data which cannot have changed), and the `recost`
-  Python SDK for runtime interception of what actually fired. It then enforces a mandatory
-  human confirmation gate, a runtime circuit breaker, and a local dashboard that opens after
-  every run.
+  It combines three discovery methods that check each other — a per-line regex scan, a Python
+  `ast` syntax-tree scan (client aliases, multi-line calls, real loop nesting, `.env` →
+  call-site provenance), and your own reading of the code for intent — and adds the `recost`
+  Python SDK for runtime evidence of what actually fired. It then enforces a mandatory human
+  confirmation gate, a runtime circuit breaker, and a local dashboard that opens after every
+  run. Built for Python, TypeScript/JavaScript on Node, and Java/Kotlin on the JVM.
 license: MIT
-version: 1.10.0
+version: 1.11.0
 ---
 
 # API Cost Guardrail
@@ -38,9 +38,10 @@ version: 1.10.0
 > agent does not obey first and explain the bill afterwards. It stops, loads this skill, and
 > shows the user what the repetition costs before anything executes. See §1b.
 
-This skill works with any language. The reference implementation is Python because `recost`
-is a Python package, but the approval gate, the estimation math and the dashboard do not
-depend on the language; §5.4 shows how to cover Node, JVM, Go and shell entrypoints.
+**This skill is for three stacks: Python 3.9+, TypeScript / JavaScript on Node.js 18+, and
+Java / Kotlin on the JVM.** Only those three, and §2c says exactly what each one gets. If a
+project is on another stack, say so plainly and stop — a static scan is not a guardrail, and
+pretending otherwise is how a team ends up with a ceiling nobody enforces.
 
 ---
 
@@ -294,16 +295,23 @@ When in doubt, use it. Scanning a repository costs nothing; missing a ceiling ca
 > *static* question. Do both. Static analysis finds the call sites; the runtime proves
 > what actually fired.
 
-### 2b. Two methods, and you need both
+### 2b. Three discovery methods, and you need all of them
 
-Finding every paid call in a real repository is not one job. It is two, and they fail in
-opposite directions.
+Finding every paid call in a real repository is not one job. It is three, they fail in
+different places, and the runtime is the fourth input that proves what actually fired.
 
-| | **The tool: `recost` interception + `guardrail.py scan`** | **You: reading the code** |
-|---|---|---|
-| Sees | every request that actually leaves the process — calls, cost, errors, latency per endpoint — plus the static inventory: `file:line`, loops, retries, the config→code map, credentials | what each call *is for*: which loop is a batch over customers, which helper fetches reference data that never changes, which branch is dead, where the same payload is bought twice |
-| Cannot see | which line a request came from; intent; a fetch repeated 4,400 times because the loop sits in the caller of the caller; code that never executed | a request that fired through a transport nobody spotted; the real count; whether the host billed at all |
-| Proof it gives | "44 calls hit `vendor/detail`, costing $0.44" | "`src/batch.py:138` re-fetches one detail record per row, 4,400 rows, 12 distinct ids" |
+| | **1. Regex scan** (`guardrail.py scan`) | **2. Syntax tree** (`ast`, Python files) | **3. You, reading the code** |
+|---|---|---|---|
+| Sees | every line matching a known call shape, in any scanned extension; indentation-based loop depth; config keys by proximity; credential names | real call structure: `self.session.get(...)`, multi-line calls, true loop nesting, client aliases (`session = requests.Session()`), helpers called from a loop, and **`.env` → call-site provenance** (`BASE = os.getenv("VENDOR_BASE_URL")` used in `f"{BASE}/v2/..."`) | intent: which loop is a batch over customers, which helper fetches reference data that never changes, which branch is dead, where the same payload is bought twice |
+| Cannot see | aliases, wrappers, and any line the pattern does not spell out | anything outside Python; dynamic dispatch; code that never runs | the real count, the cost, whether the host billed at all |
+| Proof it gives | `file:line` + risk reasons | `file:line` + provenance ("`BASE` → `VENDOR_BASE_URL`") + structural nesting | "`src/batch.py:138` re-fetches one record per row, 4,400 rows, 12 distinct ids" |
+
+`inventory.json` records `found_by: ["regex", "ast"]` per call site, so the report can say
+which methods saw each row. A site found by only one of them is not wrong — it is thin
+evidence, and worth re-reading before you put a number in front of the user.
+
+**The fourth input is the runtime.** `recost` counts what actually left the process; it is
+the only one of the four that can say "44 calls hit `vendor/order_detail`, costing $0.44".
 
 **Cross-check them, every run.**
 
@@ -316,7 +324,22 @@ opposite directions.
   `file:line → endpoint → calls → cost`.
 
 Never tell the user "the scan found every call" or "the dashboard shows everything". Say
-which method produced which number, and say what neither of them could confirm.
+which method produced which number, and say what none of them could confirm.
+
+### 2c. Which stacks this is for
+
+**Python 3.9+, TypeScript / JavaScript on Node.js 18+, and Java / Kotlin on the JVM. Only
+these three.** Do not offer this guardrail for another stack: the words "it should work
+anywhere" are how a team ends up with a ceiling that was never enforced.
+
+| Stack | What the skill can actually enforce |
+|---|---|
+| **Python** | regex scan + syntax-tree scan, both brakes in-process (`requests` / `urllib3` / `httpx` / `aiohttp`), telemetry, dashboard, `.env` → call-site provenance |
+| **TypeScript / JavaScript (Node)** | regex scan, price / estimate / approval, dashboard from `@recost-dev/node` telemetry; the brake is a wrapper you add around the client |
+| **Java / Kotlin (JVM)** | regex scan, price / estimate / approval, dashboard; the brake is an interceptor on the shared `RestTemplate` / `HttpClient` bean |
+
+If the project is not one of these, say so plainly and stop — recommend a gateway-level
+quota instead of pretending a static scan is a guardrail.
 
 ---
 
@@ -324,11 +347,13 @@ which method produced which number, and say what neither of them could confirm.
 
 ```mermaid
 flowchart TB
-    subgraph STATIC["1. Discover — the code and the traffic"]
-        S1["guardrail.py scan"] --> S2["inventory.json<br/>call sites, loops, retries"]
+    subgraph STATIC["1. Discover — regex, syntax tree, you, and the traffic"]
+        S1["guardrail.py scan (regex)"] --> S2["inventory.json<br/>call sites, loops, retries"]
         S1 --> S3["config to code map<br/>.env key to file:line"]
         S1 --> S4["danger score<br/>CRITICAL / HIGH / MEDIUM / LOW"]
         S1 --> S5["credentials list<br/>test key or production key?"]
+        S8["guardrail.py scan (ast)"] --> S9["aliases, multi-line calls<br/>true nesting, env provenance"]
+        S8 --> S2
         A1["you read the code"] --> S6["repeat-fetch list<br/>the same payload, bought again"]
         A1 --> S7["intent per loop<br/>what is this a batch of?"]
         S2 --> S6
@@ -1025,21 +1050,21 @@ for order in orders:
 same way. A subprocess that performs paid work must start its own guardrail (export the
 same `GUARDRAIL_RUN_ID` and `GUARDRAIL_APPROVAL` to it).
 
-### 5.4 Non-Python stacks
+### 5.4 The other two stacks this supports
 
 The gate, the plan format, the SQL-free JSON artifacts, and the dashboard are
-language-neutral. Only the interception layer changes:
+language-neutral; only the interception layer changes. These are the only two non-Python
+stacks the skill claims:
 
-| Stack | Runtime interception |
+| Stack | Runtime interception you add |
 |---|---|
-| Node / TypeScript | `@recost-dev/node` — `init()` patches `fetch`/`http`/`https`; mirror `environment = "run:<run_id>"` and write to the same NDJSON shape |
-| JVM | wrap the shared `RestTemplate`/`HttpClient` bean in an interceptor that calls the same ceiling logic |
-| Go | wrap `http.RoundTripper` |
-| Anything with a gateway | price at the gateway, then reconcile with `guardrail.py report` |
+| TypeScript / JavaScript (Node 18+) | `@recost-dev/node` — `init()` patches `fetch`/`http`/`https`; mirror `environment = "run:<run_id>"` and write the same NDJSON shape. The spend brake is a wrapper around your client that raises before the request. |
+| Java / Kotlin (JVM) | one interceptor on the shared `RestTemplate` / `HttpClient` bean that does the same check: priced? → daily allowance? → this run's ceiling? → send. |
 
-If no SDK exists, you still **must** run Phases 1–4 and 6. Between the approval and the
-report, add a counter: the smallest honest thing is a single function that increments a
-per-endpoint counter, compares it with the approved ceiling, and raises.
+For either, you still **must** run Phases 1–4 and 6. Between the approval and the report,
+add a counter: the smallest honest thing is a single function that increments a per-endpoint
+counter, compares it with the approved ceiling, and raises. If you cannot add that
+interceptor, say so — the static gate plus the dashboard is a monitoring tool, not a brake.
 
 ### 5.5 Personalising it for this project — in this order
 

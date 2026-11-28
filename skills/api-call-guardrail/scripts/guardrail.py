@@ -28,6 +28,7 @@ Companion UI:      scripts/guardrail_dashboard.py (local monitoring dashboard)
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -44,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -824,6 +825,316 @@ def _norm_key(name: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", name.upper())
 
 
+# ---------------------------------------------------------------------------
+# Syntax-tree pass (Python)
+# ---------------------------------------------------------------------------
+#
+# The regex pass above is fast, language-neutral, and blind: it cannot tell that
+# `self.session.get(URL)` is an HTTP call, cannot see real loop nesting through a
+# helper, and cannot follow `base = os.getenv("BASE_URL")` into `f"{base}/x"`.
+# The AST pass does exactly those three things, for Python files, and merges its
+# findings into the same inventory (`found_by` says which pass saw the call).
+
+AST_HTTP_VERBS = {"get", "post", "put", "patch", "delete", "head", "options",
+                  "request", "send"}
+AST_CLIENT_TOKENS = {"requests", "httpx", "aiohttp", "urllib3", "session", "client",
+                     "http", "https", "api", "sdk", "pool", "conn", "transport",
+                     "adapter", "caller", "gateway", "service"}
+AST_CONSTRUCTORS = {"Session", "Client", "AsyncClient", "ClientSession", "PoolManager",
+                    "ProxyManager", "HTTPConnectionPool", "HTTPSConnectionPool"}
+AST_ENV_SOURCES = {"settings", "config", "cfg", "conf", "SETTINGS", "CONFIG",
+                   "environ", "os.environ", "env", "ENV"}
+# A `.get()` on one of these is a database, cache or framework lookup, not an HTTP call.
+AST_BLOCK_WORDS = {"db", "database", "sqlalchemy", "sqla", "orm", "flask", "django",
+                   "request", "redis", "cache", "store", "registry", "config", "settings",
+                   "environ", "os", "headers", "params", "args", "kwargs", "metadata",
+                   "env", "cookie", "cookies", "local", "mongo", "sqlite", "psycopg",
+                   "peewee", "sessionmaker", "queryset", "objects"}
+AST_DB_MODULES = {"flask", "django", "sqlalchemy", "redis", "pymongo", "sqlite3",
+                  "psycopg2", "asyncpg", "peewee", "flask_session", "werkzeug"}
+AST_URL_KWARGS = {"url", "params", "json", "data", "headers", "timeout", "files",
+                  "auth", "cookies", "stream"}
+
+
+def _ast_blocked(parts: List[str], blocked_names: set) -> bool:
+    if parts and parts[0] in blocked_names:
+        return True
+    for part in parts[:-1]:
+        if any(word in AST_BLOCK_WORDS for word in _ast_words(part)):
+            return True
+    return False
+
+
+def _ast_url_evidence(node: ast.Call) -> bool:
+    """A generic `.get()` is only an HTTP call if it is given a URL-ish payload."""
+    if node.args:
+        first = node.args[0]
+        if isinstance(first, ast.JoinedStr):
+            return True
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return True
+    for keyword in node.keywords or []:
+        if keyword.arg in AST_URL_KWARGS:
+            return True
+    return False
+
+
+def _ast_dotted(node: Any) -> str:
+    """`self.session.get` -> "self.session.get"; unordered/anonymous -> ""."""
+    parts: List[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    elif isinstance(node, ast.Call):
+        inner = _ast_dotted(node.func)
+        if not inner:
+            return ""
+        parts.append(inner)
+    else:
+        return ""
+    return ".".join(reversed(parts))
+
+
+def _ast_words(part: str) -> List[str]:
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", part) if w]
+
+
+def _ast_looks_like_client(parts: List[str]) -> bool:
+    for part in parts[:-1]:
+        if any(word in AST_CLIENT_TOKENS for word in _ast_words(part)):
+            return True
+    return False
+
+
+def _ast_env_key(node: Any) -> Optional[str]:
+    """The config key a value comes from: os.getenv("X"), os.environ["X"], settings.X."""
+    if isinstance(node, ast.Call):
+        name = _ast_dotted(node.func)
+        if name == "getenv" or name.endswith("os.getenv") or name.endswith(".environ.get") \
+                or name == "os.environ.get":
+            if node.args and isinstance(node.args[0], ast.Constant) \
+                    and isinstance(node.args[0].value, str):
+                return node.args[0].value
+    if isinstance(node, ast.Subscript):
+        base = _ast_dotted(node.value)
+        if base in {"os.environ", "environ", "env", "ENV"}:
+            index = node.slice
+            if isinstance(index, ast.Constant) and isinstance(index.value, str):
+                return index.value
+    if isinstance(node, ast.Attribute) and _ast_dotted(node.value) in AST_ENV_SOURCES:
+        return node.attr
+    return None
+
+
+def _ast_names(node: Any) -> set:
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _ast_urls(node: Any, limit: int = 4) -> List[str]:
+    """Literal URLs anywhere in the call, plus the literal part of an f-string."""
+    found: List[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            found.extend(URL_RE.findall(sub.value))
+        elif isinstance(sub, ast.JoinedStr):
+            literal = "".join(v.value for v in sub.values
+                              if isinstance(v, ast.Constant) and isinstance(v.value, str))
+            found.extend(URL_RE.findall(literal))
+    seen: List[str] = []
+    for url in found:
+        if url not in seen:
+            seen.append(url)
+    return seen[:limit]
+
+
+class AstScanner:
+    """Python syntax-tree pass: confirms regex hits and finds what a regex cannot."""
+
+    def __init__(self) -> None:
+        self.files_parsed = 0
+        self.files_failed = 0
+
+    def scan(self, rel: str, lines: List[str]) -> List[Dict[str, Any]]:
+        text = "\n".join(lines)
+        try:
+            tree = ast.parse(text, filename=rel)
+        except (SyntaxError, ValueError):
+            self.files_failed += 1
+            return []
+        self.files_parsed += 1
+
+        parents: Dict[Any, Any] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+
+        env = self._env_map(tree)
+        clients, blocked = self._client_names(tree)
+        called_in_loop = self._names_called_in_loops(tree, parents)
+
+        hits: List[Dict[str, Any]] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            kind = self._kind_of(node, clients, blocked)
+            if kind is None:
+                continue
+            line_no = int(getattr(node, "lineno", 0) or 0)
+            if line_no < 1 or line_no > len(lines):
+                continue
+            loops, function = [], ""
+            parent = parents.get(node)
+            while parent is not None:
+                if isinstance(parent, (ast.For, ast.AsyncFor, ast.While)):
+                    outer = int(getattr(parent, "lineno", 0) or 0)
+                    text_line = lines[outer - 1].strip()[:120] if 0 < outer <= len(lines) else ""
+                    loops.append({"line": outer, "text": text_line})
+                elif isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and not function:
+                    function = parent.name
+                parent = parents.get(parent)
+
+            keys = set()
+            direct = _ast_env_key(node)
+            if direct:
+                keys.add(direct)
+            for sub in ast.walk(node):
+                sub_key = _ast_env_key(sub)
+                if sub_key:
+                    keys.add(sub_key)
+            for name in _ast_names(node):
+                keys |= env.get(name, set())
+
+            urls = _ast_urls(node)
+            evidence_line = lines[line_no - 1].strip()[:200]
+            hits.append({
+                "id": "",
+                "file": rel,
+                "line": line_no,
+                "kind": kind,
+                "evidence": evidence_line,
+                "url_hints": urls,
+                "hosts": sorted({_split_url(u)[0] for u in urls if _split_url(u)[0]}),
+                "enclosing_loops": loops[:4],
+                "enclosing_function": function,
+                "in_loop": bool(loops),
+                "retry_hint": bool(RETRY_HINT_RE.search(evidence_line))
+                              or any(RETRY_HINT_RE.search(l)
+                                     for l in lines[max(0, line_no - 4):line_no - 1]),
+                "config_keys": sorted(keys),
+                "called_in_loop": ([{"file": rel, "line": line_no, "depth": 1}]
+                                   if function and function in called_in_loop else []),
+                "risk": "LOW",
+                "risk_reasons": [],
+                "window": [max(1, line_no - 40), min(len(lines), line_no + 40)],
+                "found_by": ["ast"],
+            })
+        return hits
+
+    @staticmethod
+    def _kind_of(node: ast.Call, clients: set, blocked_names: set) -> Optional[str]:
+        name = _ast_dotted(node.func)
+        if not name:
+            return None
+        parts = name.split(".")
+        last, head = parts[-1], parts[0]
+        if last == "create" and ("chat.completions" in name or name.endswith("messages.create")):
+            return "llm-sdk"
+        if head == "boto3" or name.startswith("boto3."):
+            return "aws-sdk"
+        if last == "urlopen":
+            return "urllib"
+        if last in AST_CONSTRUCTORS and (head in AST_CLIENT_TOKENS or head in clients):
+            return "ast-client"
+        if last not in AST_HTTP_VERBS:
+            return None
+        if _ast_blocked(parts, blocked_names):
+            return None
+        if head in {"requests", "httpx", "aiohttp", "urllib3"} or head in clients:
+            return "ast-http"
+        # `self.session.get(...)`: an HTTP-ish receiver *and* a URL-shaped call.
+        if _ast_looks_like_client(parts) and _ast_url_evidence(node):
+            return "ast-http"
+        return None
+
+    @staticmethod
+    def _env_map(tree: ast.AST) -> Dict[str, set]:
+        """`base = os.getenv("BASE_URL")` → {"base": {"BASE_URL"}}, propagated one hop."""
+        env: Dict[str, set] = {}
+        for _ in range(2):
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    continue
+                value = node.value
+                if value is None:
+                    continue
+                keys = set()
+                direct = _ast_env_key(value)
+                if direct:
+                    keys.add(direct)
+                for name in _ast_names(value):
+                    keys |= env.get(name, set())
+                if not keys:
+                    continue
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        env.setdefault(target.id, set()).update(keys)
+        return env
+
+    @staticmethod
+    def _client_names(tree: ast.AST) -> Tuple[set, set]:
+        """Aliases of HTTP clients, and names imported from ORM/framework modules.
+
+        `session = requests.Session()` makes `session.get()` an HTTP call;
+        `from flask import session` makes `session.get()` the opposite.
+        """
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                callee = _ast_dotted(node.value.func)
+                head = callee.split(".")[0]
+                last = callee.split(".")[-1] if callee else ""
+                if last in AST_CONSTRUCTORS or head in {"boto3", "httpx", "requests", "aiohttp"}:
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            names.add(target.id)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    call = item.context_expr
+                    if isinstance(call, ast.Call) and isinstance(item.optional_vars, ast.Name):
+                        if _ast_dotted(call.func).split(".")[-1] in AST_CONSTRUCTORS:
+                            names.add(item.optional_vars.id)
+
+        blocked = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in AST_DB_MODULES:
+                for alias in node.names:
+                    blocked.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in AST_DB_MODULES:
+                        blocked.add(alias.asname or alias.name.split(".")[0])
+        return names, blocked
+
+    @staticmethod
+    def _names_called_in_loops(tree: ast.AST, parents: Dict[Any, Any]) -> set:
+        names = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            parent = parents.get(node)
+            while parent is not None:
+                if isinstance(parent, (ast.For, ast.AsyncFor, ast.While)):
+                    callee = _ast_dotted(node.func)
+                    if callee:
+                        names.add(callee.split(".")[-1])
+                    break
+                parent = parents.get(parent)
+        return names
+
+
 class Scanner:
     def __init__(self, root: Path, extra_patterns: Optional[List[Dict[str, Any]]] = None) -> None:
         self.root = root
@@ -838,6 +1149,10 @@ class Scanner:
         self.credentials: Dict[str, Dict[str, Any]] = {}
         # call-graph amplification: "function called from inside a loop"
         self.loop_calls: Dict[str, List[Dict[str, Any]]] = {}
+        # syntax tree pass (Python): confirms regex hits, finds what a regex cannot
+        self.ast = AstScanner()
+        self.ast_only_sites = 0
+        self.confirmed_by_both = 0
         # compiled once: built-in shapes plus whatever this project added
         self.patterns: List[Tuple[Any, str]] = []
         self.extra_patterns: List[Dict[str, Any]] = []
@@ -877,9 +1192,14 @@ class Scanner:
             except (OSError, UnicodeDecodeError):
                 continue
 
+        self._scan_ast()
         self._link_config_to_calls()
         self._classify()
         self._attach_callgraph()
+        for index, finding in enumerate(self.findings):
+            if not finding.get("id"):
+                finding["id"] = f"API-{index + 1:04d}"
+            finding.setdefault("found_by", ["regex"])
 
         dangerous = [f for f in self.findings if f["risk"] in ("CRITICAL", "HIGH")]
         dangerous.sort(key=lambda f: (RISK_ORDER[f["risk"]], f["file"], f["line"]))
@@ -896,9 +1216,12 @@ class Scanner:
                 "with_retry": sum(1 for f in self.findings if f["retry_hint"]),
                 "critical": sum(1 for f in self.findings if f["risk"] == "CRITICAL"),
                 "high": sum(1 for f in self.findings if f["risk"] == "HIGH"),
+                "calls": len(self.findings),
                 "config_keys": len(self.config_entries),
                 "config_linked": sum(1 for f in self.findings if f.get("config_keys")),
                 "credentials": len(self.credentials),
+                "ast_only": self.ast_only_sites,
+                "confirmed_by_both": self.confirmed_by_both,
             },
             "config_map": sorted(self.config_entries.values(), key=lambda e: e["key"]),
             "credentials": sorted(self.credentials.values(), key=lambda c: c["key"]),
@@ -910,6 +1233,12 @@ class Scanner:
                 "custom": len(self.extra_patterns),
                 "custom_kinds": sorted({p["kind"] for p in self.extra_patterns}),
                 "rejected": self.bad_patterns,
+            },
+            "scan_ast": {
+                "files_parsed": self.ast.files_parsed,
+                "files_failed": self.ast.files_failed,
+                "ast_only_sites": self.ast_only_sites,
+                "confirmed_by_both": self.confirmed_by_both,
             },
         }
 
@@ -1072,6 +1401,7 @@ class Scanner:
                     "risk": "LOW",
                     "risk_reasons": [],
                     "window": [max(1, idx + 1 - 40), min(len(lines), idx + 1 + 40)],
+                    "found_by": ["regex"],
                 })
                 break
 
@@ -1087,6 +1417,56 @@ class Scanner:
         for i, f in enumerate(self.findings):
             if not f["id"]:
                 f["id"] = f"API-{i + 1:04d}"
+
+    # -- pass 2b: syntax tree (Python) -----------------------------------
+
+    def _scan_ast(self) -> None:
+        """Merge the AST pass into the regex inventory.
+
+        A hit on the same line as a regex finding enriches it (real loop nesting, the
+        enclosing function, precise `os.getenv` provenance). A hit the regex never saw
+        becomes its own finding, marked `found_by: ["ast"]` so the report can say which
+        method found it.
+        """
+        by_line = {(f["file"], f["line"]): f for f in self.findings}
+        for path in self._iter_files():
+            if path.suffix.lower() != ".py":
+                continue
+            try:
+                if path.stat().st_size > MAX_SCAN_BYTES:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if not text.strip():
+                continue
+            rel = str(path.relative_to(self.root)).replace("\\", "/")
+            for hit in self.ast.scan(rel, text.splitlines()):
+                existing = by_line.get((hit["file"], hit["line"]))
+                if existing is None:
+                    self.findings.append(hit)
+                    by_line[(hit["file"], hit["line"])] = hit
+                    self.ast_only_sites += 1
+                    continue
+                self.confirmed_by_both += 1
+                if "ast" not in existing["found_by"]:
+                    existing["found_by"].append("ast")
+                if hit["in_loop"]:
+                    existing["in_loop"] = True
+                    existing["enclosing_loops"] = hit["enclosing_loops"]
+                if hit["enclosing_function"]:
+                    existing["enclosing_function"] = hit["enclosing_function"]
+                if hit["retry_hint"]:
+                    existing["retry_hint"] = True
+                if hit["url_hints"] and not existing.get("url_hints"):
+                    existing["url_hints"] = hit["url_hints"]
+                if hit["hosts"]:
+                    existing["hosts"] = sorted(set(existing.get("hosts") or []) | set(hit["hosts"]))
+                if hit["config_keys"]:
+                    existing["config_keys"] = sorted(
+                        set(existing.get("config_keys") or []) | set(hit["config_keys"]))
+                if hit["called_in_loop"] and not existing.get("called_in_loop"):
+                    existing["called_in_loop"] = hit["called_in_loop"]
 
     # -- pass 3: linking + scoring ---------------------------------------
 
@@ -1110,7 +1490,12 @@ class Scanner:
             for entry in self.config_entries.values():
                 if entry["host"] and entry["host"] in finding["hosts"]:
                     endpoint_keys.append(entry["key"])
-            finding["config_keys"] = sorted(set(endpoint_keys)) + sorted(set(credential_keys))
+            # union, never replace: the AST pass may already have attributed a key that
+            # the ±40-line window heuristic cannot see.
+            merged = set(finding.get("config_keys") or [])
+            merged.update(endpoint_keys)
+            merged.update(credential_keys)
+            finding["config_keys"] = sorted(merged)
 
     def _classify(self) -> None:
         per_file_fanout: Dict[str, int] = {}
@@ -2010,6 +2395,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if patterns.get("custom"):
         print(f"custom shapes : {patterns['custom']} extra call pattern(s) from "
               f"config -- {', '.join(patterns.get('custom_kinds') or [])}")
+    ast_stats = result.get("scan_ast") or {}
+    if ast_stats.get("files_parsed") or ast_stats.get("files_failed"):
+        failed = ast_stats.get("files_failed") or 0
+        print(f"syntax tree   : {ast_stats.get('files_parsed', 0)} python file(s) parsed"
+              + (f", {failed} unparsable" if failed else "")
+              + f"; {summary.get('ast_only', 0)} call site(s) only the tree found, "
+                f"{summary.get('confirmed_by_both', 0)} confirmed by both")
 
     # -- credentials: ask the user about each one --------------------------
     credentials = result.get("credentials", [])

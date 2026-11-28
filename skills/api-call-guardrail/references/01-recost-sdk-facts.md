@@ -12,6 +12,13 @@ each request against a provider registry, aggregates events into time-windowed s
 and ships those summaries to a cloud API, to the VS Code extension, or — the default in
 local mode — to an NDJSON file on disk.
 
+> **recost is runtime-only.** It exposes no codebase scanner and no syntax-tree API. Version
+> 0.1.3 ships `init`, `install`, `uninstall`, `is_installed`, `ProviderRegistry`,
+> `ProviderDef`, `Aggregator`, `WindowSummary`, `MetricEntry`, `RawEvent`, `MatchResult`,
+> `BUILTIN_PROVIDERS` and the transport types — nothing that reads a source file. All code
+> scanning in this skill is `guardrail.py scan` (a regex pass plus a Python `ast` pass). Do
+> not go looking for a recost scan command; there is none.
+
 Requires Python ≥ 3.9. Extras: `recost[fastapi]`, `recost[flask]`, `recost[local]`,
 `recost[all]`.
 

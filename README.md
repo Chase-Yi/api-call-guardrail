@@ -12,7 +12,19 @@ install count registers, swap the line above for:
 
 **A skill that teaches a coding agent to prove what a program will cost before it runs — and what it actually cost afterwards.**
 
-Built on **two methods that check each other** — the [`recost`](https://pypi.org/project/recost/) SDK for runtime interception, and the coding agent's own reading of your code — wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
+Built on **three discovery methods that check each other** — a per-line regex scan, a Python syntax-tree (`ast`) scan, and the coding agent's own reading of your code — plus the [`recost`](https://pypi.org/project/recost/) SDK for runtime evidence, wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
+
+## Which projects this is for
+
+Three stacks, and only these three:
+
+| Stack | What you actually get |
+|---|---|
+| **Python 3.9+** | The whole thing. Regex scan + syntax-tree scan, in-process brakes on `requests` / `urllib3` / `httpx` / `aiohttp`, approvals, daily allowance, dashboard, and `.env` → call-site provenance. |
+| **TypeScript / JavaScript on Node.js 18+** | Regex scan, price / estimate / approval, and the dashboard fed by `@recost-dev/node` telemetry. The brake is a wrapper you add around your client. |
+| **Java / Kotlin on the JVM** | Regex scan, price / estimate / approval, and the dashboard. The brake is a servlet filter or an interceptor on the shared `RestTemplate` / `HttpClient` bean. |
+
+If your project is not one of these, this skill is not the right tool for it — the scanner may recognise a few other shapes, but we neither claim nor test the same result there.
 
 ## What it teaches an agent
 
@@ -29,7 +41,7 @@ Built on **two methods that check each other** — the [`recost`](https://pypi.o
 flowchart LR
     S["you ask for a run,<br/>or for another run"] --> G{"does that path<br/>reach a paid API?"}
     G -- no --> X["run it, nothing is billed"]
-    G -- yes --> A["find the calls, two ways<br/>scan the repo + read the code"]
+    G -- yes --> A["find the calls, three ways<br/>regex + syntax tree + reading the code"]
     A --> B["price one call<br/>your number, or the vendor page"]
     B --> C["estimate<br/>calls x price"]
     C --> D["show you the numbers<br/>you say go"]
@@ -58,20 +70,25 @@ A limit on a single run cannot fix this: twenty runs that each stay under the li
 up. This skill therefore enforces **two** brakes — a ceiling per run, and a daily allowance
 per endpoint.
 
-## Two methods, not one
+## Three ways to find a call, and none of them alone
 
-Nothing here trusts a single source of truth. Every paid call has to be found twice — once in
-the code, once in the traffic — and the two answers have to agree.
+Nothing here trusts a single source of truth. A paid call has to be found by the scanner
+**twice** — the per-line regex and the Python syntax tree — and then understood by the agent;
+only the runtime can say it actually fired. The answers have to agree.
 
-| Method | What it contributes | Where it stops |
+| Discovery method | What it contributes | Where it stops |
 |---|---|---|
-| **`recost` runtime interception** | counts and prices every request that actually leaves the process, per endpoint, per run, with errors and latency | it sees traffic, not code. It cannot say which line sent a request, what a loop means, or that the same payload will be bought again tomorrow |
-| **Coding-agent exploration + `guardrail.py scan`** | reads the repository: `file:line` for every call site, the `.env` key that decides the host, loops and retries in the caller chain, the credentials, and whether a call re-fetches data that never changes | it reads code that may never run. A convincing scan can still miss a request that only the runtime will see |
+| **Regex scan** (`guardrail.py scan`) | every line that matches a known call shape — `requests`, `httpx`, `fetch`/`axios`, `HttpClient`/`RestTemplate`, `Invoke-RestMethod`, `curl` — with calls per file, indentation-based loop depth, config keys by proximity, and the credential list (names only) | blind to aliases, wrappers and anything the pattern does not spell out |
+| **Syntax-tree scan** (`ast`, Python files) | real structure: `self.session.get(...)`, multi-line calls, true loop nesting, client aliases (`session = requests.Session()`), helpers called from a loop, and **`.env` → call-site provenance** (`BASE = os.getenv("VENDOR_BASE_URL")` → `f"{BASE}/v2/..."`) | Python only, and still only code — not what runs |
+| **Coding-agent exploration** | intent: what a loop is a batch of, which fetch re-buys data that never changes, which branch is dead, what the numbers mean | no counts, no cost |
+| **`recost` runtime interception** | the traffic itself: requests that actually left the process, per endpoint, per run, with errors and latency | sees traffic, not code; no line, no intent, no forecast |
 
-The agent is instructed to cross-check them: an endpoint in telemetry with no call site in the
-inventory is drift to chase; a call count the code cannot explain is a loop nobody has found
-yet. What comes back is a row per call site — `file:line → endpoint → calls → cost` — not a
-total that hides where the money went.
+Every call site in `.api-guardrail/inventory.json` records **which method saw it**
+(`found_by: ["regex", "ast"]`), so the report can say how solid each row is. The agent is
+instructed to cross-check them: an endpoint in telemetry with no call site in the inventory is
+drift to chase; a call count the code cannot explain is a loop nobody has found yet. What
+comes back is a row per call site — `file:line → endpoint → calls → cost` — not a total that
+hides where the money went.
 
 ### The repetition worth catching first
 
@@ -104,10 +121,12 @@ cannot obtain on its own.
 
 ## Core capabilities
 
-- **Two-method discovery.** The scanner lists every outbound call site with the loops and
-  retry wrappers around it; the agent reads the same code for intent — what the loop is a
-  batch of, which fetch is repeated, which branch is dead — and the two answers are
-  cross-checked before anything runs.
+- **Three-method discovery.** A per-line regex scan lists every outbound call site with the
+  loops and retry wrappers around it; a Python syntax-tree pass finds what a regex cannot
+  (client aliases, multi-line calls, real loop nesting, `.env` → call-site provenance); and the
+  agent reads the same code for intent — what the loop is a batch of, which fetch is repeated,
+  which branch is dead. All three answers are cross-checked against the runtime before anything
+  runs.
 - **Personalisation without a fork.** A project can teach the scanner its own client shape
   (`scan.extra_call_patterns`), price its own hosts, or wrap an opaque client — all in its
   own config and code. A genuine change of shape goes into a **vendored** copy under
@@ -165,7 +184,9 @@ Yes, and the skill is built so you can check it rather than trust it:
 - an HTTP client recost can patch: `requests`/`urllib3`, `httpx`, or `aiohttp`
 
 The gate itself is standard-library only. `recost` is needed to observe traffic; a call that
-no interceptor can see is metered explicitly by the application.
+no interceptor can see is metered explicitly by the application. For the other two stacks in
+the scope table above (Node, JVM) you install nothing here: you run the CLI, and you add the
+interceptor yourself — without it there is no brake.
 
 ## Design principles
 

@@ -1,11 +1,14 @@
 # 02 — Discovery playbook
 
 Goal: produce a defensible list of *every* place the code can spend money, and the loop
-structure around each one. Two things produce that list together: `guardrail.py scan` (and
-`recost` at runtime) finds the shapes and the real traffic; your own reading of the code finds
-the intent — what each loop is a batch of, and which calls buy data that never changes.
-Neither alone is enough. This document covers what the scanner cannot see and how to close
-the gap.
+structure around each one. Two scanners produce that list together: the per-line regex pass
+(fast, every scanned extension) and the Python `ast` pass (aliases, multi-line calls, true
+nesting, `.env` → call-site provenance). Both write into `inventory.json`, which records
+`found_by` per call site. Then your own reading adds the intent — what each loop is a batch
+of, and which calls buy data that never changes. No single method is enough. This document
+covers what the scanners cannot see and how to close the gap.
+
+recost is *not* a code scanner: it is the runtime interceptor that proves what fired.
 
 ## 1. The five questions
 
