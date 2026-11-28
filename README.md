@@ -52,6 +52,7 @@ Everything else is generated in the project under guardrail:
 .api-guardrail/
   registry.json            keys, call types, risk, optional prices, policy
   daily/YYYY-MM-DD.jsonl   actual attempts, one JSON line per call
+  temp/<project>-<time>/   retained instrumented copy for user review (git-ignored)
 ```
 
 No secret values go into either file.
@@ -96,9 +97,10 @@ registry fields should remain.
 - Production keys are called out; unknown key environment is treated as production.
 - Every outbound attempt is counted once; retries count.
 - Actual reporting is daily, never per-run.
-- The original source is never instrumented: a disposable copy is created, run, and removed.
+- The original source is never instrumented: a copy is created under `.api-guardrail/temp/`,
+  run, and retained for inspection. It is ignored by git and can be deleted by the user.
 - Project writes stay inside `.api-guardrail/`; the only outside write is the agent's memory
-  document, plus the temporary copy that is removed after the run.
+  document.
 - No external price lookup, no remote scripts, no telemetry.
 
 See [SECURITY.md](SECURITY.md) for the side-effect boundary.

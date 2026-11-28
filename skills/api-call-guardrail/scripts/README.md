@@ -38,9 +38,9 @@ every refresh, so a price added later updates the cost without rerunning the pro
 
 ## Python counter
 
-Copy `api_call_counter.py` into the **disposable instrumented copy**, never into the
-user's original source tree. Call the recorder in the one wrapper that actually sends the
-request:
+Copy `api_call_counter.py` into the instrumented copy under
+`.api-guardrail/temp/<project>-<time>/`, never into the user's original source tree.
+Call the recorder in the one wrapper that actually sends the request:
 
 ```python
 from api_call_counter import record_api_call

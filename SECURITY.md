@@ -16,11 +16,12 @@ memory document, as required by the skill.
 - No credentials are requested by the skill.
 - No runtime dependency, package install, remote script, or post-install action.
 - No counter injection or source edits in the original project. Counting happens only in a
-  disposable copy, which is removed after the run.
+  copy retained under `.api-guardrail/temp/`; the original source remains unchanged.
 - No changes to project files, settings, or the host outside `.api-guardrail/`.
-- Outside writes are limited to the agent's own long-term memory document and the disposable
-  instrumented copy, which is removed after the run. Memory contains process notes, dates,
-  project paths, API types, price-update notes, and daily totals, never secrets or payloads.
+- Outside writes are limited to the agent's own long-term memory document. The instrumented
+  copy stays under `.api-guardrail/temp/`, is git-ignored, and can be deleted by the user.
+  Memory contains process notes, dates, project paths, API types, price-update notes, and daily
+  totals, never secrets or payloads.
 - No hidden state: the project record and daily ledger are plain JSON/JSONL.
 - No deletion or editing of daily counts by the agent to make a result look better.
 
@@ -31,7 +32,7 @@ memory document, as required by the skill.
 | `.api-guardrail/registry.json` | API types, key names, test/production classification, risk, optional prices, and standing policy. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count. No payloads or secrets. |
 | Agent long-term memory | The marked standing procedure plus last-enforced date, project path, API types, and daily total. Use the native memory tool; fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md`. |
-| Temporary instrumented copy | A disposable copy of the project used only for counting. It is removed after the run; the original source must remain unchanged. |
+| `.api-guardrail/temp/<project>-<time>/` | A retained instrumented copy used only for counting. The original source must remain unchanged; the temp directory is git-ignored and the user can delete it. |
 | `scripts/dashboard_template.py` | The reviewed dashboard UI; the agent may adapt its presentation if needed. |
 
 Deleting the project's `.api-guardrail/` folder removes the skill's project-level record and

@@ -1,6 +1,9 @@
 # local daily counts are evidence, not source
 .api-guardrail/daily/
 
+# disposable instrumented copies are retained for review, not committed
+.api-guardrail/temp/
+
 # keep the project record (registry.json) and policy reviewable in git
 # .api-guardrail/registry.json is intentionally not ignored
 

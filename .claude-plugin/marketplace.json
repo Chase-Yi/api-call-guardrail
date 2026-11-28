@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "API call cost and call-count discipline for Python and TypeScript/JavaScript projects, with a local daily dashboard.",
-    "version": "2.3.3"
+    "version": "2.3.4"
   },
   "plugins": [
     {
@@ -13,7 +13,7 @@
       "source": "./",
       "skills": ["./skills/api-call-guardrail"],
       "description": "Find API keys and call types in Python and TypeScript/JavaScript projects, assess risk, ask test/production and optional prices, persist the process to long-term memory, require confirmation, and report daily actual counts from a local dashboard.",
-      "version": "2.3.3",
+      "version": "2.3.4",
       "author": {
         "name": "Chase Chen"
       },

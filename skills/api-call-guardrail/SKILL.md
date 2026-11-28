@@ -40,9 +40,9 @@ license: MIT
 >    wait for an explicit "Run"; price is optional and a missing price never blocks a run.
 >    If a price arrives later, merge it into the registry and refresh the dashboard; do not
 >    rerun the program just to price it.
-> 5. Start the local daily dashboard, instrument a disposable copy (never the original
->    program), count every outbound attempt (retries included) once, and report daily
->    cumulative totals by API type after the run.
+> 5. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
+>    the original program), count every outbound attempt (retries included) once, and report
+>    daily cumulative totals by API type after the run.
 > 6. Never store or print secret values; never invent a price; never present a per-run total.
 > 7. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >    project path, and daily totals, so the next task starts from the same discipline.
@@ -100,9 +100,10 @@ runtime requires an adapter.
 10. **Prices come only from the user or their invoice.** No other source is used.
 11. **Never delete or edit the daily ledger to make a result look better.** Only the user may
     reset it.
-12. **Never instrument the original program.** Copy the working tree to a disposable location,
-    instrument only that copy, run the copy, and remove it afterward. The original source must
-    be byte-for-byte unchanged when the run finishes.
+12. **Never instrument the original program.** Copy the working tree to
+    `.api-guardrail/temp/<project>-<timestamp>/`, instrument only that retained copy, and run
+    the copy. The original source must be byte-for-byte unchanged when the run finishes; never
+    put the instrumented copy in the source tree.
 
 ## 2. Phase 0 — Read the project record and long-term memory
 
@@ -538,19 +539,20 @@ Then ask exactly one question:
 Proceed only on an explicit **Run**. If the scope changes after confirmation, repeat the
 table and the question.
 
-## 7. Phase 5 — Count actual calls in a disposable copy
+## 7. Phase 5 — Count actual calls in an instrumented copy
 
-Never add the counter to the user's original source. First create a disposable working copy of
-the program, then instrument only that copy. This keeps the user's repository clean and makes
-the count reproducible.
+Never add the counter to the user's original source. First create a copy under
+`.api-guardrail/temp/`, then instrument only that copy. This keeps the user's source tree clean,
+makes the count reproducible, and leaves the edited copy available for inspection.
 
 ### 7.1 Prepare the copy
 
-1. Create a temporary directory outside the project, for example under the OS temp directory.
-   Name it with the project name and a timestamp; do not reuse a previous copy.
+1. Create the copy under `.api-guardrail/temp/<project>-<timestamp>/`. Keep it inside the
+   project so the user can inspect the exact counter edits later; never put it in the source
+   tree. Do not reuse a previous copy.
 2. Copy the working tree, including uncommitted source and configuration, but exclude `.git`,
-   `.env` and other secret-bearing files, `node_modules`, `.venv`, `venv`, `dist`, `build`,
-   caches, logs, and other generated files. Preserve relative paths.
+   `.api-guardrail`, `.env` and other secret-bearing files, `node_modules`, `.venv`, `venv`,
+   `dist`, `build`, caches, logs, and other generated files. Preserve relative paths.
 3. Do not duplicate secrets. Use the original interpreter/environment and link dependency
    directories read-only (`node_modules`, virtualenv) into the copy if the program needs them.
    If the program loads a project `.env` by relative path, link that file read-only or supply
@@ -560,10 +562,13 @@ the count reproducible.
    changes caused by you, or record source-file hashes for a non-git project.
 5. Add the counter to the **copy's** central wrapper only. Call it once immediately before each
    outbound attempt, including retries and failed attempts. Do not add counters at every caller.
+   Add a short `INSTRUMENTATION.md` in the copy listing the original path, date, files changed,
+   counter insertion points, and the `API_GUARDRAIL_ROOT` value.
 6. Run the copy with `API_GUARDRAIL_ROOT` set to the **original project root**, so the ledger
    stays in the original project's `.api-guardrail/daily/` directory.
-7. After the run, keep the dashboard running for the report, then remove the disposable copy
-   in a `finally`/cleanup step even when the run fails.
+7. Keep the dashboard running for the report. Keep the copy under `.api-guardrail/temp/` for
+   user review; do not delete it automatically. Do not commit it; `.gitignore` excludes the
+   temp directory.
 8. Re-check the original: `git diff --name-only` (or the recorded hashes) must show that the
    source did not change. If it did, stop and report the leaked edit; do not delete evidence.
 
@@ -712,8 +717,8 @@ a secret value, credential, request payload, or response body in memory.
 - [ ] `.api-guardrail/registry.json` contains the policy and is read at the start of later tasks.
 - [ ] The pre-run estimate table showed call counts and the user explicitly said **Run**.
 - [ ] Missing prices were shown as `Unknown` and were not treated as a blocker.
-- [ ] The counter was added only to a disposable copy; the original source is unchanged.
-- [ ] The disposable copy was removed after the run.
+- [ ] The counter was added only to a copy under `.api-guardrail/temp/`; the original source is unchanged.
+- [ ] The retained copy has `INSTRUMENTATION.md` and is excluded from git.
 - [ ] The central counter records every outbound attempt in the daily ledger.
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
