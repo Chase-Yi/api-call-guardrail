@@ -10,7 +10,7 @@ Expose these four tools. Keep the names stable across agents so prompts transfer
 ```jsonc
 {
   "name": "scan_api_usage",
-  "description": "Static discovery: maps .env / settings keys to the code that reads them, and returns every call site scored by how many requests it can cause (CRITICAL/HIGH/MEDIUM/LOW) with reasons. Call this first; report the dangerous list to the user before estimating.",
+  "description": "Static discovery: maps .env / settings keys to the code that reads them, and returns every call site scored by how many requests it can cause (CRITICAL/HIGH/MEDIUM/LOW) with reasons. Call this first, then read the code around each hit: the scan finds the shape, you find the intent and the calls that re-buy data that cannot have changed. Report both lists to the user before estimating.",
   "parameters": {
     "type": "object",
     "properties": {

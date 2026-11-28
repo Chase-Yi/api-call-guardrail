@@ -12,7 +12,7 @@ install count registers, swap the line above for:
 
 **A skill that teaches a coding agent to prove what a program will cost before it runs — and what it actually cost afterwards.**
 
-Built on the [`recost`](https://pypi.org/project/recost/) Python SDK for runtime interception, wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
+Built on **two methods that check each other** — the [`recost`](https://pypi.org/project/recost/) SDK for runtime interception, and the coding agent's own reading of your code — wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
 
 ## What it teaches an agent
 
@@ -23,12 +23,13 @@ Built on the [`recost`](https://pypi.org/project/recost/) Python SDK for runtime
 | 3 | **Spot dangerous code** | The agent scores every call site and names the ones that can multiply: nested loops, retry wrappers, and helpers that are themselves called from inside a loop. |
 | 4 | **Show the numbers before spending** | The agent prints the estimated call count and cost, waits for a go-ahead, then runs under a hard ceiling and a daily allowance. |
 | 5 | **Treat every API key as a risk** | For each key it finds, the agent asks: **test key or production key?** For a production key it warns you, recommends revoking and rotating it, and suggests a mock API for development and tests. |
+| 6 | **Stop paying for the same data twice** | A call that re-fetches data which cannot have changed — a reference table, one detail record fished out per row — is named with its `file:line` and the cost of the repetition, plus the record-once-and-replay alternative for you to review. |
 
 ```mermaid
 flowchart LR
     S["you ask for a run,<br/>or for another run"] --> G{"does that path<br/>reach a paid API?"}
     G -- no --> X["run it, nothing is billed"]
-    G -- yes --> A["find the calls<br/>config map, danger score, keys"]
+    G -- yes --> A["find the calls, two ways<br/>scan the repo + read the code"]
     A --> B["price one call<br/>your number, or the vendor page"]
     B --> C["estimate<br/>calls x price"]
     C --> D["show you the numbers<br/>you say go"]
@@ -57,6 +58,30 @@ A limit on a single run cannot fix this: twenty runs that each stay under the li
 up. This skill therefore enforces **two** brakes — a ceiling per run, and a daily allowance
 per endpoint.
 
+## Two methods, not one
+
+Nothing here trusts a single source of truth. Every paid call has to be found twice — once in
+the code, once in the traffic — and the two answers have to agree.
+
+| Method | What it contributes | Where it stops |
+|---|---|---|
+| **`recost` runtime interception** | counts and prices every request that actually leaves the process, per endpoint, per run, with errors and latency | it sees traffic, not code. It cannot say which line sent a request, what a loop means, or that the same payload will be bought again tomorrow |
+| **Coding-agent exploration + `guardrail.py scan`** | reads the repository: `file:line` for every call site, the `.env` key that decides the host, loops and retries in the caller chain, the credentials, and whether a call re-fetches data that never changes | it reads code that may never run. A convincing scan can still miss a request that only the runtime will see |
+
+The agent is instructed to cross-check them: an endpoint in telemetry with no call site in the
+inventory is drift to chase; a call count the code cannot explain is a loop nobody has found
+yet. What comes back is a row per call site — `file:line → endpoint → calls → cost` — not a
+total that hides where the money went.
+
+### The repetition worth catching first
+
+The most expensive shape is not a nested loop. It is a correct-looking call that fetches data
+which never changes — a country list, a drug dictionary, one detail record per row — bought
+again on every execution. The agent is told to name those sites with their `file:line`, put
+the cost of the repetition beside them (`4,400 calls, $44 per run, 12 distinct payloads`), and
+recommend the cheap version: keep exactly one real response on disk, replay it in development
+and tests, and re-record only when the payload is supposed to change. It proposes; you decide.
+
 ## What the agent does, and what you do
 
 The skill is written for the agent. You answer two questions and then read the result.
@@ -66,6 +91,7 @@ The skill is written for the agent. You answer two questions and then read the r
 | Notices when your request is really "run it again", and says what the repetition costs before touching the code | Decides: mock, smaller scope, or run |
 | Puts the program under the runtime, then verifies the brakes are actually wired | — |
 | Scans the repository: which config keys reach which code, which call sites can multiply, which API keys exist | Reads the danger list; says test or production for each key |
+| Names the call sites that buy the same payload over and over, with the line and the cost | Reviews them, and decides whether to switch that path to a recorded fixture |
 | Works out the real cost of one API call — asks you, or looks it up on the vendor's pricing page | Gives a price, or tells it to look one up |
 | Multiplies the call count and shows the estimate, the ceiling and the daily allowance | Says go, reduce scope, or cancel |
 | Runs once under those limits, then opens the dashboard | Reads calls, cost and the delta |
@@ -78,12 +104,18 @@ cannot obtain on its own.
 
 ## Core capabilities
 
-- **Static discovery.** Every outbound call site, plus the loops and retry wrappers around it.
+- **Two-method discovery.** The scanner lists every outbound call site with the loops and
+  retry wrappers around it; the agent reads the same code for intent — what the loop is a
+  batch of, which fetch is repeated, which branch is dead — and the two answers are
+  cross-checked before anything runs.
 - **Config reverse-mapping.** `.env`, YAML, TOML, INI and properties keys are traced to the
   code that reads them, so a host that never appears in the source is still found. Secret
   values are never printed.
 - **Danger scoring.** Each call site is rated by how many requests it can cause, including
   the case where the multiplication happens in the caller rather than at the call site.
+- **Repeat-fetch detection.** A call that re-fetches data which cannot have changed is
+  reported with its `file:line` and the cost of the repetition, plus the record-once-and-
+  replay alternative to put in front of you.
 - **Credential triage.** Every key-like setting is listed with where it is declared and read,
   so the agent can ask about each one and warn on production keys.
 - **Price catalog with provenance.** Every price carries where it came from: your invoice, a

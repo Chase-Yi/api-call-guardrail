@@ -141,5 +141,9 @@ are: stop, reduce scope, or ask the user whether to raise the cap.
 - Prefer a 1-account / 1-payload smoke run, priced and approved, before the full batch.
 - If the paid path has no record/replay test fixture, propose adding one — it removes the
   recurring cost entirely.
+- **Never pay twice for the same payload.** If a call re-fetches data that cannot have
+  changed — a reference table, one detail record per row — say so with the `file:line` and
+  the cost of the repetition, and propose recording one real response and replaying it from
+  a local fixture for all later development and tests. Propose it; do not add it silently.
 - If the estimate is large, name the dominant multiplier and say what happens if it doubles.
 - Keep `.api-guardrail/pricing.json` and the plans committed so the next run is fast.

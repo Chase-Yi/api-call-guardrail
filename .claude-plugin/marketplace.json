@@ -5,14 +5,14 @@
   },
   "metadata": {
     "description": "Guardrails for coding agents that spend money on APIs.",
-    "version": "1.8.2"
+    "version": "1.8.3"
   },
   "plugins": [
     {
       "name": "api-cost-guardrail",
       "source": "./",
       "description": "Count and price every paid API call, flag loop and retry code that multiplies them, gate runs behind an approval and a spend ceiling, and warn about production API keys.",
-      "version": "1.8.2",
+      "version": "1.8.3",
       "author": {
         "name": "Chase Chen"
       },

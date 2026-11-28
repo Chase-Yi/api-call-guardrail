@@ -1,10 +1,13 @@
 # 02 — Discovery playbook
 
 Goal: produce a defensible list of *every* place the code can spend money, and the loop
-structure around each one. `guardrail.py scan` automates the first pass; this document
-covers what it cannot see and how to close the gap.
+structure around each one. Two things produce that list together: `guardrail.py scan` (and
+`recost` at runtime) finds the shapes and the real traffic; your own reading of the code finds
+the intent — what each loop is a batch of, and which calls buy data that never changes.
+Neither alone is enough. This document covers what the scanner cannot see and how to close
+the gap.
 
-## 1. The four questions
+## 1. The five questions
 
 For every call site you find, answer:
 
@@ -17,6 +20,9 @@ For every call site you find, answer:
    the cost of a failing path, and failures cluster.
 4. **Is it paginated?** `page_size` and `max_pages` are multipliers that usually hide in
    constants or defaults.
+5. **Could the answer be the same as last time?** If the response cannot have changed —
+   reference data, one record per row, a payload already on disk — the call is buying
+   identical bytes. Report the line and propose record-once-and-replay; see §4d.
 
 ## 2. Where call sites hide
 
@@ -185,6 +191,43 @@ git ls-files | grep -Ei '\.env$|\.env\.' # a committed .env is a leak
 ```
 
 Never print a key, never put one in a plan or report, and never "temporarily" hard-code one.
+
+## 4d. The same payload, bought twice
+
+The scanner scores a call site by *how many* requests it can cause. It cannot see *whether
+the same request is worth making at all* — that is the reading job, and it is where the
+largest, easiest savings are.
+
+A call is a repeat fetch when the response cannot have changed since the last call:
+
+| Shape | Example |
+|---|---|
+| Loop variable unused | `for account in accounts: client.get("/v2/reference/drugs")` |
+| One record per row | `for row in rows: client.get(f"/v2/drugs/{row['id']}")` where the table repeats ids |
+| Reference data fetched live | country lists, category trees, dictionaries, exchange rates, model catalogues |
+| Startup call repeated by every command | warm-up, token refresh, "ping", schema probe |
+| Re-fetch per page / per retry / per validation | pagination that refetches the first page, a retry that re-buys a success |
+| Cache lookup after the request | `data = get(); if data in cache: ...` — the order is wrong |
+
+How to report one:
+
+```
+REPEATED FETCH  src/batch.py:138  GET /v2/drugs/detail
+                inside `for row in rows` (4,400 rows, 12 distinct ids)
+                4,400 calls/run = $44.00/run for 12 distinct payloads, identical every run
+                -> recommended: record one real response, replay it from a fixture
+```
+
+Rules for the recommendation:
+
+- **Point at the line first.** The user decides whether the repetition is worth removing; you
+  never edit the call site on your own initiative.
+- **One real response on disk beats a cache you invent.** A fixture is reviewable, testable
+  and survives a restart; a hidden memo can change results and mask vendor changes.
+- **Re-record deliberately**, when the payload is supposed to change (schema, new id, a feed
+  with a date). Say when that is.
+- **Quantify it**, in calls and money, per run and per day: "4,400 calls and $44 per run
+  become one call once".
 
 ## 5. Token-priced endpoints
 

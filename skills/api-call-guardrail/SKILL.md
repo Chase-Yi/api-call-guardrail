@@ -7,11 +7,14 @@ description: >
   reaches a paid API; whenever a task involves loops, retries, batches, pagination, or
   concurrency over a paid endpoint; or whenever the user asks for call-count estimates,
   cost estimates, spend limits, budget alerts, or a local API monitoring dashboard.
-  It combines static discovery of call sites with the `recost` Python SDK for runtime
-  interception, then enforces a mandatory human confirmation gate, a runtime circuit
-  breaker, and a local dashboard that opens after every run.
+  It pairs two detection methods that check each other: `guardrail.py scan` plus your own
+  reading of the code (file:line for every call site, loops, retries, config-to-code map,
+  credentials, and calls that re-fetch data which cannot have changed), and the `recost`
+  Python SDK for runtime interception of what actually fired. It then enforces a mandatory
+  human confirmation gate, a runtime circuit breaker, and a local dashboard that opens after
+  every run.
 license: MIT
-version: 1.8.2
+version: 1.8.3
 ---
 
 # API Cost Guardrail
@@ -22,7 +25,7 @@ version: 1.8.2
 |---|---|---|
 | 1 | **Refuse to re-run a paid loop on autopilot** | When the instruction means executing a billable program again — fix and re-run, retry, re-run the batch, "just once more" — the agent stops, loads this skill, and puts the risk and the numbers in front of the user. It never obeys its way into a large bill. |
 | 2 | **Watch every paid API call** | Count the calls, price them, and report the real cost of each run and of each day, per endpoint. |
-| 3 | **Spot dangerous code** | A call inside nested loops, inside a retry wrapper, or inside a helper that is itself called from a loop turns one action into thousands of billed requests. The agent finds those lines and names them. |
+| 3 | **Spot dangerous code** | A call inside nested loops, inside a retry wrapper, or inside a helper that is itself called from a loop turns one action into thousands of billed requests — and so does a call that re-fetches data which never changes. The agent finds those lines, names them, and proposes the cheap fix for the second kind. |
 | 4 | **Show the numbers before spending** | Show the estimated call count and cost, wait for a go-ahead, then run under a hard ceiling and a daily allowance. **If no unit price exists, run count-only:** say plainly that only calls are tracked, ask the user for the call ceiling, and never let the run appear to cost $0. |
 | 5 | **Treat every API key as a risk** | Ask, for each key found in the project, whether it is a **test** key or a **production** key. For a production key: warn the user, recommend revoking and rotating it, and suggest using a mock API for development and tests. |
 
@@ -192,7 +195,7 @@ These are not suggestions. Violating any one of them invalidates the run.
 | # | Law | What it forbids |
 |---|---|---|
 | 0 | **Never repeat a paid run without a new decision.** If the instruction would execute the same billable program a second or nth time, stop and escalate with numbers (§1b). | "I'll just run it once more to check." |
-| 1 | **Discover before you run.** Static-scan the repository for outbound call sites before the first execution. | "I'll just run it and see." |
+| 1 | **Discover before you run — twice.** Scan the repository for outbound call sites **and** read them yourself before the first execution: the scanner finds the shape, you find the intent (§2b). | "I'll just run it and see", or a report whose call count came from only one of the two methods. |
 | 2 | **A price is never assumed, and it always means one API call.** When a price exists, it must be the real charge for **a single call**, with a `source`: the user's number, an invoice line, or a public pricing page. recost's built-in numbers are rough averages and are never used as a budget figure. **When no price exists, do not invent one — and do not block the work either:** say so, and run count-only under a call ceiling the user sets (Phase 2). | Guessing a price, defaulting to `$0`, citing `recost:builtin` as if it were the vendor's price, budgeting with a per-record figure as if it were per-call, or refusing to run at all when the user simply does not know the price. |
 | 3 | **The estimate is an explicit arithmetic chain.** Every multiplier is named and sourced. | A single opaque "about $200" number. |
 | 4 | **The numbers are shown before every run.** The agent prints the estimated call count and cost, waits for a go-ahead, then mints the approval itself — it never makes the user supply a budget, a cap, or a TTL. | Running without showing the estimate; or asking the user to do arithmetic or pick limits. |
@@ -289,17 +292,44 @@ When in doubt, use it. Scanning a repository costs nothing; missing a ceiling ca
 > *static* question. Do both. Static analysis finds the call sites; the runtime proves
 > what actually fired.
 
+### 2b. Two methods, and you need both
+
+Finding every paid call in a real repository is not one job. It is two, and they fail in
+opposite directions.
+
+| | **The tool: `recost` interception + `guardrail.py scan`** | **You: reading the code** |
+|---|---|---|
+| Sees | every request that actually leaves the process — calls, cost, errors, latency per endpoint — plus the static inventory: `file:line`, loops, retries, the config→code map, credentials | what each call *is for*: which loop is a batch over customers, which helper fetches reference data that never changes, which branch is dead, where the same payload is bought twice |
+| Cannot see | which line a request came from; intent; a fetch repeated 4,400 times because the loop sits in the caller of the caller; code that never executed | a request that fired through a transport nobody spotted; the real count; whether the host billed at all |
+| Proof it gives | "44 calls hit `vendor/detail`, costing $0.44" | "`src/batch.py:138` re-fetches one detail record per row, 4,400 rows, 12 distinct ids" |
+
+**Cross-check them, every run.**
+
+- **Code → traffic.** Every endpoint in the plan must appear in telemetry. An endpoint in
+  telemetry that is in no plan and no inventory is drift: find the line before you report.
+- **Traffic → code.** A count the code cannot explain (`scan` shows one call site,
+  telemetry shows 4,000 calls) is a loop you have not found. Follow the caller chain.
+- **Neither answer is a report on its own.** A count without a `file:line` is unexplainable;
+  a `file:line` without a count is unpriced. The deliverable is one row per call site:
+  `file:line → endpoint → calls → cost`.
+
+Never tell the user "the scan found every call" or "the dashboard shows everything". Say
+which method produced which number, and say what neither of them could confirm.
+
 ---
 
 ## 3. Mental model
 
 ```mermaid
 flowchart TB
-    subgraph STATIC["1. Static — where the money can leave"]
+    subgraph STATIC["1. Discover — the code and the traffic"]
         S1["guardrail.py scan"] --> S2["inventory.json<br/>call sites, loops, retries"]
         S1 --> S3["config to code map<br/>.env key to file:line"]
         S1 --> S4["danger score<br/>CRITICAL / HIGH / MEDIUM / LOW"]
         S1 --> S5["credentials list<br/>test key or production key?"]
+        A1["you read the code"] --> S6["repeat-fetch list<br/>the same payload, bought again"]
+        A1 --> S7["intent per loop<br/>what is this a batch of?"]
+        S2 --> S6
     end
 
     subgraph MONEY["2. Money — what one run will cost"]
@@ -330,6 +360,10 @@ flowchart TB
     R6 --> E1
 ```
 
+Step 1 is two methods, not one: the scanner and the runtime find the shapes and the traffic,
+you find the intent (§2b). A plan built from only one of them is an estimate of the wrong
+thing.
+
 **The cost equation this skill enforces:**
 
 $$
@@ -350,7 +384,7 @@ factor, and bound both the run and the day.
 | Phase | Command | Artifact | Gate |
 |---|---|---|---|
 | 0. Instrument | edit the entrypoint: `import guardrail_runtime as guardrail` then `guardrail.start()` | the program under test | `guardrail.py check` exits `0` |
-| 1. Discover | `guardrail.py scan` | `.api-guardrail/inventory.json` | you know every call site, every loop, and every API key's environment |
+| 1. Discover | `guardrail.py scan` **and** read the code yourself (§2b, Phase 1b) | `.api-guardrail/inventory.json` | you know every call site, every loop, every API key's environment — and every call that re-buys data that cannot have changed |
 | 2. Price | `guardrail.py price --set …` | `.api-guardrail/pricing.json` | every endpoint priced **per single call**, with a real `source` |
 | 2b. Allowance | `guardrail.py limits --set …` | `.api-guardrail/config.json` → `daily_limits` | every billable endpoint has a daily cap |
 | 3. Estimate | `guardrail.py estimate --plan …` | `.api-guardrail/estimates/*.json` | exit code 0 (not 3), no daily-cap warnings |
@@ -519,7 +553,7 @@ continue. The warning is mandatory; the decision is theirs. Never print, log, or
 key value itself, and never write it into a plan, an approval, or a report.
 
 **Show the danger list before anything else.** It is the part of the report that
-changes decisions. Then answer these four questions in writing before you estimate:
+changes decisions. Then answer these five questions in writing before you estimate:
 
 1. Which call sites are on the path I am about to run?
 2. Which of them sit inside a loop, a retry wrapper, or a concurrency pool?
@@ -527,11 +561,67 @@ changes decisions. Then answer these four questions in writing before you estima
    (a flag, a config file, a row count, a constant)?
 4. Which of those calls are billable, and which are free/internal? Internal and
    `localhost` calls are excluded by the runtime; billable ones are not.
+5. Which of them re-fetch data that cannot have changed since the last call? (Phase 1b.)
 
 If the scanner misses a call site — dynamic dispatch, a vendored SDK, a host assembled at
 runtime from three config keys — add it manually to the plan and note the file and line.
 **The inventory is evidence, not an oracle.** Report what it found and what it could not
-prove.
+prove. This is the half of the job the runtime cannot do for you: it can count a request it
+never saw in the source, but it can never tell the user which line to open.
+
+### Phase 1b — The same payload, bought twice
+
+The most expensive shape in a repository is not a nested loop. It is a correct-looking call
+that fetches data which never changes — one reference record per row, on every execution.
+The code review passes, the tests pass, and the vendor bills for identical bytes every time.
+
+**Recognise it.** Any one of these is a hit:
+
+- a call inside a loop whose arguments do not depend on the loop variable
+  (`for account in accounts: client.get("/reference/drugs")`);
+- the same URL fetched in several places, or re-fetched per page, per retry, per validation;
+- reference data fetched live on every run: country lists, drug or product dictionaries,
+  category trees, exchange rates, model catalogues, schema/ID lookups;
+- a "warm-up", "connectivity check" or "token refresh" call that every command repeats;
+- a cache lookup placed *after* the request instead of before it;
+- an inner fetch whose result is discarded when the outer loop item repeats.
+
+**Say it before the numbers, with the line.** One row per site, in the danger report:
+
+```
+REPEATED FETCH  src/batch.py:138  GET /v2/drugs/detail
+                inside `for row in rows` (4,400 rows, 12 distinct ids)
+                4,400 calls/run = $44.00/run for 12 distinct payloads, identical every run
+                -> recommended: record one real response, replay it from a fixture
+```
+
+Give the user the file and line and let them decide. **Do not silently add a cache, a
+memo, or a fixture** — that changes behaviour, and behaviour changes are theirs to approve.
+
+**Then recommend the cheap version, in this order:**
+
+1. **Keep exactly one real response on disk**, keyed by the request (a JSON file per
+   endpoint, a VCR cassette, `responses`/`nock`/WireMock in the test harness).
+2. **Replay it for development and tests**, and re-record only when the payload is supposed
+   to change — a schema change, a new id, a date-sensitive feed.
+3. **State the saving in calls and money**, not in adjectives: "4,400 calls and $44 per run
+   become one call once; every later run is free."
+
+```python
+# record once (paid), replay forever (free)
+CACHE = Path("tests/fixtures/vendor/drug_detail.json")
+
+def fetch_detail(client, drug_id):
+    if CACHE.exists():
+        return json.loads(CACHE.read_text())[drug_id]   # no request, no bill
+    data = client.get(f"/v2/drugs/detail/{drug_id}").json()
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    CACHE.write_text(json.dumps({drug_id: data}))
+    return data
+```
+
+A recorded fixture is not "faking the test". It is the only way to exercise a paid path
+twice without paying twice. A live smoke test is one call under an approval — never a loop.
 
 ### Phase 2 — Price (the cost of ONE API call)
 
@@ -1036,6 +1126,8 @@ start at §1b and say what the repetition costs before you reach step 1.
 | Asking the user "what budget should I set?" | The agent derives it from the estimate. |
 | Treating an unpriced endpoint as free | Law 2. It is blocked, not free. |
 | Removing `guardrail.start()` to clear an error | That is the bypass this skill exists to prevent. |
+| Treating the scanner output as the whole truth | It finds shapes, not intent: only you can say that a call re-fetches immutable data or that a helper runs once per row. Cross-check with the runtime (§2b). |
+| Adding a cache, a memo or a fixture without telling the user | It changes behaviour and sometimes the answer the program returns. Name the line, propose the change, let them decide. |
 | Raising `max_usd` to finish a run | Only the human may change the ceiling. |
 | Raising a daily cap, or deleting the ledger, to finish a run | The day is the budget; only the human may change it. |
 | Reporting "the run succeeded" | Report calls, cost and delta. "It passed" says nothing about what it cost. |
@@ -1154,6 +1246,8 @@ If the telemetry is empty after a run, in this order:
       count-only, with a call ceiling the **user** chose
 - [ ] `estimate` exits `0`, not `3`, and prints no daily-allowance warnings
 - [ ] the plan's `dimensions` each carry a `source`
+- [ ] every call site that re-fetches unchanging data is reported with its `file:line` and
+      either moved to a recorded fixture or explicitly accepted by the user (Phase 1b)
 - [ ] the user was shown the confirmation table (expected calls, expected cost, ceiling,
       daily cap) and answered go / reduce / cancel
 - [ ] `confirm` minted an approval; daily caps were seeded for endpoints that had none
