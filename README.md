@@ -22,7 +22,8 @@ no package install step, and no external network dependency.
    TypeScript/JavaScript code using `.env` reverse mapping, regex scans, AST/parser scans,
    call-graph tracing, and manual code exploration.
 3. **Show a table** of API types, call sites, risk level, duplicate/wasteful-call findings, and
-   the related key names.
+   the related key names. Risk is re-read from the current code before every run, not reused
+   from the initial onboarding record.
 4. **Ask** whether each key is a test key or a production key, and optionally ask for a
    per-call price and unit.
 5. **Save the answers** in `.api-guardrail/registry.json`, a project-level record that later
@@ -95,6 +96,7 @@ registry fields should remain.
 - The standing procedure is written to the agent's long-term memory before discovery and
   refreshed after the run.
 - Production keys are called out; unknown key environment is treated as production.
+- Risk is revalidated on every run; a core file changed after the review shows a stale warning.
 - Every outbound attempt is counted once; retries count.
 - Actual reporting is daily, never per-run.
 - The original source is never instrumented: a copy is created under `.api-guardrail/temp/`,

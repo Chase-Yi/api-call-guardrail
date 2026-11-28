@@ -71,6 +71,66 @@ def valid_day(value: Any) -> bool:
     return True
 
 
+def parse_review_time(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def core_file_mtime(root: Path, core_logic: Any) -> Optional[float]:
+    if not isinstance(core_logic, str) or not core_logic.strip():
+        return None
+    raw = core_logic.strip()
+    location = re.match(r"^(.+?):\d+(?:-\d+)?$", raw)
+    if location:
+        raw = location.group(1).strip()
+    candidate = (root / raw).resolve()
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError:
+        return None
+    if not candidate.is_file():
+        return None
+    try:
+        return candidate.stat().st_mtime
+    except OSError:
+        return None
+
+
+def risk_review_status(
+    root: Path,
+    core_logic: Any,
+    reviewed_at: Any,
+    evidence: Any = None,
+) -> Tuple[bool, str]:
+    """Return (is_stale, reason) for the risk review metadata."""
+    reviewed_ts = parse_review_time(reviewed_at)
+    if reviewed_ts is None:
+        return True, "risk review time missing; revalidate"
+    mtimes = []
+    core_mtime = core_file_mtime(root, core_logic)
+    if core_mtime is not None:
+        mtimes.append(core_mtime)
+    if isinstance(evidence, dict):
+        watched = evidence.get("files")
+        if isinstance(watched, list):
+            for item in watched:
+                mtime = core_file_mtime(root, item)
+                if mtime is not None:
+                    mtimes.append(mtime)
+    if not mtimes:
+        return True, "watched files not found; revalidate"
+    if max(mtimes) > reviewed_ts + 1:
+        return True, "watched file changed after review"
+    return False, ""
+
+
 def registry_path(root: Path) -> Path:
     return root / ".api-guardrail" / "registry.json"
 
@@ -120,11 +180,14 @@ def load_registry(root: Path) -> Dict[str, Any]:
             risk = str(item.get("risk") or "UNKNOWN").strip().upper()
             if risk not in RISK_ORDER:
                 risk = "UNKNOWN"
+            evidence = item.get("risk_evidence")
             api_map[api_type] = {
                 "type": api_type,
                 "core_logic": str(item.get("core_logic") or ""),
                 "risk": risk,
                 "risk_reason": str(item.get("risk_reason") or ""),
+                "risk_reviewed_at": str(item.get("risk_reviewed_at") or ""),
+                "risk_evidence": evidence if isinstance(evidence, dict) else {},
                 "key": str(item.get("key") or ""),
                 "price": price,
             }
@@ -197,11 +260,20 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
         cost = round(amount * calls, 6) if amount is not None else None
         key_name = str(api.get("key") or "")
         key_info = keys.get(key_name, {})
+        risk_reviewed_at = str(api.get("risk_reviewed_at") or "")
+        risk_evidence = api.get("risk_evidence") or {}
+        risk_stale, risk_stale_reason = risk_review_status(
+            root, api.get("core_logic"), risk_reviewed_at, risk_evidence
+        )
         rows.append({
             "type": api_type,
             "core_logic": str(api.get("core_logic") or ""),
             "risk": str(api.get("risk") or "UNKNOWN").upper(),
             "risk_reason": str(api.get("risk_reason") or ""),
+            "risk_reviewed_at": risk_reviewed_at,
+            "risk_evidence": risk_evidence,
+            "risk_stale": risk_stale,
+            "risk_stale_reason": risk_stale_reason,
             "key": key_name,
             "key_environment": str(key_info.get("environment") or "unknown"),
             "declared_at": str(key_info.get("declared_at") or ""),
@@ -488,12 +560,14 @@ function render(d){
   const banners=[];
   if(!d.registry_present) banners.push("The project record is missing. Run the guardrail onboarding before using counts.");
   if(!d.ledger_present) banners.push("No ledger for this day yet. Instrumented calls will create it.");
+  const stale = d.rows.filter((r) => r.risk_stale).map((r) => r.type);
+  if(stale.length) banners.push(`Risk review is stale for: ${stale.join(", ")}. Re-read the current code and update registry before running.`);
   document.getElementById("banner").innerHTML = banners.length ? `<div class="banner">${banners.map(esc).join("<br>")}</div>` : "";
   const body=document.getElementById("rows");
   if(!d.rows.length){body.innerHTML='<tr><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
   body.innerHTML=d.rows.map(r=>`<tr>
     <td class="mono">${esc(r.type)}</td>
-    <td><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env">${esc(r.risk_reason)}</div>`:""}</td>
+    <td><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env">${esc(r.risk_reason)}</div>`:""}<div class="env">${r.risk_reviewed_at?`reviewed ${esc(r.risk_reviewed_at)}`:"risk review time missing"}</div>${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}</td>
     <td>${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
     <td class="num">${num(r.calls)}</td>
     <td class="price">${r.priced?`${esc(r.price_unit)} ${amount(r.price_amount)} / ${esc(r.price_per)}`:"Unknown"}</td>
@@ -533,7 +607,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.3.4"
+    server_version = "api-call-guardrail/2.3.5"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

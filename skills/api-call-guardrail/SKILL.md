@@ -36,7 +36,8 @@ license: MIT
 > 2. Show the discovery and risk tables, then ask whether each key is test or production and
 >    optionally ask for the user's per-call price and unit.
 > 3. Save the approved answers in the project's `.api-guardrail/registry.json`.
-> 4. Before every execution: show estimated calls by API type and any known estimated cost;
+> 4. Before every execution: re-read the current core logic and refresh risk and risk evidence
+>    if bounds or waste changed; show estimated calls by API type and any known estimated cost;
 >    wait for an explicit "Run"; price is optional and a missing price never blocks a run.
 >    If a price arrives later, merge it into the registry and refresh the dashboard; do not
 >    rerun the program just to price it.
@@ -104,6 +105,9 @@ runtime requires an adapter.
     `.api-guardrail/temp/<project>-<timestamp>/`, instrument only that retained copy, and run
     the copy. The original source must be byte-for-byte unchanged when the run finishes; never
     put the instrumented copy in the source tree.
+13. **Risk must be revalidated against the current code on every run.** The registry risk is a
+    cache, not proof. Re-read the core logic, recount bounds, retries and waste, and update
+    `risk`, `risk_reason`, `risk_evidence`, and `risk_reviewed_at` before showing the estimate.
 
 ## 2. Phase 0 — Read the project record and long-term memory
 
@@ -449,6 +453,14 @@ existing record; do not erase previously approved entries.
       "core_logic": "src/vendor.py:42",
       "risk": "HIGH",
       "risk_reason": "500-row loop with 2 retries; same reference payload fetched per row",
+      "risk_reviewed_at": "2026-11-29T10:00:00Z",
+      "risk_evidence": {
+        "files": ["src/vendor.py", "src/pipeline.py"],
+        "call_bound": "1500 calls per run",
+        "loop_depth": 1,
+        "retry_attempts": 2,
+        "waste_finding": "same reference payload fetched per row"
+      },
       "key": "VENDOR_API_KEY",
       "price": {"amount": 0.12, "unit": "CNY", "per": "call"}
     },
@@ -456,7 +468,15 @@ existing record; do not erase previously approved entries.
       "type": "llm::chat_completion",
       "core_logic": "src/llm.py:18",
       "risk": "LOW",
-      "risk_reason": "one call per run",
+      "risk_reason": "one call per run; no duplicate data found",
+      "risk_reviewed_at": "2026-11-29T10:00:00Z",
+      "risk_evidence": {
+        "files": ["src/llm.py"],
+        "call_bound": "1 call per run",
+        "loop_depth": 0,
+        "retry_attempts": 0,
+        "waste_finding": "none found"
+      },
       "key": "LLM_API_KEY",
       "price": null
     }
@@ -508,6 +528,26 @@ without guessing and without rerunning the program:
    not put them in a secret field.
 
 ## 6. Phase 4 — Estimate before every execution
+
+### 6.1 Risk revalidation gate — mandatory before every run
+
+A `risk` value in the registry is a cached record, not proof about the current code. Before
+showing the estimate or starting a run, re-read the current core logic for every API type:
+
+- Locate the `core_logic` file and line again; if the code moved, update `core_logic`.
+- Recount loops, bounds, retries, pagination, concurrency, queue fan-out, and duplicate or
+  wasteful calls. A loop that changed from 99 to 999 iterations is a material change.
+- If the level or reason changed, update `risk` and `risk_reason` in the registry **before**
+  displaying the estimate. Do not leave the old initial level in place.
+- Set `risk_reviewed_at` to the current UTC time and refresh `risk_evidence` with the current
+  bound, loop depth, retry attempts, waste finding, and every inspected caller file.
+- If the current logic cannot be inspected, set the type to `UNKNOWN`, say why, and stop rather
+  than reusing the previous level.
+
+Never report "HIGH from onboarding" as if it were current. If code changed but the risk level
+is still the same, update the reason, evidence, and review time anyway.
+
+### 6.2 Estimate the call count
 
 Read the registry, rescan the current code for new or changed call types, and show the estimated
 call counts. **The approval gate is the call-count estimate; price is supplementary.** Never
@@ -711,6 +751,7 @@ a secret value, credential, request payload, or response body in memory.
 - [ ] The standing guardrail procedure was written to the agent's long-term memory before discovery.
 - [ ] Keys found by name; no values stored or printed.
 - [ ] Every paid API type has a core call location, risk, and key.
+- [ ] Risk was revalidated against the current code; `risk_reviewed_at` and `risk_evidence` are current.
 - [ ] Duplicate/unchanged-data and other wasteful-call findings are reviewed and recorded in `risk_reason`.
 - [ ] The user answered test/production for each key (or it is marked production).
 - [ ] Optional prices stored with the user's unit, or left blank.
