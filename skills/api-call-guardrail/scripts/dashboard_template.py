@@ -424,7 +424,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <span class="brandmark">AC</span>
     <span class="dot live" aria-hidden="true"></span>
     <div>
-      <h1>API cost guardrail <span class="pill ok">daily totals</span></h1>
+      <h1>API call guardrail <span class="pill ok">daily totals</span></h1>
       <div class="sub" id="sub">loading the project record…</div>
     </div>
   </div>
@@ -529,7 +529,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-cost-guardrail/2.1"
+    server_version = "api-call-guardrail/2.3"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily API-call counter template for the api-cost-guardrail skill.
+"""Daily API-call counter template for the api-call-guardrail skill.
 
 Call ``record_api_call("<provider>::<operation>")`` immediately before every
 outbound API attempt, including retries and failed attempts. The dashboard

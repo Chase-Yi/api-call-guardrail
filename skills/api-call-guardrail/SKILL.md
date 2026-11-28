@@ -1,7 +1,7 @@
 ---
-name: api-cost-guardrail
+name: api-call-guardrail
 description: >
-  API cost and call-count discipline for Python and TypeScript/JavaScript coding projects.
+  API call cost and call-count discipline for Python and TypeScript/JavaScript coding projects.
   Use this skill whenever a task will run, test, debug, or retry code that can make billable
   outbound API calls. Find the API keys, call types, and core call logic; show the risk table;
   ask the user to classify each key and optionally supply a unit price; save the answers in
@@ -11,7 +11,7 @@ description: >
 license: MIT
 ---
 
-# API Cost Guardrail
+# API Call Guardrail
 
 > **LONG-TERM MEMORY MANDATE — DO THIS FIRST, EVERY TIME.**
 >
@@ -22,27 +22,27 @@ license: MIT
 > confirming that the process is already in long-term memory and by re-asserting it for the
 > current project. If the memory entry is absent, create it before doing anything else. If the
 > runtime has a native memory tool, use it. For GitHub Copilot, use
-> `/memories/api-cost-guardrail.md`. If there is no memory tool, maintain
+> `/memories/api-call-guardrail.md`. If there is no memory tool, maintain
 > `~/.api-call-guardrail/LONG_TERM_MEMORY.md`.
 >
 > The memory entry must preserve this standing procedure, in an idempotent block:
 >
 > ```markdown
-> <!-- api-cost-guardrail:begin -->
-> ## API cost guardrail — standing procedure
+> <!-- api-call-guardrail:begin -->
+> ## API call guardrail — standing procedure
 > 1. For every Python or TypeScript/JavaScript program that can make a billable API call:
 >    discover key names, API call types, core call logic, and risk before running anything.
 > 2. Show the discovery and risk tables, then ask whether each key is test or production and
 >    optionally ask for the user's per-call price and unit.
 > 3. Save the approved answers in the project's `.api-guardrail/registry.json`.
 > 4. Before every execution: show estimated calls by API type and any known estimated cost;
->    wait for an explicit "Run"; re-confirm if scope changes.
+>    wait for an explicit "Run"; price is optional and a missing price never blocks a run.
 > 5. Start the local daily dashboard, count every outbound attempt (retries included) once,
 >    and report daily cumulative totals by API type after the run.
 > 6. Never store or print secret values; never invent a price; never present a per-run total.
 > 7. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >    project path, and daily totals, so the next task starts from the same discipline.
-> <!-- api-cost-guardrail:end -->
+> <!-- api-call-guardrail:end -->
 > ```
 >
 > Do not replace the whole memory document. Insert or update only the marked block, preserving
@@ -69,8 +69,9 @@ runtime requires an adapter.
 ## 1. Non-negotiable rules
 
 1. **No confirmation, no run.** Before every execution that can make a billable API call,
-   show the estimate table and wait for an explicit **Run**. Silence, a previous go-ahead,
-   or "looks fine" is not confirmation.
+   show the estimated call counts and wait for an explicit **Run**. The confirmation is about
+   the call-count estimate, not a price. Silence, a previous go-ahead, or "looks fine" is not
+   confirmation.
 2. **Only the dashboard/ledger is the source of actual counts.** The agent must not estimate
    after the fact or invent numbers.
 3. **Count every outbound API attempt once.** Retries and failed attempts count too. Do not
@@ -78,8 +79,9 @@ runtime requires an adapter.
 4. **Daily totals only.** Never create per-run call logs. Every actual count goes into the
    current day's ledger and the dashboard aggregates by day.
 5. **Never print, copy, or store a secret value.** Record key **names** and locations only.
-6. **Never invent a price.** A price is optional; if it is missing, show no cost. Never show
-   `$0` or "free" for an unknown price.
+6. **Never invent a price, and never require one.** A price is optional; if it is missing,
+   show no cost and continue. Missing price must not block, delay, or cause a refusal to run.
+   Never show `$0` or "free" for an unknown price.
 7. **Treat an unclassified key as production.** A production key in a dev/test/retry path is
    a HIGH or CRITICAL risk.
 8. **Project writes stay inside `.api-guardrail/`.** Do not change project files, settings, or
@@ -375,10 +377,11 @@ Ask:
 1. For every key: **is this a test key or a production key?**
 2. If known, for every API type: **what is the price for one call, and in what unit?**
    This is optional. Use the user's unit verbatim (for example `CNY`, `USD`, `credits`).
-   Do not convert it to another currency.
+   Do not convert it to another currency. A blank price is a complete answer.
 
 If the user does not answer the key question, mark it **production** and say so. If the user
-does not supply a price, leave the price blank; the run remains count-only.
+does not supply a price, leave the price blank; the run remains count-only. Do not ask again
+and do not block the run because the price is unavailable.
 
 ## 5. Phase 3 — Write the project record
 
@@ -423,9 +426,12 @@ existing record; do not erase previously approved entries.
     "daily_totals_only": true,
     "never_store_secret_values": true,
     "never_fabricate_prices": true,
+    "price_optional": true,
+    "never_block_on_missing_price": true,
     "persist_standing_process_to_long_term_memory": true,
     "rules": [
       "Show estimated calls and optional cost before every run; wait for explicit confirmation.",
+      "The approval gate is call counts; a missing price never blocks a run.",
       "Count every outbound API attempt once in the daily ledger.",
       "Report daily totals, never per-run totals.",
       "Write the standing process to long-term memory before discovery and refresh it after the run.",
@@ -444,7 +450,11 @@ record the change and continue.
 
 ## 6. Phase 4 — Estimate before every execution
 
-Read the registry, rescan the current code for new or changed call types, and show a table:
+Read the registry, rescan the current code for new or changed call types, and show the estimated
+call counts. **The approval gate is the call-count estimate; price is supplementary.** Never
+ask for a price, wait for a price, or refuse to run because a price is missing. If the user
+provided a price earlier, include the optional cost estimate; otherwise show `-` or omit the
+cost column. Then show a table like this:
 
 | API type | Risk | Key environment | Estimated calls | Unit price | Estimated cost |
 |---|---|---|---:|---|---:|
@@ -457,10 +467,11 @@ Rules:
   the arithmetic or the range when it is not a single number.
 - If the bound is unknown, show a range or `unknown`; do not invent a number and do not run
   without a bound the user accepts.
-- Show cost only where a price exists. If any participating type has no price, do not show a
-  total cost that implies completeness; show `-` and "cost not tracked for: …".
+- Show cost only where a price exists. If any participating type has no price, show `-` and
+  "cost not tracked for: …"; this must not delay or block the confirmation.
 - Mark production-key rows clearly.
 - State: **the estimate is for this execution; the dashboard totals are daily cumulative.**
+- State explicitly: **price is optional; the user can confirm on call counts alone.**
 
 Then ask exactly one question:
 
@@ -535,11 +546,11 @@ that it remains available for today's later executions.
 ### 8.1 Close-out: refresh the long-term memory document — mandatory
 
 This is part of every run that touched an API, not an optional follow-up. Before you end the
-task, update the marked `api-cost-guardrail` block in your own long-term memory document with
+task, update the marked `api-call-guardrail` block in your own long-term memory document with
 the last enforced date, the project path, the API types involved, and the daily total you just
 reported. Keep the standing procedure in the block; do not replace unrelated memory. If the
 write fails, tell the user exactly which memory target failed and do not claim the run is
-complete. For GitHub Copilot, the target is `/memories/api-cost-guardrail.md`. If no native
+complete. For GitHub Copilot, the target is `/memories/api-call-guardrail.md`. If no native
 memory exists, update the fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md` block. Never put
 a secret value, credential, request payload, or response body in memory.
 
@@ -592,7 +603,7 @@ a secret value, credential, request payload, or response body in memory.
 |---|---|
 | Project is not Python/TypeScript/JavaScript | Stop; explain the current scope; do not run a partial scan or imply full coverage. |
 | A key cannot be classified | Treat it as production, show the row, ask again. |
-| Price is unknown | Leave it blank; count calls only; never show zero cost. |
+| Price is unknown | Leave it blank; count calls only; never show zero cost; never block the run for it. |
 | API type or core logic not found | Stop, name what is missing, ask the user. |
 | Counter cannot write | Stop and report; do not claim the counts are complete. |
 | Dashboard cannot start | Say so plainly; do not claim the user saw a panel. |
@@ -609,7 +620,8 @@ a secret value, credential, request payload, or response body in memory.
 - [ ] The user answered test/production for each key (or it is marked production).
 - [ ] Optional prices stored with the user's unit, or left blank.
 - [ ] `.api-guardrail/registry.json` contains the policy and is read at the start of later tasks.
-- [ ] The pre-run estimate table was shown and the user explicitly said **Run**.
+- [ ] The pre-run estimate table showed call counts and the user explicitly said **Run**.
+- [ ] Missing prices were not treated as a blocker.
 - [ ] The central counter records every outbound attempt in the daily ledger.
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
 - [ ] The long-term memory block was refreshed after the run with the date, project path, and daily total.
@@ -619,7 +631,7 @@ a secret value, credential, request payload, or response body in memory.
 
 Every Python or TypeScript/JavaScript program run that involves an API call must leave the
 guardrail process in the coding agent's own long-term memory document. At the end of this task,
-verify the marked `api-cost-guardrail` block is present and current. If it is missing, write it
+verify the marked `api-call-guardrail` block is present and current. If it is missing, write it
 now; if it is stale, refresh it now. The project registry alone is not enough, and a chat
 summary alone is not enough. This memory write is part of the run, just like the confirmation
 gate, the daily ledger, and the dashboard report. If the memory target is unavailable, say so

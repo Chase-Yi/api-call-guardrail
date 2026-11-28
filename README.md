@@ -1,4 +1,4 @@
-# api-cost-guardrail
+# api-call-guardrail
 
 A guardrail for Python and TypeScript/JavaScript projects that teaches a coding agent to find
 billable API calls, ask the user about keys and optional prices, require confirmation before
@@ -20,8 +20,9 @@ no package install step, and no external network dependency.
    per-call price and unit.
 5. **Save the answers** in `.api-guardrail/registry.json`, a project-level record that later
    tasks read first. The standing guardrail rules are stored there as policy.
-6. **Estimate before every run**: show API type, risk, key environment, estimated calls, and
-   optional estimated cost. Wait for an explicit **Run**.
+6. **Estimate before every run**: show API type, risk, key environment, and estimated calls,
+   plus optional estimated cost if a price is known. Wait for an explicit **Run**. A missing
+   price never blocks the run.
 7. **Count actual attempts** into a daily ledger, start the local dashboard, run once, and
    report **daily cumulative** totals by API type. There are no per-run call totals.
 
@@ -76,6 +77,7 @@ the daily aggregation, local-only binding, and registry fields should remain.
 ## Core guarantees
 
 - No run without an explicit confirmation.
+- Confirmation is based on estimated call counts; a missing price never blocks a run.
 - The standing procedure is written to the agent's long-term memory before discovery and
   refreshed after the run.
 - Production keys are called out; unknown key environment is treated as production.
