@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -229,14 +229,13 @@ def ensure_dashboard(paths: Paths, run_id: Optional[str] = None, port: Optional[
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env", "__pycache__",
     "dist", "build", "target", "vendor", "site-packages", ".next", ".nuxt", ".svelte-kit",
-    ".idea", ".mypy_cache", ".pytest_cache", ".tox", ".ruff_cache", ".gradle", ".terraform",
+    ".idea", ".mypy_cache", ".pytest_cache", ".tox", ".ruff_cache", ".terraform",
     "coverage", "htmlcov", ".api-guardrail", "logs", ".research", "bin", "obj",
 }
 
 SCAN_EXT = {
-    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt", ".go", ".rb",
-    ".php", ".cs", ".scala", ".rs", ".sh", ".ps1", ".yml", ".yaml", ".toml", ".ini",
-    ".cfg", ".conf", ".env", ".json", ".properties",
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".env", ".json",
 }
 
 MAX_SCAN_BYTES = 2 * 1024 * 1024
@@ -255,13 +254,7 @@ CALL_PATTERNS: List[Tuple[str, str]] = [
     (r"\bgoogle\.(?:cloud|generativeai)\b", "gcp-sdk"),
     (r"\b(?:fetch|axios(?:\.\w+)?|got|superagent|request)\s*\(", "node-http"),
     (r"\bhttp(?:s)?\.(?:get|request)\s*\(", "node-http"),
-    (r"\bnew\s+HttpClient\b|\bRestTemplate\b|\bWebClient\b|\bOkHttpClient\b|\bHttpURLConnection\b", "jvm-http"),
-    (r"\bhttp\.(?:Get|Post|NewRequest)\s*\(", "go-http"),
-    (r"\bHttpClient\s*\(|\bHttpRequestMessage\b|\bWebRequest\.Create\b", "dotnet-http"),
     (r"\bcurl\s+-\w", "curl"),
-    (r"\bInvoke-RestMethod\b|\bInvoke-WebRequest\b", "powershell"),
-    (r"\b(faraday|rest-client|Net::HTTP)\b", "ruby-http"),
-    (r"\bGuzzleHttp\b|\bcurl_exec\s*\(", "php-http"),
 ]
 
 URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")

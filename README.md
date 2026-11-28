@@ -16,15 +16,15 @@ Built on **three discovery methods that check each other** — a per-line regex 
 
 ## Which projects this is for
 
-Three stacks, and only these three:
+Two stacks, and only these two:
 
 | Stack | What you actually get |
 |---|---|
 | **Python 3.9+** | The whole thing. Regex scan + syntax-tree scan, in-process brakes on `requests` / `urllib3` / `httpx` / `aiohttp`, approvals, daily allowance, dashboard, and `.env` → call-site provenance. |
 | **TypeScript / JavaScript on Node.js 18+** | Regex scan, price / estimate / approval, and the dashboard fed by `@recost-dev/node` telemetry. The brake is a wrapper you add around your client. |
-| **Java / Kotlin on the JVM** | Regex scan, price / estimate / approval, and the dashboard. The brake is a servlet filter or an interceptor on the shared `RestTemplate` / `HttpClient` bean. |
 
-If your project is not one of these, this skill is not the right tool for it — the scanner may recognise a few other shapes, but we neither claim nor test the same result there.
+If your project is not one of these, this skill is not the right tool for it — the scanner is
+built for these two stacks, and we neither claim nor test anything else.
 
 ## What it teaches an agent
 
@@ -78,7 +78,7 @@ only the runtime can say it actually fired. The answers have to agree.
 
 | Discovery method | What it contributes | Where it stops |
 |---|---|---|
-| **Regex scan** (`guardrail.py scan`) | every line that matches a known call shape — `requests`, `httpx`, `fetch`/`axios`, `HttpClient`/`RestTemplate`, `Invoke-RestMethod`, `curl` — with calls per file, indentation-based loop depth, config keys by proximity, and the credential list (names only) | blind to aliases, wrappers and anything the pattern does not spell out |
+| **Regex scan** (`guardrail.py scan`) | every line that matches a known call shape — `requests`, `httpx`, `fetch`/`axios`, `curl` — with calls per file, indentation-based loop depth, config keys by proximity, and the credential list (names only) | blind to aliases, wrappers and anything the pattern does not spell out |
 | **Syntax-tree scan** (`ast`, Python files) | real structure: `self.session.get(...)`, multi-line calls, true loop nesting, client aliases (`session = requests.Session()`), helpers called from a loop, and **`.env` → call-site provenance** (`BASE = os.getenv("VENDOR_BASE_URL")` → `f"{BASE}/v2/..."`) | Python only, and still only code — not what runs |
 | **Coding-agent exploration** | intent: what a loop is a batch of, which fetch re-buys data that never changes, which branch is dead, what the numbers mean | no counts, no cost |
 | **`recost` runtime interception** | the traffic itself: requests that actually left the process, per endpoint, per run, with errors and latency | sees traffic, not code; no line, no intent, no forecast |
@@ -188,7 +188,6 @@ stack, with your permission, as part of its first-time setup in the repository**
 |---|---|---|
 | **Python 3.9+** | [`recost`](https://pypi.org/project/recost/) into the project's own environment | `pip install recost` — or `uv add` / `poetry add` if that is what the repo uses |
 | **TypeScript / JavaScript, Node 18+** | `@recost-dev/node` into the project's dependencies | `npm install @recost-dev/node` — or `pnpm add` / `yarn add` / `bun add`, whichever lockfile is present |
-| **Java / Kotlin on the JVM** | nothing — there is no SDK to add | the interceptor is code on the shared `RestTemplate` / `HttpClient` bean |
 
 The agent never installs silently. It reads the stack from the manifest and the lockfile,
 prints the exact command, and runs it only after you say yes — into the project's own
@@ -308,7 +307,7 @@ hook — not on its own, and not after asking. Persistence is your edit, not the
 It also does not stop a determined developer, it does not price asynchronous billing (per-record
 storage, or output tokens beyond the p90 you assumed), and it cannot see traffic that bypasses
 all four patched HTTP symbols unless the application meters it explicitly. The static scan is
-heuristic: it finds the shapes that matter, not every possible one. Non-Python stacks get the
+heuristic: it finds the shapes that matter, not every possible one. The Node stack gets the
 gate and the reporting, but no in-process brake — the skill says so rather than pretending.
 
 It is a guardrail, not a guarantee.

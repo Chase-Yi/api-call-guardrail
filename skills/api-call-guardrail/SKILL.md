@@ -12,9 +12,9 @@ description: >
   call-site provenance), and your own reading of the code for intent — and adds the `recost`
   Python SDK for runtime evidence of what actually fired. It then enforces a mandatory human
   confirmation gate, a runtime circuit breaker, and a local dashboard that opens after every
-  run. Built for Python, TypeScript/JavaScript on Node, and Java/Kotlin on the JVM.
+  run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.12.0
+version: 1.13.0
 ---
 
 # API Cost Guardrail
@@ -34,9 +34,8 @@ version: 1.12.0
 skill folder installs no dependency. So the first action of a new setup is: detect the stack
 from the manifest and lockfile, show the user the one command (`pip install recost`, `uv add
 recost`, `npm install @recost-dev/node`, …), and run it only after they say yes. Python uses
-`recost`; Node uses `@recost-dev/node`; a JVM project installs nothing and writes the
-interceptor instead. The exact table, the manager rules and the fallback when the user
-declines are in **Phase 0a**.
+`recost`; Node uses `@recost-dev/node`. The exact table, the manager rules and the fallback
+when the user declines are in **Phase 0a**.
 
 > **The rule:** no agent runs code that can reach a billable API until a human has seen a
 > call-count and cost estimate and explicitly approved it — and no run finishes without a
@@ -46,10 +45,10 @@ declines are in **Phase 0a**.
 > agent does not obey first and explain the bill afterwards. It stops, loads this skill, and
 > shows the user what the repetition costs before anything executes. See §1b.
 
-**This skill is for three stacks: Python 3.9+, TypeScript / JavaScript on Node.js 18+, and
-Java / Kotlin on the JVM.** Only those three, and §2c says exactly what each one gets. If a
-project is on another stack, say so plainly and stop — a static scan is not a guardrail, and
-pretending otherwise is how a team ends up with a ceiling nobody enforces.
+**This skill is for two stacks: Python 3.9+, and TypeScript / JavaScript on Node.js 18+.**
+Only those two, and §2c says exactly what each one gets. If a project is on another stack,
+say so plainly and stop — a static scan is not a guardrail, and pretending otherwise is how a
+team ends up with a ceiling nobody enforces.
 
 ---
 
@@ -106,7 +105,7 @@ a human to paste. It is reference text, not something you install.
 **When this discipline applies.** It applies for the rest of this conversation whenever:
 
 - the repository contains `requests`, `httpx`, `aiohttp`, `urllib3`, `openai`, `anthropic`,
-  `boto3`, `fetch`, `axios`, `RestTemplate`, `HttpClient`, `curl`, or any vendor SDK;
+  `boto3`, `fetch`, `axios`, `curl`, or any vendor SDK;
 - the task says run, execute, e2e, integration test, smoke test, regression, batch, backfill,
   refresh, re-run, reproduce, or loop over;
 - the user mentions cost, budget, quota, balance, billing, "how many calls", or rate limits;
@@ -289,7 +288,7 @@ touching the code. Then propose the fixture.
 
 - The repository contains an HTTP client call, an LLM SDK call, or a vendor SDK call
   (`requests`, `httpx`, `aiohttp`, `urllib3`, `openai`, `anthropic`, `boto3`,
-  `google.genai`, `fetch`/`axios`, `RestTemplate`, `HttpClient`, `curl`, …).
+  `google.genai`, `fetch`/`axios`, `curl`, …).
 - The task says *run*, *execute*, *e2e*, *integration test*, *smoke test*, *regression*,
   *batch*, *backfill*, *refresh*, *re-run*, *reproduce*, or *loop over*.
 - The endpoint charges per request, per token, per record, per page, or per call.
@@ -336,17 +335,16 @@ which method produced which number, and say what none of them could confirm.
 
 ### 2c. Which stacks this is for
 
-**Python 3.9+, TypeScript / JavaScript on Node.js 18+, and Java / Kotlin on the JVM. Only
-these three.** Do not offer this guardrail for another stack: the words "it should work
-anywhere" are how a team ends up with a ceiling that was never enforced.
+**Python 3.9+, and TypeScript / JavaScript on Node.js 18+. Only these two.** Do not offer
+this guardrail for another stack: the words "it should work anywhere" are how a team ends
+up with a ceiling that was never enforced.
 
 | Stack | What the skill can actually enforce |
 |---|---|
 | **Python** | regex scan + syntax-tree scan, both brakes in-process (`requests` / `urllib3` / `httpx` / `aiohttp`), telemetry, dashboard, `.env` → call-site provenance |
 | **TypeScript / JavaScript (Node)** | regex scan, price / estimate / approval, dashboard from `@recost-dev/node` telemetry; the brake is a wrapper you add around the client |
-| **Java / Kotlin (JVM)** | regex scan, price / estimate / approval, dashboard; the brake is an interceptor on the shared `RestTemplate` / `HttpClient` bean |
 
-If the project is not one of these, say so plainly and stop — recommend a gateway-level
+If the project is not one of these two, say so plainly and stop — recommend a gateway-level
 quota instead of pretending a static scan is a guardrail.
 
 ---
@@ -479,11 +477,10 @@ install; the approval is theirs, in this conversation, every time.
 |---|---|---|
 | `pyproject.toml`, `requirements*.txt`, `poetry.lock`, `uv.lock`, `Pipfile`, `setup.py`, `*.py` | Python 3.9+ | `recost` (PyPI) |
 | `package.json` plus `*.ts` / `*.tsx` / `*.js` / `*.mjs` | TypeScript / JavaScript, Node 18+ | `@recost-dev/node` |
-| `pom.xml`, `build.gradle(.kts)`, `*.java`, `*.kt` | Java / Kotlin on the JVM | nothing to install — the interceptor is code (§5.4) |
 
 If a repository has both a Python and a Node manifest, install the runtime for the side that
-makes the paid calls — the side `scan` shows — and say which one you picked and why. If none
-of the three matches, stop: this skill is not for that project (§2c).
+makes the paid calls — the side `scan` shows — and say which one you picked and why. If
+neither matches, stop: this skill is not for that project (§2c).
 
 **Check before installing.** Never install what is already there, and never guess the
 interpreter or the package manager:
@@ -524,8 +521,7 @@ python <skill>/scripts/guardrail.py --root . check
 On Python, `check`'s row `recost installed` must now say `OK`. On Node, `check` inspects the
 **Python** environment, so that row will keep failing — expected and correct: do not “fix” it
 by installing the Python SDK into a Node project. The Node proof is the import above plus a
-telemetry file written in the documented NDJSON shape (§5.4, `references/01`). On the JVM
-there is nothing to install and no SDK row to satisfy; say so.
+telemetry file written in the documented NDJSON shape (§5.4, `references/01`).
 
 **If the user declines, do not pretend.** Continue in **count-only** mode under a call
 ceiling the user sets, meter opaque calls explicitly (`guardrail.track()` on Python, your own
@@ -1131,18 +1127,17 @@ for order in orders:
 same way. A subprocess that performs paid work must start its own guardrail (export the
 same `GUARDRAIL_RUN_ID` and `GUARDRAIL_APPROVAL` to it).
 
-### 5.4 The other two stacks this supports
+### 5.4 The Node stack this supports
 
 The gate, the plan format, the SQL-free JSON artifacts, and the dashboard are
-language-neutral; only the interception layer changes. These are the only two non-Python
-stacks the skill claims:
+language-neutral; only the interception layer changes. Node is the only non-Python stack the
+skill claims:
 
 | Stack | Runtime interception you add |
 |---|---|
 | TypeScript / JavaScript (Node 18+) | `@recost-dev/node`, installed with the repository's own package manager after the user approves (Phase 0a). `init()` patches `fetch`/`http`/`https`; mirror `environment = "run:<run_id>"` and write the same NDJSON shape. The spend brake is a wrapper around your client that raises before the request. |
-| Java / Kotlin (JVM) | one interceptor on the shared `RestTemplate` / `HttpClient` bean that does the same check: priced? → daily allowance? → this run's ceiling? → send. |
 
-For either, you still **must** run Phases 1–4 and 6. Between the approval and the report,
+For Node, you still **must** run Phases 1–4 and 6. Between the approval and the report,
 add a counter: the smallest honest thing is a single function that increments a per-endpoint
 counter, compares it with the approved ceiling, and raises. If you cannot add that
 interceptor, say so — the static gate plus the dashboard is a monitoring tool, not a brake.

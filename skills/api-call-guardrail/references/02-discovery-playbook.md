@@ -31,7 +31,7 @@ For every call site you find, answer:
 
 | Category | Examples |
 |---|---|
-| Direct HTTP | `requests.get`, `httpx.post`, `session.request`, `fetch`, `axios`, `RestTemplate`, `HttpClient`, `http.Get`, `curl` |
+| Direct HTTP | `requests.get`, `httpx.post`, `session.request`, `fetch`, `axios`, `curl` |
 | SDK clients | `openai.OpenAI().chat.completions.create`, `anthropic.messages.create`, `boto3.client("s3")`, `google.generativeai`, `pinecone.Index().query` |
 | Wrappers | an in-house `ApiClient`, `HttpHelper`, `VendorGateway` that everyone calls |
 | Config-driven | `BASE_URL = settings.VENDOR_URL` — the *host* is not in code, so the price lookup needs the config value |
