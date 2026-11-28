@@ -14,7 +14,7 @@ description: >
   human confirmation gate, a runtime circuit breaker, and a local dashboard that opens after
   every run.
 license: MIT
-version: 1.8.4
+version: 1.8.5
 ---
 
 # API Cost Guardrail
@@ -71,7 +71,7 @@ If the user asks how to make the discipline stick across sessions, show them
 **The rule, in one paragraph, for as long as this conversation lasts:**
 
 ```
-API COST GUARDRAIL — always on, every repository, every session.
+API COST GUARDRAIL — for every code path that can spend money, in this task.
 Any code path that calls a paid API (HTTP, LLM SDK, vendor SDK) must be handled like this:
 0. If the request means running a billable program again — fix and re-run, retry, re-run the
    batch, "just once more" — do not obey on autopilot. Stop, load this skill, and tell the
