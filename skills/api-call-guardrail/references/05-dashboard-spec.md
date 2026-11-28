@@ -14,6 +14,7 @@ behaviour.
 | Auto-opens after a run | law 6: no dashboard, no "done" |
 | Opens on **every** command that reports counts or cost (`run`, `report`, `daily`, `log`, `status`) | the user should never read numbers the agent alone can see |
 | One panel per project, reused, outliving the command that started it | a new tab per command is noise; a tab that dies with the CLI is worse |
+| Count-only runs hide **every** money field | a run without prices has no cost to show; showing `$0.00` would be a lie |
 | Shows **calls** and **cost**, per endpoint | the only two numbers that matter |
 | Shows the approved ceiling next to actual spend | turns "how much" into "how much of what we allowed" |
 | Shows today's daily allowance per endpoint | turns "this run" into "this day", which is where re-runs accumulate |

@@ -11,7 +11,7 @@ description: >
   interception, then enforces a mandatory human confirmation gate, a runtime circuit
   breaker, and a local dashboard that opens after every run.
 license: MIT
-version: 1.7.0
+version: 1.8.0
 ---
 
 # API Cost Guardrail
@@ -1107,6 +1107,11 @@ cost starts it (or reuses the running one) and opens it in the user's browser.**
 - **It closes itself.** When the tab is closed the page signals goodbye and the panel stops a
   few seconds later; with no browser at all it stops after 10 minutes without a request. The
   state pointer is removed with it, so the next command simply starts a fresh panel.
+- **Count-only runs show counts and nothing else.** When the approval has
+  `pricing_mode: "count-only"`, every money field disappears from the panel — the cost card,
+  the cost and share columns, the spend gauge and the `$` columns of the daily table — and a
+  banner says why. Cost is not measured for that run, so there is nothing to show: never
+  claim a price the panel does not have.
 - `--no-open` keeps the panel running but does not touch the browser — for headless
   sessions. `GUARDRAIL_NO_DASHBOARD=1` or `run --no-dashboard` skips it entirely: CI only.
 - If the panel is not running and cannot be started, say so and quote the numbers in text;

@@ -180,6 +180,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .banner.bad{background:rgba(255,77,109,.09);border-color:rgba(255,77,109,.38);color:#ffc2cd}
   .banner.bad b{color:var(--bad)}
   .mono{font-family:var(--mono)}
+  body.count-only .cost-only{display:none}
   footer{color:var(--fg3);font-size:11.5px;margin-top:26px;border-top:1px solid var(--line);padding-top:14px}
   a{color:var(--accent)}
   @supports not ((backdrop-filter: blur(4px)) or (-webkit-backdrop-filter: blur(4px))){
@@ -220,7 +221,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="tablewrap">
       <table>
         <thead><tr>
-          <th>provider / endpoint</th><th>calls</th><th>cost</th><th>share</th><th>errors</th><th>p95</th>
+          <th>provider / endpoint</th><th>calls</th>
+          <th class="cost-only">cost</th><th class="cost-only">share</th>
+          <th>errors</th><th>p95</th>
         </tr></thead>
         <tbody id="rows"><tr><td colspan="6" class="empty">no telemetry yet</td></tr></tbody>
       </table>
@@ -241,7 +244,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <table>
       <thead><tr>
         <th>endpoint</th><th>calls today</th><th>cap</th><th>left</th>
-        <th>spent</th><th>cap $</th><th>left $</th><th>usage</th>
+        <th class="cost-only">spent</th><th class="cost-only">cap $</th>
+        <th class="cost-only">left $</th><th>usage</th>
       </tr></thead>
       <tbody id="dailyRows">
         <tr><td colspan="8" class="empty">no daily caps configured</td></tr>
@@ -258,7 +262,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <script>
 const CFG = __CFG__;
-let currentRun = CFG.run_id || "";
+// The URL wins over the server's default: a reused panel must still honour ?run=<id>.
+let currentRun = new URLSearchParams(location.search).get("run") || CFG.run_id || "";
 let timer = null;
 
 const money = n => (n === null || n === undefined) ? "?" :
@@ -294,6 +299,8 @@ async function poll(){
   const a = d.actual || {};
   const p = d.predicted || {};
   const b = d.budget || {};
+  const countOnly = d.pricing_mode === "count-only";
+  document.body.classList.toggle("count-only", countOnly);
   const start = a.started_at || d.generated_at || "";
   document.getElementById("subline").textContent =
     `project ${d.project_id || "(default)"} · run ${currentRun || "all"} · ${d.timeline.length} windows` +
@@ -306,7 +313,7 @@ async function poll(){
     cost is not tracked. Take the money from the vendor's own invoice.</div></div>`);
   if (d.breach) banners.push(`<div class="banner bad"><span>&#9888;</span><div><b>Budget breach.</b>
     ${esc(d.breach.reason)}<br><span class="mono">tripped ${esc(d.breach.tripped_at)} ·
-    ${num(d.breach.attempts)} calls · ${money(d.breach.usd)} spent</span></div></div>`);
+    ${num(d.breach.attempts)} calls${countOnly ? "" : ` · ${money(d.breach.usd)} spent`}</span></div></div>`);
   if (d.unpriced_calls && d.pricing_mode !== "count-only") banners.push(`<div class="banner bad"><span>&#9888;</span><div>
     <b>${num(d.unpriced_calls)} calls hit endpoints with no known price.</b> They are excluded from the cost total.
     Add them with <span class="mono">guardrail.py price --set provider::endpoint=&lt;USD&gt;</span>.</div></div>`);
@@ -320,9 +327,8 @@ async function poll(){
   const avgLat = (a.by_endpoint || []).reduce((s,x)=>s+x.avg_latency,0) / Math.max(1,(a.by_endpoint||[]).length);
   const kpi = [];
   kpi.push(card("calls", num(calls), p.calls ? `predicted ${num(p.calls)}` : "actual"));
-  kpi.push(card("cost", d.pricing_mode === "count-only" ? "not tracked" : money(usd),
-    d.pricing_mode === "count-only" ? "count-only run" :
-    (p.usd_expected !== undefined ? `predicted ${money(p.usd_expected)}` : "actual")));
+  if (!countOnly) kpi.push(card("cost", money(usd),
+    p.usd_expected !== undefined ? `predicted ${money(p.usd_expected)}` : "actual"));
   kpi.push(card("errors", num(a.errors || 0), calls ? `${(100*(a.errors||0)/calls).toFixed(1)}% of calls` : "-"));
   kpi.push(card("avg latency", avgLat ? Math.round(avgLat) + " ms" : "-", "across endpoints"));
   document.getElementById("kpis").innerHTML = kpi.join("");
@@ -336,26 +342,27 @@ async function poll(){
     return `<tr>
       <td>${esc(r.provider)}/<span style="color:var(--fg2)">${esc(r.endpoint)}</span></td>
       <td>${num(r.calls)}</td>
-      <td>${money(r.usd)}</td>
-      <td><div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
+      <td class="cost-only">${money(r.usd)}</td>
+      <td class="cost-only"><div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
         <div class="bar" style="flex:1"><i style="width:${w}%"></i></div>
         <span style="width:44px;display:inline-block">${share.toFixed(1)}%</span></div></td>
       <td>${r.errors ? `<span class="pill bad">${r.errors}</span>` : "0"}</td>
       <td>${Math.round(r.p95_max)} ms</td>
     </tr>`;
-  }).join("") : `<tr><td colspan="6" class="empty">no call sites observed</td></tr>`;
+  }).join("") : `<tr><td colspan="${countOnly ? 4 : 6}" class="empty">no call sites observed</td></tr>`;
 
   // budget
   const maxUsd = b.max_usd, maxCalls = b.max_calls;
   const pct = maxUsd > 0 ? Math.min(100, 100*usd/maxUsd) : 0;
   const over = maxUsd > 0 && usd > maxUsd;
   document.getElementById("budget").innerHTML = `
+    ${countOnly ? "" : `
     <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--fg2)">
       <span>spent <b style="color:var(--fg)">${money(usd)}</b></span>
       <span>ceiling ${maxUsd ? money(maxUsd) : "not set"}</span>
     </div>
-    <div class="gauge ${over?'over':''}"><i style="width:${pct}%"></i></div>
-    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--fg2);margin-top:9px">
+    <div class="gauge ${over?'over':''}"><i style="width:${pct}%"></i></div>`}
+    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--fg2);margin-top:${countOnly ? 0 : 9}px">
       <span>calls <b style="color:var(--fg)">${num(calls)}</b></span>
       <span>ceiling ${maxCalls ? num(Math.round(maxCalls)) : "not set"}</span>
     </div>
@@ -367,7 +374,7 @@ async function poll(){
   const peak = Math.max(1, ...tl.map(t=>t.calls));
   document.getElementById("spark").innerHTML = tl.length
     ? tl.map(t=>`<i style="height:${Math.max(3, 100*t.calls/peak)}%"
-        title="${t.window_start} · ${t.calls} calls · ${money(t.usd)}"></i>`).join("")
+        title="${t.window_start} · ${t.calls} calls${countOnly ? "" : " · " + money(t.usd)}"></i>`).join("")
     : "";
   document.getElementById("sparknote").textContent = tl.length
     ? `peak ${num(peak)} calls / window` : "waiting for the first telemetry flush";
@@ -378,7 +385,7 @@ async function poll(){
   const dailyDay = document.getElementById("dailyDay");
   if (!daily || !daily.enabled) {
     dailyDay.textContent = daily ? "disabled" : "";
-    dailyBody.innerHTML = `<tr><td colspan="8" class="empty">no daily caps configured
+    dailyBody.innerHTML = `<tr><td colspan="${countOnly ? 5 : 8}" class="empty">no daily caps configured
       — set them with <span class="mono">guardrail.py limits --set "provider::endpoint=2000"</span></td></tr>`;
   } else {
     dailyDay.textContent = `${daily.day} · resets at local midnight`;
@@ -392,14 +399,14 @@ async function poll(){
         <td>${num(used)}</td>
         <td>${cap ? num(Math.round(cap)) : "-"}</td>
         <td>${r.remaining_calls === null ? "-" : num(Math.round(r.remaining_calls))}</td>
-        <td>${money(r.usd)}</td>
-        <td>${r.max_usd ? money(r.max_usd) : "-"}</td>
-        <td>${r.remaining_usd === null ? "-" : money(r.remaining_usd)}</td>
+        <td class="cost-only">${money(r.usd)}</td>
+        <td class="cost-only">${r.max_usd ? money(r.max_usd) : "-"}</td>
+        <td class="cost-only">${r.remaining_usd === null ? "-" : money(r.remaining_usd)}</td>
         <td>${cap ? `<div style="display:flex;align-items:center;gap:6px;justify-content:flex-end">
             <div class="bar" style="flex:1;min-width:40px"><i style="width:${Math.max(2,pct)}%"></i></div>
             <span class="${cls}" style="min-width:34px;text-align:center">${pct.toFixed(0)}%</span></div>` : "-"}</td>
       </tr>`;
-    }).join("") : `<tr><td colspan="8" class="empty">no calls recorded today</td></tr>`;
+    }).join("") : `<tr><td colspan="${countOnly ? 5 : 8}" class="empty">no calls recorded today</td></tr>`;
   }
 }
 

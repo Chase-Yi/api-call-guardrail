@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
