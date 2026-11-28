@@ -52,6 +52,7 @@ and the user only says go or no-go.
 
 | Step | The agent does | The user does |
 |---|---|---|
+| **Instrument** | adds `guardrail_runtime.start()` to the entrypoint and runs `check` | — |
 | Discover | `scan` → config-to-code map, dangerous-code list, **credentials list** | reads the danger list; answers test-vs-production for each key |
 | Price | fills the catalog with the **real cost of one call** — asks the user, or searches the vendor's pricing page | supplies a price, or says "look it up" |
 | Estimate | writes the multiplier chain, computes calls and cost | — |
@@ -65,32 +66,37 @@ and shown. The user is never asked to do arithmetic: the table already contains 
 ## Quick start
 
 ```bash
-# 1. scaffold the guardrail state in your repository
-python scripts/guardrail.py init
+# 0. put the program under the runtime (two lines), then prove the brakes are wired
+python scripts/guardrail.py init          # scaffold .api-guardrail/
+python scripts/guardrail.py check         # exits 5 until every brake is wired
 
-# 2. discover: which config keys reach which code, and how dangerous each call site is
+# 1. discover: which config keys reach which code, and how dangerous each call site is
 python scripts/guardrail.py scan --top 40
 
-# 3. price anything recost does not know about (it tells you exactly what to ask for)
+# 2. price ONE API call - ask the user, or search the vendor's pricing page
 python scripts/guardrail.py price --set "vendor::drug_detail=0.12" --source "invoice 2026-11"
 
-# 4. write the multiplier chain and estimate
+# 3. write the multiplier chain and estimate
 python scripts/guardrail.py estimate --plan .api-guardrail/plans/nightly.json
 
-# 5. show the user the numbers, then mint the approval (non-interactive, no parameters)
+# 4. show the user the numbers, then mint the approval (non-interactive, no parameters)
 python scripts/guardrail.py confirm --plan .api-guardrail/plans/nightly.json
 
-# 6. run once under the approval; the dashboard opens afterwards
+# 5. run once under the approval; the dashboard opens afterwards
 python scripts/guardrail.py run --approval .api-guardrail/approvals/run-….json \
     -- python src/run_batch.py --input payloads.json
 ```
 
-In the application entrypoint, one line puts the process under the runtime:
+In the application entrypoint, two lines put the process under the runtime:
 
 ```python
 import guardrail_runtime as guardrail
 guardrail.start()          # refuses to start without an approval when require_approval is on
 ```
+
+`guardrail.py run` refuses to launch a program that never references the runtime (exit
+`5`), and marks a run `"protected": false` if the process exits without starting it. You
+cannot end up with a run that looks guarded but was not.
 
 ## What you get
 
@@ -100,6 +106,7 @@ guardrail.start()          # refuses to start without an approval when require_a
 | **Config reverse-mapping**: `.env` / YAML / TOML / properties keys → the code that reads them, with secrets redacted | `scripts/guardrail.py scan` |
 | **Credential triage**: every API key is listed with its location, so the agent can ask test-vs-production and recommend revoking production keys | `scripts/guardrail.py scan` |
 | **Dangerous-code scoring**: every call site rated CRITICAL/HIGH/MEDIUM/LOW with reasons, including helpers called from loop depth ≥2 | `scripts/guardrail.py scan` |
+| **Instrumentation proof**: `check` reports whether the brakes are actually wired, and `run` refuses an uninstrumented program | `scripts/guardrail.py check` |
 | Price catalog: recost built-ins + your overrides + custom vendor rules | `.api-guardrail/pricing.json` |
 | Explicit multiplier-chain estimation with low/expected/high bands | `scripts/guardrail.py estimate` |
 | Approval bound to `sha256(plan)` and `sha256(prices)`, with expiry; limits derived, not requested | `scripts/guardrail.py confirm` |

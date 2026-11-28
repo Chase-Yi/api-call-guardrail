@@ -236,6 +236,30 @@ A useful starting point is `2 × the largest legitimate daily volume` for that e
 Caps are a business decision: present the measured daily volume from `guardrail.py daily`
 and let the user pick. Never invent one, and never raise one on your own initiative.
 
+## 6c. Protection is verified, not assumed
+
+An approval only matters if something inside the process enforces it. `guardrail.py check`
+verifies that, and answers one question: *will this program actually be limited?*
+
+| Check | Fails when |
+|---|---|
+| config | `.api-guardrail/config.json` is missing |
+| runtime wired | no application file imports `guardrail_runtime` |
+| recost installed | `recost` is not importable in this interpreter |
+| http client | none of `requests`/`urllib3`/`httpx`/`aiohttp` is installed |
+| prices recorded | no endpoint has a real price |
+| daily caps | no daily rule is configured and no default is set |
+
+Exit codes that back it up:
+
+- `run` exits `5` **before executing** when the program never references the runtime.
+- `run` exits `5` **afterwards** when the child never wrote `runtime_started.json`, and it
+  marks the run `"protected": false` in `actual.json`. A zero-call run still writes that
+  file, so its absence always means `start()` never ran.
+
+`--allow-uninstrumented` exists for a deliberate, non-billable check. It does not make the
+run protected; it only skips the refusal.
+
 ## 7. Multi-run and CI usage
 
 **Several runs, one plan.** Each `confirm` mints a new `run_id`. Never reuse an

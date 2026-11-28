@@ -5,6 +5,11 @@
 ## The loop, for every paid run
 
 ```bash
+# 0. Instrument the program (two lines at the entrypoint), then prove the brakes are wired
+#      import guardrail_runtime as guardrail
+#      guardrail.start()
+python tools/api-cost-guardrail/scripts/guardrail.py --root . check
+
 # 1. Discover: what can spend money, and which lines are dangerous?
 python tools/api-cost-guardrail/scripts/guardrail.py --root . scan --top 40
 
@@ -42,7 +47,9 @@ allowance, and the dashboard URL. "It passed" is not a report.
 
 ## Never
 
-- Never run a paid path "to see if it works". Scan and estimate first, always.
+- Never run a paid path whose program does not call `guardrail_runtime.start()` — the run
+  is unprotected, and `guardrail.py run` will exit `5`.
+- Never treat `"protected": false` as success. It means nothing limited the run.
 - Never treat a missing price as `$0`. Ask; if there is no answer, the run is blocked.
 - Never budget with a `recost:builtin` price, or with a per-record figure as if it were per call.
 - Never run a paid path with a production key you have not warned about.

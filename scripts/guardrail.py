@@ -56,7 +56,10 @@ EXIT_OK = 0
 EXIT_GATE_BLOCKED = 2
 EXIT_UNPRICED = 3
 EXIT_BREACH = 4
+EXIT_UNINSTRUMENTED = 5
 EXIT_USAGE = 64
+
+STANDALONE_SCRIPTS = {"guardrail.py", "guardrail_runtime.py", "guardrail_dashboard.py"}
 
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env", "__pycache__",
@@ -231,6 +234,35 @@ def table(headers: List[str], rows: List[List[str]], aligns: Optional[List[str]]
     print("  ".join("-" * w for w in widths))
     for row in rows:
         print(fmt.format(*row))
+
+
+def runtime_is_wired(root: Path) -> Tuple[bool, str]:
+    """True if some application file in the project starts the guardrail runtime.
+
+    The spend brakes live inside the process, so a program that never calls
+    ``guardrail_runtime.start()`` cannot be limited — no matter what approval exists.
+    This is the static half of that check; ``run`` also verifies the runtime actually
+    started (it writes ``runtime_started.json``).
+    """
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if d not in SKIP_DIRS and not d.startswith(".venv")]
+        for name in filenames:
+            if not name.endswith(".py") or name in STANDALONE_SCRIPTS:
+                continue
+            path = Path(dirpath) / name
+            try:
+                if path.stat().st_size > 512 * 1024:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if "guardrail_runtime" in text and "import" in text:
+                try:
+                    return True, str(path.relative_to(root)).replace("\\", "/")
+                except ValueError:
+                    return True, str(path)
+    return False, ""
 
 
 def find_repo_root(start: Optional[Path] = None) -> Path:
@@ -1920,6 +1952,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not args.cmd and not args.export_env:
         die("nothing to run -- pass the command after `--`", EXIT_USAGE)
 
+    # The brakes live inside the process. A program that never starts the runtime
+    # cannot be limited, whatever approval exists -- so refuse up front.
+    if not args.allow_uninstrumented and not args.export_env:
+        wired, where = runtime_is_wired(paths.root)
+        if not wired:
+            print()
+            print("[guardrail] This program does not start the guardrail runtime, so it cannot")
+            print("[guardrail] be limited: no ceiling, no daily allowance, no stop.")
+            print("[guardrail] Add two lines at the entrypoint, before any HTTP client is built:")
+            print()
+            print("    import guardrail_runtime as guardrail")
+            print("    guardrail.start()")
+            print()
+            print("[guardrail] Then run `guardrail.py check` to confirm the brakes are wired.")
+            die("refusing to run an uninstrumented program", EXIT_UNINSTRUMENTED)
+
     run_id = approval["run_id"]
     run_dir = paths.run_dir(run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1996,6 +2044,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Processes that never imported the recost runtime still leave a runtime.json
     # behind via guardrail_runtime.stop(); use it so the numbers are never blank.
     runtime_doc = read_json(run_dir / "runtime.json", {}) or {}
+    runtime_started = (run_dir / "runtime_started.json").exists()
     telemetry_source = "recost-ndjson"
     if not actuals["calls"] and runtime_doc:
         by_endpoint = []
@@ -2033,6 +2082,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "predicted": approval.get("scope"),
         "telemetry_dir": str(local_dir),
         "telemetry_source": telemetry_source,
+        "protected": runtime_started,
     }
     if breached:
         actual_doc["breach"] = read_json(enforce_no_breach)
@@ -2046,6 +2096,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"exit code : {exit_code}{'  (' + breach_label + ')' if breached else ''}")
     if breached and (breach_doc or {}).get("reason"):
         print(f"breach    : {breach_doc['reason']}")
+    print(f"protected : " + ("yes - runtime started, brakes active" if runtime_started
+                            else "NO - the runtime never started"))
     print(f"elapsed   : {elapsed:.1f}s")
     print(f"calls     : {count(actuals['calls'])} actual vs "
           f"{count((approval.get('scope') or {}).get('calls'))} approved")
@@ -2062,9 +2114,12 @@ def cmd_run(args: argparse.Namespace) -> int:
               ["l", "r", "r", "r", "r"])
     else:
         print()
-        print("No telemetry recorded. The app under test did not import "
-              "`guardrail_runtime` (or made no API calls).")
-        print("Add this to the entrypoint:  import guardrail_runtime as g; g.start()")
+        if runtime_started:
+            print("The runtime started but recorded no API calls. Either this run made none,")
+            print("or it uses a client recost cannot see (not requests/urllib3/httpx/aiohttp).")
+            print("For the second case, meter the calls yourself: guardrail.track('provider::endpoint', n=1)")
+        else:
+            print("No telemetry: the program never started the guardrail runtime (see below).")
 
     # Today's allowance, so the next run is not a surprise.
     limits = daily_config(paths)
@@ -2096,6 +2151,19 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     if not args.no_dashboard:
         _open_dashboard(paths, run_id, args.port, open_browser=not args.no_open)
+
+    if not runtime_started:
+        print()
+        print("" + "=" * 76)
+        print("THIS RUN WAS NOT PROTECTED")
+        print("The child process never called guardrail_runtime.start(), so no ceiling and no")
+        print("daily allowance were enforced. The numbers above describe what happened; they")
+        print("did not limit it. Add these two lines to the entrypoint and run again:")
+        print()
+        print("    import guardrail_runtime as guardrail")
+        print("    guardrail.start()")
+        print("=" * 76)
+        return EXIT_UNINSTRUMENTED
 
     return EXIT_BREACH if breached else exit_code
 
@@ -2180,6 +2248,79 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     import guardrail_dashboard as dash  # type: ignore
     dash.serve(paths, run_id=args.run_id, port=args.port,
                open_browser=not args.no_open, block=True)
+    return EXIT_OK
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """Answer one question: will this program actually be limited when it runs?"""
+    paths = Paths(args.root)
+    rows: List[List[str]] = []
+    failures = 0
+
+    def add(name: str, ok: bool, detail: str, fix: str) -> None:
+        nonlocal failures
+        if not ok:
+            failures += 1
+        rows.append([name, "OK" if ok else "FAIL", detail, "" if ok else fix[:74]])
+
+    cfg_exists = paths.config.exists()
+    add("config", cfg_exists,
+        str(paths.config.relative_to(paths.root)) if cfg_exists else "missing",
+        "python scripts/guardrail.py init")
+
+    wired, where = runtime_is_wired(paths.root)
+    add("runtime wired", wired,
+        where or "no application file imports guardrail_runtime",
+        "add `import guardrail_runtime as guardrail; guardrail.start()` to the entrypoint")
+
+    recost_ver = ""
+    try:
+        import importlib.metadata as _md
+        recost_ver = _md.version("recost")
+    except Exception:
+        try:
+            import recost  # noqa: F401
+            recost_ver = "installed"
+        except Exception:
+            recost_ver = ""
+    add("recost installed", bool(recost_ver), recost_ver or "not installed", "pip install recost")
+
+    clients = []
+    for module in ("requests", "urllib3", "httpx", "aiohttp"):
+        try:
+            import importlib.util as _util
+            if _util.find_spec(module) is not None:
+                clients.append(module)
+        except Exception:
+            pass
+    add("http client", bool(clients), ", ".join(clients) or "none of requests/urllib3/httpx/aiohttp",
+        "pip install requests   (or httpx / aiohttp)")
+
+    try:
+        catalog = PricingCatalog(paths)
+        priced = len(catalog.overrides) + len(
+            [r for r in catalog.custom_rules if r.get("usd_per_call") is not None])
+    except SystemExit:
+        priced = 0
+    add("prices recorded", priced > 0, f"{priced} endpoint(s) with a real price",
+        "guardrail.py price --set 'provider::endpoint=<USD>' --source '<source>'")
+
+    limits = daily_config(paths)
+    default_set = bool(limits["default"].get("max_calls") or limits["default"].get("max_usd"))
+    caps = len(limits["per_endpoint"]) + (1 if default_set else 0)
+    add("daily caps", limits["enabled"] and caps > 0,
+        f"{caps} rule(s), enabled={limits['enabled']}",
+        "guardrail.py limits --set 'provider::endpoint=2000'   (or let `confirm` seed them)")
+
+    print()
+    rule("CHECK  will this program actually be limited?")
+    table(["check", "state", "detail", "how to fix"], rows, ["l", "l", "l", "l"])
+    print()
+    if failures:
+        print(f"{failures} check(s) failed. The brakes are NOT fully active yet.")
+        print("Fix them before the first paid run; `guardrail.py run` refuses an uninstrumented program.")
+        return EXIT_UNINSTRUMENTED
+    print("All checks passed. A run started through `guardrail.py run` will be limited.")
     return EXIT_OK
 
 
@@ -2288,6 +2429,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-env", action="store_true",
                    help="print KEY=VALUE lines for the approved run and exit "
                         "(use when you cannot launch through `guardrail.py run`)")
+    p.add_argument("--allow-uninstrumented", action="store_true",
+                   help="run even though the program never starts the runtime "
+                        "(no ceiling, no daily cap -- the run is unprotected)")
     p.add_argument("cmd", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_run)
 
@@ -2318,6 +2462,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--global-calls", type=float, help="cap across all endpoints")
     p.add_argument("--global-usd", type=float)
     p.set_defaults(func=cmd_limits)
+
+    p = sub.add_parser("check", help="verify the brakes are wired into the program")
+    p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("status", help="list runs")
     p.add_argument("--limit", type=int, default=20)

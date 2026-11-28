@@ -64,7 +64,7 @@ flowchart TD
 | 5 | `references/04-gate-protocol.md` | approval schema, hash binding, price provenance, daily allowances, threat model |
 | 6 | `references/01-recost-sdk-facts.md` | exactly which HTTP calls are intercepted, the NDJSON wire format, the localhost trap, debugging empty telemetry |
 | 7 | `scripts/guardrail_runtime.py` | `start()`, `BudgetGuard`, `DailyLedger`, why the breaker wraps **on top of** recost instead of inside it |
-| 8 | `scripts/guardrail.py` | the CLI you actually drive: `scan` (config map + danger + credentials), `estimate`, `confirm`, `run`; where every artifact is written |
+| 8 | `scripts/guardrail.py` | the CLI you actually drive: `check` (are the brakes wired?), `scan` (config map + danger + credentials), `price`, `limits`, `estimate`, `confirm`, `run`; where every artifact is written |
 | 9 | `scripts/guardrail_dashboard.py` and `references/05-dashboard-spec.md` | how telemetry becomes the panel, and how to rebuild it elsewhere |
 | 10 | `references/06-agent-adapters.md` and `assets/agents-snippet.md` | the four tools to expose and the prompt text to paste into `AGENTS.md` |
 
@@ -220,6 +220,7 @@ factor, and bound both the run and the day.
 
 | Phase | Command | Artifact | Gate |
 |---|---|---|---|
+| 0. Instrument | edit the entrypoint: `import guardrail_runtime as guardrail` then `guardrail.start()` | the program under test | `guardrail.py check` exits `0` |
 | 1. Discover | `guardrail.py scan` | `.api-guardrail/inventory.json` | you know every call site, every loop, and every API key's environment |
 | 2. Price | `guardrail.py price --set …` | `.api-guardrail/pricing.json` | every endpoint priced **per single call**, with a real `source` |
 | 2b. Allowance | `guardrail.py limits --set …` | `.api-guardrail/config.json` → `daily_limits` | every billable endpoint has a daily cap |
@@ -230,6 +231,52 @@ factor, and bound both the run and the day.
 
 All commands are run from the repository root. Add `--root <path>` if the guardrail
 scripts live outside the project (they usually do — see §5.1).
+
+### Phase 0 — Instrument the program (before anything else)
+
+The ceiling and the daily allowance are enforced **inside the program**, by
+`guardrail_runtime.start()`. `guardrail.py run` can inject the budget and report the result,
+but it cannot stop a request inside a process that never started the runtime. So the first
+change you make to the project is two lines at its entrypoint:
+
+```python
+# at the top of the entrypoint, before any HTTP client is created
+import guardrail_runtime as guardrail
+guardrail.start()
+```
+
+If the entrypoint cannot import from the skill folder, put that folder on `sys.path` first:
+
+```python
+import pathlib, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]
+                       / "tools" / "api-cost-guardrail" / "scripts"))
+import guardrail_runtime as guardrail
+guardrail.start()
+```
+
+Then confirm that the brakes are really wired:
+
+```bash
+python scripts/guardrail.py check
+```
+
+`check` answers one question — *will this program actually be limited when it runs?* It
+checks the runtime import, `recost`, an HTTP client recost can patch, at least one real
+price, and at least one daily cap. It exits `5` if anything is missing, and it prints the
+fix for each failed row.
+
+Two safety nets back this up:
+
+- `guardrail.py run` **refuses to start** a program that never references the runtime
+  (exit `5`), unless you pass `--allow-uninstrumented`.
+- If the child exits without ever calling `start()`, the run is marked
+  `"protected": false`, `run` prints `THIS RUN WAS NOT PROTECTED`, and it exits `5` instead
+  of reporting success.
+
+If the program cannot be edited, add a `sitecustomize.py` in the repository root and launch
+with `PYTHONPATH=.` (§5.2). If the stack is not Python there is no in-process brake — say so
+plainly to the user, and fall back to the static gate plus `--max-concurrent 1`.
 
 ### Phase 1 — Discover
 
@@ -466,8 +513,7 @@ Rules for `dimensions`:
 - **Pagination is a dimension.** `pages_per_record` is usually the factor that turns a
   "small" backfill into a five-figure invoice.
 - **Concurrency is not a dimension** for the call count, but it is for how fast the money
-  leaves — a
-  runaway loop at `--max-concurrent 8` burns 8× faster. Say so in `notes`.
+  leaves: a runaway loop at `--max-concurrent 8` burns 8× faster. Say so in `notes`.
 
 Then:
 
@@ -589,13 +635,18 @@ that).
 
 ### 5.2 Python — the application under test
 
-Add one import at the entrypoint, before any HTTP client is constructed:
+This is the concrete form of Phase 0. Add one import at the entrypoint, before any HTTP
+client is constructed:
 
 ```python
 # src/run_batch.py (top of file)
 import guardrail_runtime as guardrail
 guardrail.start()
 ```
+
+To check that it took effect, run `python scripts/guardrail.py check`. To prove it at
+runtime, look for `runtime_started.json` in the run directory — `run` writes
+`"protected": true` only when that file exists.
 
 `sys.path` note: either install the skill's `scripts/` directory on `PYTHONPATH`, or add:
 
@@ -766,6 +817,8 @@ agent can pass a budget, it can also pass a bad one.
 | Condition | Behaviour |
 |---|---|
 | No approval, `require_approval: true` | `ApprovalRequired` at `start()`; process never reaches the API |
+| Program does not reference the runtime | `run` refuses before executing, exit 5 (`--allow-uninstrumented` overrides) |
+| Program references the runtime but never calls `start()` | run marked `"protected": false`, prints `THIS RUN WAS NOT PROTECTED`, exit 5 |
 | Approval present but plan edited | `run` refuses (`plan_sha256 mismatch`), exit code 2 |
 | Approval present but prices changed | `run` refuses (`prices_sha256 mismatch`), exit code 2 |
 | Approval expired | `run` refuses, exit code 2 |
@@ -786,6 +839,7 @@ Exit codes:
 | `2` | gate blocked (no/invalid approval) |
 | `3` | unpriced endpoint |
 | `4` | budget, call, or daily allowance ceiling breached |
+| `5` | the run was not protected: the runtime is missing, or the program never started it |
 | other | the child process's own exit code |
 
 ---
@@ -851,6 +905,8 @@ If the telemetry is empty after a run, in this order:
    across separate processes.
 5. The dashboard shows per-endpoint counts that match the vendor's own usage report.
 6. `scan` finds every billable call site that the runtime later records (catch drift).
+7. Removing the `guardrail_runtime` import makes `guardrail.py run` refuse to start the
+   program, and makes `guardrail.py check` exit `5`.
 
 ---
 
