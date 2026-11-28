@@ -129,9 +129,12 @@ cannot obtain on its own.
   the request leaves the process, both shared across runs, both latched once crossed.
 - **Local dashboard.** Calls, cost, errors and latency per endpoint, budget gauges and today's
   remaining allowance, in a dark liquid-glass UI (EPAM palette). Count-only runs show counts
-  and hide every money field. It opens itself whenever the agent reports counts or cost — run,
-  report, daily, log, status — runs windowless (no console flash), is reused across commands,
-  and closes itself when you close the tab. Localhost only, offline, no external assets.
+  and hide every money field. Every endpoint row carries a **`code` button**: it opens the
+  `file:line` and the surrounding lines of each call site behind that endpoint, so the traffic
+  view and the code view are one click apart. It opens itself whenever the agent reports
+  counts or cost — run, report, daily, log, status — runs windowless (no console flash), is
+  reused across commands, and closes itself when you close the tab. Localhost only, offline,
+  no external assets.
 - **A run log you can audit.** Every run writes one line — the window it occupied, the calls
   and the cost of each endpoint inside that window — so "what did this program cost us, run
   by run" has an answer that does not depend on anyone's memory.

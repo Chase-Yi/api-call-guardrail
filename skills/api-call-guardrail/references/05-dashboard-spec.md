@@ -106,6 +106,12 @@ is not derived from recost telemetry, because the ledger must also count calls m
 | `GET /` | the single-page app (HTML embedded in the Python module) |
 | `GET /api/state?run=<run_id>` | JSON snapshot, see §4 |
 | `GET /api/runs` | `{"runs": [{run_id, started_at, breached, calls, usd, predicted_calls}]}` |
+| `GET /api/code?file=<rel>&line=<n>` | the ±10 lines around one call site, `{file, line, start, end, lines:[{n,text}]}`; `{error}` otherwise |
+
+`/api/code` is deliberately narrow: it reads **only** files the scanner listed in
+`.api-guardrail/inventory.json`, only inside the project root, never a file over 2 MB, and
+rejects `..`, absolute paths and drive letters. A query string must not turn the panel into
+a file browser.
 
 Bind to `127.0.0.1` only. No auth: a localhost-only dashboard with read-only JSON is the
 correct trade-off for developer tooling; do not expose it on `0.0.0.0`.
@@ -137,9 +143,18 @@ not fail. `guardrail.py run` picks a free port automatically.
   "runtime": {"attempts": 4500, "usd": 540.00, "recost_available": true},
   "child": {"exit_code": 0, "elapsed_s": 91.2},
   "timeline": [{"window_start":"...","window_end":"...","calls":100,"usd":12.0,"run_id":"..."}],
-  "catalog": {"overrides": 1, "custom_rules": 1}
+  "catalog": {"overrides": 1, "custom_rules": 1},
+  "call_sites": {"vendor/order_detail": [{"file":"src/batch.py","line":9,"function":"refetch_all",
+                                            "risk":"HIGH","reasons":["inside a loop"]}]},
+  "call_site_meta": {"total": 2, "unmapped": 1, "generated_at": "2026-11-28T10:19:58Z"}
 }
 ```
+
+`call_sites` is the join between the two discovery methods: `provider/endpoint` from the
+inventory's call sites, matched to what telemetry reports through the pricing rules'
+`host_pattern` / `path_prefix`, and failing that through the endpoint name appearing in the
+call's own text. `unmapped` counts call sites the join could not attribute — worth saying
+out loud rather than hiding.
 
 Every field is optional from the UI's point of view — the page degrades to "no telemetry
 yet" rather than erroring.
@@ -149,8 +164,17 @@ yet" rather than erroring.
 1. **Header** — project, run, window count, start time, a live indicator.
 2. **KPI cards** — calls (vs predicted), cost (vs predicted), errors (as % of calls), mean
    latency.
-3. **Cost by endpoint** — `provider/endpoint`, calls, cost, share bar, errors, p95.
-   Sorted by cost descending: the expensive thing must be the first thing seen.
+3. **Cost by endpoint** — `provider/endpoint`, calls, cost, share bar, errors, p95, and a
+   **`code` button** at the end of every row. Sorted by cost descending: the expensive thing
+   must be the first thing seen.
+   - The button opens a modal listing every call site the scan attributed to that endpoint:
+     `file:line`, enclosing function, risk pill, the ±10 lines of code with the call line
+     highlighted, and the scanner's reasons ("inside a loop", "caller loops at depth 2").
+   - No attribution? The modal says so and tells the user to run `guardrail.py scan`, or that
+     the call is built at runtime and needs `guardrail.track()`.
+   - The table is the *traffic* view and the modal is the *code* view of the same endpoint;
+     that is the two-method rule made clickable. Keep them one click apart, never merged into
+     one number.
 4. **Budget panel** — spent vs ceiling (USD), calls vs ceiling, both as gauges that turn
    red when exceeded.
 5. **Calls per window** — inline bar chart (a div per window, height ∝ calls), with a

@@ -195,6 +195,32 @@ INDEX_HTML = r"""<!DOCTYPE html>
     th,td{padding:7px 6px;font-size:12px}
     .card .v{font-size:22px}
   }
+  .codebtn{background:linear-gradient(180deg,rgba(0,246,255,.16),rgba(0,246,255,.05));
+        border:1px solid rgba(0,246,255,.35);color:var(--accent);border-radius:8px;
+        padding:3px 9px;font:600 11px/1.4 var(--mono);letter-spacing:.4px;cursor:pointer;
+        box-shadow:none;max-width:none}
+  .codebtn:hover{border-color:var(--accent);box-shadow:0 0 14px rgba(0,246,255,.35)}
+  .codebtn.off{opacity:.45;border-color:rgba(255,255,255,.18);color:var(--fg3)}
+  .modal{position:fixed;inset:0;z-index:50;display:flex;align-items:flex-start;justify-content:center;
+        padding:6vh 18px 24px;background:rgba(4,4,5,.62);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+  .modal[hidden]{display:none}
+  .modalcard{width:min(980px,100%);max-height:82vh;overflow:auto;border-radius:20px;padding:18px 20px;
+        background:radial-gradient(140% 110% at 6% -40%,rgba(255,255,255,.16),transparent 46%),
+                   linear-gradient(165deg,rgba(28,24,25,.97),rgba(16,13,14,.99));
+        border:1px solid var(--glass-line);box-shadow:var(--glass-shadow)}
+  .modalhead{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:12px}
+  .modalhead .mono{font-size:13.5px;color:#dff9fb}
+  .site{border:1px solid var(--line);border-radius:12px;margin:0 0 14px;overflow:hidden;background:rgba(0,0,0,.25)}
+  .site>header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;
+        padding:9px 12px;background:rgba(0,246,255,.05);border-bottom:1px solid var(--line)}
+  .site .loc{font:600 12.5px var(--mono);color:#dff9fb}
+  .site .fn{color:var(--fg2);font-size:11.5px;font-family:var(--mono)}
+  pre.code{margin:0;padding:10px 0;overflow:auto;font:12px/1.6 var(--mono);color:#cfeff2;tab-size:4}
+  pre.code .l{display:block;white-space:pre;padding:0 12px}
+  pre.code .l>span.ln{display:inline-block;width:46px;padding-right:12px;text-align:right;
+        color:var(--fg3);user-select:none}
+  pre.code .l.hl{background:rgba(0,246,255,.13);box-shadow:inset 3px 0 0 var(--accent)}
+  .site .why{padding:8px 12px;color:var(--fg2);font-size:11.5px;border-top:1px solid var(--line)}
 </style>
 </head>
 <body>
@@ -224,9 +250,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <thead><tr>
           <th>provider / endpoint</th><th>calls</th>
           <th class="cost-only">cost</th><th class="cost-only">share</th>
-          <th>errors</th><th>p95</th>
+          <th>errors</th><th>p95</th><th>code</th>
         </tr></thead>
-        <tbody id="rows"><tr><td colspan="6" class="empty">no telemetry yet</td></tr></tbody>
+        <tbody id="rows"><tr><td colspan="7" class="empty">no telemetry yet</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -261,11 +287,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
   this panel closes itself when you close the tab
 </footer>
 
+<div class="modal" id="codemodal" role="dialog" aria-modal="true" aria-label="call site code" hidden>
+  <div class="modalcard">
+    <div class="modalhead">
+      <div>
+        <div class="mono" id="codetitle">call site</div>
+        <div class="sub" id="codesub"></div>
+      </div>
+      <button id="codeclose">Close</button>
+    </div>
+    <div id="codebody"></div>
+  </div>
+</div>
+
 <script>
 const CFG = __CFG__;
 // The URL wins over the server's default: a reused panel must still honour ?run=<id>.
 let currentRun = new URLSearchParams(location.search).get("run") || CFG.run_id || "";
 let timer = null;
+let lastState = {};
 
 const money = n => (n === null || n === undefined) ? "?" :
   (n < 0.01 && n > 0 ? "$" + n.toFixed(6) : "$" + n.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}));
@@ -309,6 +349,7 @@ async function poll(){
   const p = d.predicted || {};
   const b = d.budget || {};
   const timeline = d.timeline || [];
+  lastState = d;
   const countOnly = d.pricing_mode === "count-only";
   document.body.classList.toggle("count-only", countOnly);
   document.getElementById("epTitle").textContent =
@@ -351,6 +392,7 @@ async function poll(){
   document.getElementById("rows").innerHTML = rows.length ? rows.map(r => {
     const share = usd > 0 ? (100*r.usd/usd) : 0;
     const w = Math.max(2, 100*r.usd/peakUsd);
+    const sites = ((d.call_sites || {})[r.provider + "/" + r.endpoint] || []).length;
     return `<tr>
       <td>${esc(r.provider)}/<span style="color:var(--fg2)">${esc(r.endpoint)}</span></td>
       <td>${num(r.calls)}</td>
@@ -360,8 +402,12 @@ async function poll(){
         <span style="width:44px;display:inline-block">${share.toFixed(1)}%</span></div></td>
       <td>${r.errors ? `<span class="pill bad">${r.errors}</span>` : "0"}</td>
       <td>${Math.round(r.p95_max)} ms</td>
+      <td><button class="codebtn${sites ? "" : " off"}"
+            data-key="${esc(r.provider + "/" + r.endpoint)}"
+            title="${sites ? sites + " call site(s) in .api-guardrail/inventory.json"
+                          : "no call site mapped by guardrail.py scan"}">code</button></td>
     </tr>`;
-  }).join("") : `<tr><td colspan="${countOnly ? 4 : 6}" class="empty">no call sites observed</td></tr>`;
+  }).join("") : `<tr><td colspan="${countOnly ? 5 : 7}" class="empty">no call sites observed</td></tr>`;
 
   // budget
   const maxUsd = b.max_usd, maxCalls = b.max_calls;
@@ -427,6 +473,81 @@ function card(k,v,m){ return `<div class="card"><div class="k">${k}</div>
 function esc(s){ return String(s===undefined||s===null?"":s)
   .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
 
+// ---- call-site viewer: one button per endpoint row -----------------------
+function riskPill(risk){
+  const r = String(risk || "").toUpperCase();
+  const cls = (r === "CRITICAL" || r === "HIGH") ? "bad" : (r === "MEDIUM" ? "warn" : "ok");
+  return `<span class="pill ${cls}">${esc(r || "LOW")}</span>`;
+}
+function closeCode(){ document.getElementById("codemodal").hidden = true; }
+
+async function openCode(key){
+  const modal = document.getElementById("codemodal");
+  const body  = document.getElementById("codebody");
+  const sites = ((lastState.call_sites || {})[key]) || [];
+  const meta  = lastState.call_site_meta || {};
+  const when  = meta.generated_at
+    ? String(meta.generated_at).replace("T"," ").replace("Z","") : "never";
+  const extra = meta.total
+    ? ` · ${meta.total} site${meta.total > 1 ? "s" : ""} in the scan`
+      + (meta.unmapped ? `, ${meta.unmapped} not mapped to an endpoint` : "")
+    : "";
+  document.getElementById("codetitle").textContent = key;
+  document.getElementById("codesub").textContent = (sites.length
+    ? `${sites.length} call site${sites.length > 1 ? "s" : ""} · scan ${when}`
+    : `scan ${when}`) + extra;
+  body.innerHTML = "";
+  modal.hidden = false;
+
+  if (!sites.length) {
+    body.innerHTML = meta.total
+      ? `<div class="empty" style="text-align:left;padding:14px 2px;line-height:1.75">
+        This endpoint appears in telemetry, but <span class="mono">guardrail.py scan</span> did not map a call site to it.
+        Run the scan again for this project — or the call is built at runtime (a host assembled from several
+        config keys, a vendored SDK, dynamic dispatch) and needs to be metered with
+        <span class="mono">guardrail.track()</span>.</div>`
+      : `<div class="empty" style="text-align:left;padding:14px 2px;line-height:1.75">
+        No call-site inventory yet. Run <span class="mono">guardrail.py scan</span> in this project; the next refresh
+        of this panel will show a <b>code</b> button with the <span class="mono">file:line</span> of every call site.</div>`;
+    return;
+  }
+
+  for (const s of sites) {
+    const sec = document.createElement("div");
+    sec.className = "site";
+    sec.innerHTML = `<header>
+        <span class="loc">${esc(s.file)}:${s.line}</span>
+        <span class="fn">${s.function ? esc(s.function) + "()" : "module level"}</span>
+        ${riskPill(s.risk)}
+      </header>
+      <pre class="code" data-slot="code">loading…</pre>
+      ${(s.reasons && s.reasons.length)
+          ? `<div class="why">${esc(s.reasons.join(" · "))}</div>` : ""}`;
+    body.appendChild(sec);
+    try {
+      const res = await fetch(`/api/code?file=${encodeURIComponent(s.file)}&line=${encodeURIComponent(s.line)}`);
+      const d = await res.json();
+      const slot = sec.querySelector('[data-slot="code"]');
+      if (d.error) { slot.textContent = "cannot show this file: " + d.error; continue; }
+      slot.innerHTML = (d.lines || []).map(l =>
+        `<span class="l${l.n === d.line ? " hl" : ""}"><span class="ln">${l.n}</span>${esc(l.text)}</span>`
+      ).join("");
+    } catch (e) {
+      sec.querySelector('[data-slot="code"]').textContent = "request failed";
+    }
+  }
+}
+
+document.getElementById("rows").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-key]");
+  if (btn) openCode(btn.dataset.key);
+});
+document.getElementById("codeclose").addEventListener("click", closeCode);
+document.getElementById("codemodal").addEventListener("click", e => {
+  if (e.target.id === "codemodal") closeCode();
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeCode(); });
+
 document.getElementById("runsel").addEventListener("change", e=>{
   currentRun = e.target.value; poll();
 });
@@ -462,6 +583,120 @@ def _clean_run_id(value: Optional[str]) -> Optional[str]:
     """Only a run id that looks like one is allowed near a filesystem path."""
     text = (value or "").strip()
     return text if SAFE_RUN_ID.match(text) else None
+
+
+_SITE_CACHE: Dict[str, Any] = {"stamp": None, "index": None}
+
+
+def _rule_matches_site(rule: Dict[str, Any], hosts: List[str], text: str) -> bool:
+    """Does a pricing rule (host_pattern + path_prefix) describe this call site?"""
+    pattern = str(rule.get("host_pattern") or "").strip().lower()
+    prefix = str(rule.get("path_prefix") or "")
+    host_hit = bool(pattern) and any(G._host_matches(pattern, h) for h in hosts)
+    path_hit = bool(prefix) and prefix in text
+    if pattern and prefix:
+        return host_hit or path_hit
+    return host_hit or path_hit
+
+
+def _site_index(paths: G.Paths, catalog: Any) -> Dict[str, Any]:
+    """Join what telemetry knows (provider/endpoint) with what the scan knows (file:line).
+
+    Telemetry names the endpoint; `guardrail.py scan` names the line. The join goes through
+    the pricing rules (host + path) and, failing that, through the endpoint name appearing in
+    the call's own text. Cached against the inventory's mtime because the panel polls.
+    """
+    try:
+        stamp = paths.inventory.stat().st_mtime
+    except OSError:
+        return {"sites": {}, "generated_at": None, "total": 0, "unmapped": 0}
+    if _SITE_CACHE["stamp"] == stamp and _SITE_CACHE["index"] is not None:
+        return _SITE_CACHE["index"]
+
+    doc = G.read_json(paths.inventory, {}) or {}
+    rules: List[Dict[str, Any]] = []
+    if catalog is not None:
+        rules = list(catalog.custom_rules) + list(catalog.builtin_rules)
+
+    sites: Dict[str, List[Dict[str, Any]]] = {}
+    unmapped = 0
+    for site in doc.get("call_sites", []) or []:
+        hosts = [h for h in (site.get("hosts") or []) if h]
+        text = " ".join([str(site.get("evidence") or "")] + [str(u) for u in (site.get("url_hints") or [])])
+        keys = set()
+        for rule in rules:
+            provider = str(rule.get("provider") or "")
+            endpoint = str(rule.get("endpoint") or "")
+            if not provider or not endpoint:
+                continue
+            if _rule_matches_site(rule, hosts, text):
+                keys.add(f"{provider}/{endpoint}")
+        if not keys:                      # direct `track("vendor::endpoint")` calls
+            for rule in rules:
+                endpoint = str(rule.get("endpoint") or "")
+                provider = str(rule.get("provider") or "")
+                if endpoint and provider and endpoint.lower() in text.lower():
+                    keys.add(f"{provider}/{endpoint}")
+        if not keys:
+            unmapped += 1
+            continue
+        record = {
+            "file": str(site.get("file") or "").replace("\\", "/"),
+            "line": int(site.get("line") or 0),
+            "function": site.get("enclosing_function") or "",
+            "risk": site.get("risk") or "LOW",
+            "reasons": (site.get("risk_reasons") or [])[:3],
+        }
+        for key in keys:
+            bucket = sites.setdefault(key, [])
+            if len(bucket) < 12:          # a polled payload: cap it, the modal says how many
+                bucket.append(record)
+
+    for bucket in sites.values():
+        bucket.sort(key=lambda r: (r["file"], r["line"]))
+
+    index = {"sites": sites, "generated_at": doc.get("generated_at"),
+             "total": len(doc.get("call_sites", []) or []), "unmapped": unmapped}
+    _SITE_CACHE.update(stamp=stamp, index=index)
+    return index
+
+
+def _code_payload(paths: G.Paths, rel: str, line: int, ctx: int = 10) -> Dict[str, Any]:
+    """The few lines around one call site, for the panel's code viewer.
+
+    Only files the scanner actually listed may be read, and only from inside the project:
+    a query string must never turn the panel into a file browser.
+    """
+    rel = (rel or "").replace("\\", "/").lstrip("/")
+    if not rel or rel.startswith("../") or "/../" in rel or ":" in rel:
+        return {"error": "invalid path"}
+    root = paths.root.resolve()
+    try:
+        target = (root / rel).resolve()
+        target.relative_to(root)
+    except (OSError, ValueError):
+        return {"error": "outside the project"}
+
+    inventory = G.read_json(paths.inventory, {}) or {}
+    known = {str(s.get("file") or "").replace("\\", "/")
+             for s in (inventory.get("call_sites") or [])}
+    if rel not in known:
+        return {"error": "not a call site in .api-guardrail/inventory.json"}
+
+    try:
+        if target.stat().st_size > 2 * 1024 * 1024:
+            return {"error": "file too large to show"}
+        text = target.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        return {"error": f"cannot read the file: {exc}"}
+
+    rows = text.splitlines()
+    if line < 1 or line > max(1, len(rows)):
+        return {"error": "line is outside this file"}
+    start = max(1, line - ctx)
+    end = min(len(rows), line + ctx)
+    return {"file": rel, "line": line, "start": start, "end": end,
+            "lines": [{"n": n, "text": rows[n - 1]} for n in range(start, end + 1)]}
 
 
 def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
@@ -523,6 +758,8 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
         # No cost was measured for this run: a 0.0 total would read as "free" to anything
         # that consumes /api/state directly.
         actual["usd"] = None
+
+    site_index = _site_index(paths, catalog)
 
     # Last resort for a finished run: the reconciled record `guardrail.py run` wrote. Without
     # this the panel says "no telemetry" for a run that plainly has numbers, whenever recost is
@@ -602,6 +839,9 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
         } if actual_doc else None,
         "timeline": actual.pop("timeline", []),
         "daily": daily,
+        "call_sites": site_index["sites"],
+        "call_site_meta": {"total": site_index["total"], "unmapped": site_index["unmapped"],
+                           "generated_at": site_index["generated_at"]},
         "catalog": {
             "overrides": len(catalog.overrides) if catalog else 0,
             "custom_rules": len(catalog.custom_rules) if catalog else 0,
@@ -660,6 +900,19 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
                 return True
             return host not in {"127.0.0.1", "localhost", "::1"}
 
+        def _bye(self) -> None:
+            """Honour a goodbye only from a page this server has actually served.
+
+            Without this, a tab left over from a previous panel sends its beacon into the
+            freshly started one and closes it four seconds later.
+            """
+            warm = (time.time() - float(getattr(self.server, "started_at", 0) or 0)) > 10
+            if not (getattr(self.server, "served_state", False) and warm):
+                self._send(200, b'{"ok":true,"ignored":true}', "application/json")
+                return
+            setattr(self.server, "grace_until", time.time() + BYE_GRACE)
+            self._send(200, b'{"ok":true}', "application/json")
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
@@ -667,8 +920,7 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
             if parsed.path == "/api/bye":
                 # The page is closing. Stop unless something talks to us again during the
                 # grace window (a reload, for instance, cancels this).
-                setattr(self.server, "grace_until", time.time() + BYE_GRACE)
-                self._send(200, b'{"ok":true}', "application/json")
+                self._bye()
                 return
 
             setattr(self.server, "last_seen", time.time())
@@ -682,6 +934,7 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
                 return
 
             if parsed.path == "/api/state":
+                setattr(self.server, "served_state", True)
                 requested = _clean_run_id(query.get("run", [""])[0]) or _clean_run_id(default_run)
                 run_id = requested
                 try:
@@ -699,6 +952,14 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
                            "application/json; charset=utf-8")
                 return
 
+            if parsed.path == "/api/code":
+                file_arg = (query.get("file", [""])[0] or "").strip()
+                line_arg = G._int_or_zero(query.get("line", ["0"])[0])
+                self._send(200, json.dumps(_code_payload(paths, file_arg, line_arg),
+                                           default=str).encode("utf-8"),
+                           "application/json; charset=utf-8")
+                return
+
             self._send(404, b'{"error":"not found"}', "application/json")
 
         def do_POST(self) -> None:  # noqa: N802
@@ -708,8 +969,7 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
                 return
             parsed = urlparse(self.path)
             if parsed.path == "/api/bye":
-                setattr(self.server, "grace_until", time.time() + BYE_GRACE)
-                self._send(200, b'{"ok":true}', "application/json")
+                self._bye()
                 return
             self._send(404, b'{"error":"not found"}', "application/json")
 
@@ -781,6 +1041,8 @@ def serve(paths: G.Paths, run_id: Optional[str] = None, port: Optional[int] = No
     server, chosen = _bind_server(paths, run_id, port or DEFAULT_PORT)
     setattr(server, "last_seen", time.time())
     setattr(server, "grace_until", None)
+    setattr(server, "started_at", time.time())
+    setattr(server, "served_state", False)
     url = f"http://127.0.0.1:{chosen}/" + (f"?run={run_id}" if run_id else "")
     _write_state(paths, chosen, url, run_id)
 

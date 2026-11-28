@@ -14,7 +14,7 @@ description: >
   human confirmation gate, a runtime circuit breaker, and a local dashboard that opens after
   every run.
 license: MIT
-version: 1.8.5
+version: 1.9.0
 ---
 
 # API Cost Guardrail
@@ -1202,6 +1202,12 @@ cost starts it (or reuses the running one) and opens it in the user's browser.**
   the cost and share columns, the spend gauge and the `$` columns of the daily table — and a
   banner says why. Cost is not measured for that run, so there is nothing to show: never
   claim a price the panel does not have.
+- **Every endpoint row has a `code` button.** It opens the `file:line` of each call site the
+  scan attributed to that endpoint, with the surrounding lines, the enclosing function, and
+  the risk reasons. This is the panel half of §2b: the table is what fired, the button is
+  where it lives. When the join finds nothing, the panel says so and tells you to run
+  `guardrail.py scan` — or to meter the call with `guardrail.track()`. Tell the user this
+  button exists; it is how they review a suspicious endpoint without opening the repo.
 - `--no-open` keeps the panel running but does not touch the browser — for headless
   sessions. `GUARDRAIL_NO_DASHBOARD=1` or `run --no-dashboard` skips it entirely: CI only.
 - If the panel is not running and cannot be started, say so and quote the numbers in text;
