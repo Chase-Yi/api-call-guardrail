@@ -45,12 +45,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
 DEFAULT_RUNS_DIR = "logs/paid_api_runs"
 ASSET_PRICES = "recost_builtin_prices.json"
+RUN_LOG_NAME = "api_call_log.jsonl"
 
 EXIT_OK = 0
 EXIT_GATE_BLOCKED = 2
@@ -255,6 +256,15 @@ def table(headers: List[str], rows: List[List[str]], aligns: Optional[List[str]]
         print(fmt.format(*row))
 
 
+def _whole(value: Any) -> Any:
+    """3.0 -> 3, keep 3.5 as 3.5, keep anything unparseable as it is."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return value
+    return int(num) if num.is_integer() else num
+
+
 def runtime_is_wired(root: Path) -> Tuple[bool, str]:
     """True if some application file in the project starts the guardrail runtime.
 
@@ -315,6 +325,92 @@ class Paths:
 
     def run_dir(self, run_id: str) -> Path:
         return self.runs_root() / run_id
+
+    def api_call_log(self) -> Path:
+        """One JSON object per run: the window it occupied and what each endpoint cost."""
+        return self.runs_root() / RUN_LOG_NAME
+
+
+def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
+    """Turn one run directory into one run-log line. Returns None if the run has no actuals."""
+    actual_doc = read_json(run_dir / "actual.json", {}) or {}
+    if not actual_doc:
+        return None
+    manifest = read_json(run_dir / "manifest.json", {}) or {}
+    actual = actual_doc.get("actual", {}) or {}
+    predicted = actual_doc.get("predicted") or {}
+    # The window the *program* occupied: manifest.start is written before the child starts,
+    # actual.finished_at after it exits. Telemetry timestamps are only a fallback.
+    started = manifest.get("started_at") or actual.get("started_at") or actual_doc.get("finished_at")
+    ended = actual_doc.get("finished_at") or actual.get("ended_at")
+    endpoints: Dict[str, Dict[str, Any]] = {}
+    for bucket in actual.get("by_endpoint", []) or []:
+        key = f"{bucket.get('provider')}::{bucket.get('endpoint')}"
+        endpoints[key] = {
+            "calls": int(bucket.get("calls", 0) or 0),
+            "usd": round(float(bucket.get("usd", 0.0) or 0.0), 6),
+        }
+    command = manifest.get("command")
+    if isinstance(command, (list, tuple)):
+        command = " ".join(str(part) for part in command)
+    return {
+        "version": SCHEMA_VERSION,
+        "run_id": actual_doc.get("run_id") or run_dir.name,
+        "started_at": started,
+        "ended_at": ended,
+        "duration_s": actual_doc.get("elapsed_s"),
+        "exit_code": actual_doc.get("child_exit_code"),
+        "protected": bool(actual_doc.get("protected")),
+        "breached": bool(actual_doc.get("breached")),
+        "predicted_calls": _whole(predicted.get("calls")),
+        "predicted_usd": predicted.get("usd_expected"),
+        "calls_total": int(actual.get("calls", 0) or 0),
+        "usd_total": round(float(actual.get("usd", 0.0) or 0.0), 6),
+        "endpoints": endpoints,
+        "command": command,
+    }
+
+
+def write_api_call_log(paths: Paths) -> Path:
+    """Rewrite the run log from the run directories.
+
+    Rebuilt rather than appended so it can never drift, duplicate, or lose a run that was
+    reported later. One line per run window, oldest first.
+    """
+    root = paths.runs_root()
+    out = paths.api_call_log()
+    if not root.is_dir():
+        return out
+    entries = []
+    for run_dir in root.iterdir():
+        if not run_dir.is_dir():
+            continue
+        entry = build_run_log_entry(run_dir)
+        if entry:
+            entries.append(entry)
+    entries.sort(key=lambda e: str(e.get("started_at") or ""))
+    lines = [json.dumps(e, ensure_ascii=False, sort_keys=False) for e in entries]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return out
+
+
+def read_api_call_log(paths: Paths) -> List[Dict[str, Any]]:
+    """Read the run log, rebuilding it first if it is missing."""
+    path = paths.api_call_log()
+    if not path.exists():
+        write_api_call_log(paths)
+    entries: List[Dict[str, Any]] = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -2108,6 +2204,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if breached:
         actual_doc["breach"] = read_json(enforce_no_breach)
     write_json(run_dir / "actual.json", actual_doc)
+    run_log = write_api_call_log(paths)
 
     print()
     rule("RESULT")
@@ -2169,6 +2266,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"All endpoints today: {count(usage['total_calls'])} calls, "
               f"{money(usage['total_usd'])}")
     print()
+    print(f"run log   : {run_log}  (one line per run: window, calls, cost per endpoint)")
 
     if not args.no_dashboard:
         _open_dashboard(paths, run_id, args.port, open_browser=not args.no_open)
@@ -2256,6 +2354,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     report_path = run_dir / "report.md"
     report_path.write_text("\n".join(lines), encoding="utf-8")
+    write_api_call_log(paths)
 
     print("\n".join(lines))
     info(f"written to {report_path}")
@@ -2349,6 +2448,41 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"  {name:<16} {fix}")
         return EXIT_UNINSTRUMENTED
     print("All checks passed. A run started through `guardrail.py run` will be limited.")
+    return EXIT_OK
+
+
+def cmd_log(args: argparse.Namespace) -> int:
+    """Every run as one row: the window it occupied, its calls, and its cost."""
+    paths = Paths(args.root)
+    entries = read_api_call_log(paths)
+    if not entries:
+        die("no runs in the log yet -- `guardrail.py run` writes one line per run", EXIT_USAGE)
+    selected = entries[-max(1, args.limit):]
+    if args.json:
+        print(json.dumps(selected, indent=2))
+        return EXIT_OK
+    rows = []
+    for e in selected:
+        duration = float(e.get("duration_s") or 0.0)
+        rows.append([
+            str(e.get("run_id") or "-")[:26],
+            str(e.get("started_at") or "-")[:19],
+            str(e.get("ended_at") or "-")[:19],
+            (f"{duration:.1f}s" if duration < 10 else f"{duration:.0f}s"),
+            count(e.get("calls_total")),
+            money(e.get("usd_total")),
+            "BREACH" if e.get("breached") else ("" if e.get("protected") else "unprotected"),
+        ])
+    print()
+    rule("API CALL LOG  one line per run window")
+    table(["run_id", "started", "ended", "dur", "calls", "cost", ""], rows,
+          ["l", "l", "l", "r", "r", "r", "l"])
+    total_calls = sum(int(e.get("calls_total") or 0) for e in entries)
+    total_usd = sum(float(e.get("usd_total") or 0.0) for e in entries)
+    print()
+    print(f"{len(entries)} run(s) on record: {count(total_calls)} calls, {money(total_usd)}")
+    print(f"log file : {paths.api_call_log()}")
+    print()
     return EXIT_OK
 
 
@@ -2497,6 +2631,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="list runs")
     p.add_argument("--limit", type=int, default=20)
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("log", help="one row per run window: calls and cost per endpoint")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=cmd_log)
 
     return parser
 

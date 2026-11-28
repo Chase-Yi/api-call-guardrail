@@ -2,6 +2,21 @@
 
 > This repository can spend real money. Read this before running anything.
 
+## If the request means "run it again"
+
+A repeat execution is a new billing decision, not a continuation. When the instruction is
+"fix it and run again", "retry", "keep going until it passes", "re-run the batch" or "refresh",
+and that code path reaches a paid API:
+
+1. **Stop. Do not execute yet.**
+2. Say what the loop costs: cost of the last run × the runs you expect, as a range, plus what
+   the daily allowance has left for those endpoints.
+3. Offer the cheap routes first: a mock or recorded fixture, a 1-account / 1-payload scope, a
+   dry run — and only then a full re-run under a fresh approval.
+4. Run only after the user decides, once, under the ceiling.
+5. If a ceiling or the daily cap is crossed, **stop and report**. Never retry, never raise a
+   cap, never delete the daily ledger to get a green result.
+
 ## The loop, for every paid run
 
 ```bash
@@ -43,10 +58,13 @@ derives every limit and you show the result. Asking for a **price** is fine — 
 knows it. Asking for a **budget** is not.
 
 **After the run** — actual calls, actual cost, delta vs the estimate, remaining daily
-allowance, and the dashboard URL. "It passed" is not a report.
+allowance, and the dashboard URL. "It passed" is not a report. `run` also appends one line
+to `logs/paid_api_runs/api_call_log.jsonl`: the window the program occupied and what each
+endpoint cost inside it. Read it with `guardrail.py log` before quoting a "typical" cost.
 
 ## Never
 
+- Never obey "run it again" without showing what the repetition costs first.
 - Never run a paid path whose program does not call `guardrail_runtime.start()` — the run
   is unprotected, and `guardrail.py run` will exit `5`.
 - Never treat `"protected": false` as success. It means nothing limited the run.

@@ -65,7 +65,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 
 # ---------------------------------------------------------------------------
@@ -568,7 +568,32 @@ class BudgetGuard:
                         os._exit(4)
                     raise
 
-            # 3. Count it.
+            # 3. This run's own ceiling. Checked before the call is counted, so a blocked
+            #    call never appears in the totals as if it had been sent.
+            would_calls = self.attempts + 1
+            would_usd = self.usd + (price or 0.0)
+            breached_usd = self.max_usd is not None and would_usd > self.max_usd
+            breached_calls = self.max_calls is not None and would_calls > self.max_calls
+            if breached_usd or breached_calls:
+                reason = []
+                if breached_usd:
+                    reason.append(f"the next call would take the run to ${would_usd:,.2f}, "
+                                  f"over the ${self.max_usd:,.2f} ceiling")
+                if breached_calls:
+                    reason.append(f"the next call would be #{would_calls:,}, "
+                                  f"over the {int(self.max_calls):,} call ceiling")
+                self._trip("; ".join(reason))
+                message = (
+                    f"guardrail: BUDGET BREACH on run {self.run_id} -- "
+                    f"{reason[0]}. Blocked {method} {label}."
+                )
+                if self.on_breach == "exit":
+                    print(f"[guardrail] {message} Exiting with code 4.", flush=True)
+                    self._snapshot()
+                    os._exit(4)
+                raise BudgetExceeded(message)
+
+            # 4. Count it.
             self.attempts += 1
             bucket = self.by_key.setdefault(key, {
                 "provider": provider, "endpoint": endpoint,
@@ -589,26 +614,6 @@ class BudgetGuard:
 
             if self.daily is not None:
                 self.daily.record(daily_key, price)
-
-            # 4. This run's own ceiling.
-            breached_usd = self.max_usd is not None and self.usd > self.max_usd
-            breached_calls = self.max_calls is not None and self.attempts > self.max_calls
-            if breached_usd or breached_calls:
-                reason = []
-                if breached_usd:
-                    reason.append(f"cost ${self.usd:,.2f} > ceiling ${self.max_usd:,.2f}")
-                if breached_calls:
-                    reason.append(f"calls {self.attempts:,} > ceiling {int(self.max_calls):,}")
-                self._trip("; ".join(reason))
-                message = (
-                    f"guardrail: BUDGET BREACH on run {self.run_id} -- "
-                    f"{reason[0]}. Blocked {method} {label}."
-                )
-                if self.on_breach == "exit":
-                    print(f"[guardrail] {message} Exiting with code 4.", flush=True)
-                    self._snapshot()
-                    os._exit(4)
-                raise BudgetExceeded(message)
 
     def track(self, target: str, n: int = 1, url: Optional[str] = None) -> None:
         """Manually meter calls that no HTTP library interceptor can see.

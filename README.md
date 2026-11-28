@@ -8,14 +8,18 @@ Built on the [`recost`](https://pypi.org/project/recost/) Python SDK for runtime
 
 | # | Teach the agent to… | What that looks like in practice |
 |---|---|---|
-| 1 | **Watch every paid API call** | Every request is counted and priced. Each run ends with calls and cost per endpoint, and the day's total is tracked against a per-endpoint allowance. |
-| 2 | **Spot dangerous code** | The agent scores every call site and names the ones that can multiply: nested loops, retry wrappers, and helpers that are themselves called from inside a loop. |
-| 3 | **Show the numbers before spending** | The agent prints the estimated call count and cost, waits for a go-ahead, then runs under a hard ceiling and a daily allowance. |
-| 4 | **Treat every API key as a risk** | For each key it finds, the agent asks: **test key or production key?** For a production key it warns you, recommends revoking and rotating it, and suggests a mock API for development and tests. |
+| 1 | **Refuse to re-run a paid loop on autopilot** | When your request means running a billable program again — fix and re-run, retry, "just once more" — the agent stops, loads this skill, and tells you what the repetition will cost before anything runs. It does not obey its way into a large bill. |
+| 2 | **Watch every paid API call** | Every request is counted and priced. Each run ends with calls and cost per endpoint, and the day's total is tracked against a per-endpoint allowance. |
+| 3 | **Spot dangerous code** | The agent scores every call site and names the ones that can multiply: nested loops, retry wrappers, and helpers that are themselves called from inside a loop. |
+| 4 | **Show the numbers before spending** | The agent prints the estimated call count and cost, waits for a go-ahead, then runs under a hard ceiling and a daily allowance. |
+| 5 | **Treat every API key as a risk** | For each key it finds, the agent asks: **test key or production key?** For a production key it warns you, recommends revoking and rotating it, and suggests a mock API for development and tests. |
 
 ```mermaid
 flowchart LR
-    A["find the calls<br/>config map, danger score, keys"] --> B["price one call<br/>your number, or the vendor page"]
+    S["you ask for a run,<br/>or for another run"] --> G{"does that path<br/>reach a paid API?"}
+    G -- no --> X["run it, nothing is billed"]
+    G -- yes --> A["find the calls<br/>config map, danger score, keys"]
+    A --> B["price one call<br/>your number, or the vendor page"]
     B --> C["estimate<br/>calls x price"]
     C --> D["show you the numbers<br/>you say go"]
     D --> E["run with limits<br/>ceiling + daily allowance"]
@@ -49,6 +53,7 @@ The skill is written for the agent. You answer two questions and then read the r
 
 | The agent | You |
 |---|---|
+| Notices when your request is really "run it again", and says what the repetition costs before touching the code | Decides: mock, smaller scope, or run |
 | Puts the program under the runtime, then verifies the brakes are actually wired | — |
 | Scans the repository: which config keys reach which code, which call sites can multiply, which API keys exist | Reads the danger list; says test or production for each key |
 | Works out the real cost of one API call — asks you, or looks it up on the vendor's pricing page | Gives a price, or tells it to look one up |
@@ -80,6 +85,9 @@ cannot obtain on its own.
   the request leaves the process, both shared across runs, both latched once crossed.
 - **Local dashboard.** Calls, cost, errors and latency per endpoint, budget gauges and today's
   remaining allowance. Localhost only, offline, no external assets.
+- **A run log you can audit.** Every run writes one line — the window it occupied, the calls
+  and the cost of each endpoint inside that window — so "what did this program cost us, run
+  by run" has an answer that does not depend on anyone's memory.
 - **Reconciliation.** Every run ends with predicted versus actual, and a report you can keep.
 
 ## Is the limit real?
@@ -203,4 +211,4 @@ It is a guardrail, not a guarantee.
 
 ## License
 
-MIT
+MIT — © 2026 Chase Chen

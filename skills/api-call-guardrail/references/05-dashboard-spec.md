@@ -97,7 +97,7 @@ not fail. `guardrail.py run` picks a free port automatically.
   },
   "predicted": {"calls": 4500, "usd_expected": 540.00, "usd_high": 810.00},
   "budget": {"max_calls": 4950, "max_usd": 810.00},
-  "approval": {"approved_by":"yipeng","confirmation_method":"typed-amount","expires_at":"..."},
+  "approval": {"approved_by":"user","confirmation_method":"typed-amount","expires_at":"..."},
   "breach": null,
   "unpriced_calls": 0,
   "runtime": {"attempts": 4500, "usd": 540.00, "recost_available": true},

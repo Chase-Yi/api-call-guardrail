@@ -22,6 +22,10 @@ logs/paid_api_runs/<run_id>/
   breach.json          written only when the ceiling was crossed
   actual.json          reconciliation, written by `run`
   report.md            human-readable summary, written by `report`
+logs/paid_api_runs/api_call_log.jsonl
+  one line per run: run_id, the window the program occupied (started_at, ended_at,
+  duration_s), predicted vs actual calls and USD, and per endpoint {calls, usd}.
+  Rewritten from the run directories by `run` and `report`; printed by `log`.
 ```
 
 ## 2. Approval schema
@@ -52,7 +56,7 @@ stateDiagram-v2
   "run_id": "run-20261128-101500-ab12",
   "created_at": "2026-11-28T10:15:00Z",
   "expires_at": "2026-12-05T10:15:00Z",
-  "approved_by": "yipeng",
+  "approved_by": "user",
   "confirmation_method": "typed-amount",
   "plan_path": ".api-guardrail/plans/nightly.json",
   "plan_sha256": "9f2c…",
@@ -165,6 +169,8 @@ must have received a go-ahead. That is what `SKILL.md` §4 Phase 4 and §6.2 enf
 
 - Defaults: `max_calls = expected × 1.1`, `max_usd = usd_high`.
 - Checked **before** each request is sent, using the catalog price for that URL.
+- The call that would cross a ceiling is blocked **and not counted**: the counters, the daily
+  ledger and the run log only contain calls that were actually allowed out.
 - Breach ⇒ `BudgetExceeded` raised, or `os._exit(4)` when `on_breach: "exit"`.
 - `breach.json` records the reason, the counters, and the per-endpoint tally.
 
