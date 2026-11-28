@@ -1,10 +1,12 @@
 // Daily API-call counter template for the api-call-guardrail skill.
 //
-// Import and call `recordApiCall("<provider>::<operation>")` immediately
-// before every outbound API attempt, including retries and failed attempts.
-// The dashboard sums the daily ledger; this module never reports per-run
-// totals. It writes only inside <project>/.api-guardrail/daily/ and does not
-// inspect request payloads or secrets.
+// Use this module only in the disposable instrumented copy, never in the
+// user's original source tree. Import and call
+// `recordApiCall("<provider>::<operation>")` immediately before every outbound
+// API attempt, including retries and failed attempts. The dashboard sums the
+// daily ledger; this module never reports per-run totals. It writes only inside
+// <project>/.api-guardrail/daily/ and does not inspect request payloads or
+// secrets.
 //
 // Usage:
 //   import { recordApiCall, totalCalls } from "./scripts/api_call_counter.mjs";

@@ -31,14 +31,16 @@ python scripts/dashboard_template.py --root . --port 8787
 The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the
 selected day's ledger, and keeps the EPAM dark/cyan liquid-glass presentation.
 Use `--no-open` when the coding agent will give the URL to the user instead of
-launching a browser. If no API type has a price, the cost card and price/cost
-columns are hidden; calls remain visible. Prices use the user's supplied unit
-(`CNY`, `USD`, etc.) without conversion.
+launching a browser. Price and cost fields are always visible; an unknown price is
+shown as `Unknown`, never as zero or omitted. Prices use the user's supplied unit
+(`CNY`, `USD`, etc.) without conversion. The dashboard rereads the registry on
+every refresh, so a price added later updates the cost without rerunning the program.
 
 ## Python counter
 
-Copy `api_call_counter.py` into the project, or add it to the project's path.
-Call the recorder in the one wrapper that actually sends the request:
+Copy `api_call_counter.py` into the **disposable instrumented copy**, never into the
+user's original source tree. Call the recorder in the one wrapper that actually sends the
+request:
 
 ```python
 from api_call_counter import record_api_call

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Daily API-call counter template for the api-call-guardrail skill.
 
-Call ``record_api_call("<provider>::<operation>")`` immediately before every
-outbound API attempt, including retries and failed attempts. The dashboard
-sums the resulting daily ledger and never reports per-run totals.
+Use this module only in the disposable instrumented copy, never in the user's
+original source tree. Call ``record_api_call("<provider>::<operation>")``
+immediately before every outbound API attempt, including retries and failed
+attempts. The dashboard sums the resulting daily ledger and never reports
+per-run totals.
 
 The module uses only the Python standard library and writes only inside
 ``<project>/.api-guardrail/daily/``. Never pass a request payload or a secret

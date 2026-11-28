@@ -38,8 +38,11 @@ license: MIT
 > 3. Save the approved answers in the project's `.api-guardrail/registry.json`.
 > 4. Before every execution: show estimated calls by API type and any known estimated cost;
 >    wait for an explicit "Run"; price is optional and a missing price never blocks a run.
-> 5. Start the local daily dashboard, count every outbound attempt (retries included) once,
->    and report daily cumulative totals by API type after the run.
+>    If a price arrives later, merge it into the registry and refresh the dashboard; do not
+>    rerun the program just to price it.
+> 5. Start the local daily dashboard, instrument a disposable copy (never the original
+>    program), count every outbound attempt (retries included) once, and report daily
+>    cumulative totals by API type after the run.
 > 6. Never store or print secret values; never invent a price; never present a per-run total.
 > 7. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >    project path, and daily totals, so the next task starts from the same discipline.
@@ -81,8 +84,8 @@ runtime requires an adapter.
    current day's ledger and the dashboard aggregates by day.
 5. **Never print, copy, or store a secret value.** Record key **names** and locations only.
 6. **Never invent a price, and never require one.** A price is optional; if it is missing,
-   show no cost and continue. Missing price must not block, delay, or cause a refusal to run.
-   Never show `$0` or "free" for an unknown price.
+   show `Unknown` in the price/cost fields and continue. Missing price must not block, delay,
+   or cause a refusal to run. Never show `$0` or "free" for an unknown price.
 7. **Treat an unclassified key as production.** A production key in a dev/test/retry path is
    a HIGH or CRITICAL risk.
 8. **Project writes stay inside `.api-guardrail/`.** Do not change project files, settings, or
@@ -97,6 +100,9 @@ runtime requires an adapter.
 10. **Prices come only from the user or their invoice.** No other source is used.
 11. **Never delete or edit the daily ledger to make a result look better.** Only the user may
     reset it.
+12. **Never instrument the original program.** Copy the working tree to a disposable location,
+    instrument only that copy, run the copy, and remove it afterward. The original source must
+    be byte-for-byte unchanged when the run finishes.
 
 ## 2. Phase 0 — Read the project record and long-term memory
 
@@ -483,18 +489,35 @@ the agent's long-term memory document. Never put a secret value in it.
 If a policy already exists, do not silently weaken it. If the user explicitly changes a rule,
 record the change and continue.
 
+### 5.1 Price supplied later
+
+A price can arrive after onboarding, during the run, or after the run has finished. Handle it
+without guessing and without rerunning the program:
+
+1. Merge the price into the matching `api_calls[].price` in `.api-guardrail/registry.json`;
+   preserve all other fields and previously approved entries.
+2. Do not rerun the program just to add a price. The actual calls already exist in the daily
+   ledger.
+3. Refresh the dashboard. It rereads the registry and daily ledger on every refresh and
+   recalculates unit price, per-type cost, and total cost from the actual counts.
+4. Report the daily call total and the now-known cost. Types still missing a price remain
+   `Unknown`; never invent a total for them.
+5. Write the price into the project registry, the durable project memory, and record the
+   price-supplied date in the long-term memory close-out note. Prices are not credentials; do
+   not put them in a secret field.
+
 ## 6. Phase 4 — Estimate before every execution
 
 Read the registry, rescan the current code for new or changed call types, and show the estimated
 call counts. **The approval gate is the call-count estimate; price is supplementary.** Never
-ask for a price, wait for a price, or refuse to run because a price is missing. If the user
-provided a price earlier, include the optional cost estimate; otherwise show `-` or omit the
-cost column. Then show a table like this:
+ask for a price, wait for a price, or refuse to run because a price is missing. Always show the
+price and cost fields. If the user provided a price earlier, include the optional cost estimate;
+otherwise show `Unknown`. Then show a table like this:
 
 | API type | Risk | Key environment | Estimated calls | Unit price | Estimated cost |
 |---|---|---|---:|---|---:|
 | `vendor::order_detail` | HIGH | production | 1,500 | `0.12 CNY / call` | `180.00 CNY` |
-| `llm::chat_completion` | LOW | test | 1 | _(unknown)_ | `-` |
+| `llm::chat_completion` | LOW | test | 1 | `Unknown` | `Unknown` |
 
 Rules:
 
@@ -502,8 +525,8 @@ Rules:
   the arithmetic or the range when it is not a single number.
 - If the bound is unknown, show a range or `unknown`; do not invent a number and do not run
   without a bound the user accepts.
-- Show cost only where a price exists. If any participating type has no price, show `-` and
-  "cost not tracked for: …"; this must not delay or block the confirmation.
+- Show cost only where a price exists. If any participating type has no price, show `Unknown`
+  and "cost not tracked for: …"; this must not delay or block the confirmation.
 - Mark production-key rows clearly.
 - State: **the estimate is for this execution; the dashboard totals are daily cumulative.**
 - State explicitly: **price is optional; the user can confirm on call counts alone.**
@@ -515,15 +538,41 @@ Then ask exactly one question:
 Proceed only on an explicit **Run**. If the scope changes after confirmation, repeat the
 table and the question.
 
-## 7. Phase 5 — Count actual calls
+## 7. Phase 5 — Count actual calls in a disposable copy
 
-Add **one central counter** to the project's core call logic. Call it once immediately before
-each outbound attempt, including retries and failed attempts. Do not add counters at every
-caller; instrument the shared wrapper.
+Never add the counter to the user's original source. First create a disposable working copy of
+the program, then instrument only that copy. This keeps the user's repository clean and makes
+the count reproducible.
 
-### 7.1 Ledger format
+### 7.1 Prepare the copy
 
-Append one JSON line per attempt to
+1. Create a temporary directory outside the project, for example under the OS temp directory.
+   Name it with the project name and a timestamp; do not reuse a previous copy.
+2. Copy the working tree, including uncommitted source and configuration, but exclude `.git`,
+   `.env` and other secret-bearing files, `node_modules`, `.venv`, `venv`, `dist`, `build`,
+   caches, logs, and other generated files. Preserve relative paths.
+3. Do not duplicate secrets. Use the original interpreter/environment and link dependency
+   directories read-only (`node_modules`, virtualenv) into the copy if the program needs them.
+   If the program loads a project `.env` by relative path, link that file read-only or supply
+   the same environment variables from the parent process; never copy its contents into a new
+   committed file.
+4. Before editing the copy, verify the original is clean: `git status`/`git diff` must show no
+   changes caused by you, or record source-file hashes for a non-git project.
+5. Add the counter to the **copy's** central wrapper only. Call it once immediately before each
+   outbound attempt, including retries and failed attempts. Do not add counters at every caller.
+6. Run the copy with `API_GUARDRAIL_ROOT` set to the **original project root**, so the ledger
+   stays in the original project's `.api-guardrail/daily/` directory.
+7. After the run, keep the dashboard running for the report, then remove the disposable copy
+   in a `finally`/cleanup step even when the run fails.
+8. Re-check the original: `git diff --name-only` (or the recorded hashes) must show that the
+   source did not change. If it did, stop and report the leaked edit; do not delete evidence.
+
+If the copy cannot run because the program uses absolute paths, private system state, or an
+irreproducible environment, stop and ask the user. Do not fall back to editing the original.
+
+### 7.2 Ledger format
+
+Append one JSON line per attempt from the **copy** to the original project ledger
 `.api-guardrail/daily/<local-date>.jsonl`:
 
 ```json
@@ -531,31 +580,32 @@ Append one JSON line per attempt to
 ```
 
 `n` is the number of attempts represented by the line; normally `1`. Use the exact API type
-from the registry. Do not write key values or request payloads.
+from the registry. Do not write key values or request payloads. Do not create per-run files.
 
-### 7.2 Python template
+### 7.3 Python template
 
-Use `scripts/api_call_counter.py`. Import `record_api_call` and call it immediately before the
-single shared outbound wrapper. The function takes the API type from the registry, appends one
-line to the current local day's ledger, and returns the ledger path. The module also exposes
-`read_day(day, root=...)` and `total_calls(day, root=...)` for reconciliation.
+Use `scripts/api_call_counter.py` in the copy. Import `record_api_call` and call it immediately
+before the single shared outbound wrapper. The function takes the API type from the registry,
+appends one line to the current local day's ledger, and returns the ledger path. The module also
+exposes `read_day(day, root=...)` and `total_calls(day, root=...)` for reconciliation.
 
-### 7.3 Node.js template
+### 7.4 Node.js template
 
-Use `scripts/api_call_counter.mjs`. Import `recordApiCall` and call it immediately before the
-outbound request. It exports `readDay` and `totalCalls` with the same ledger semantics.
+Use `scripts/api_call_counter.mjs` in the copy. Import `recordApiCall` and call it immediately
+before the outbound request. It exports `readDay` and `totalCalls` with the same ledger
+semantics.
 
-### 7.4 HTTP fallback
+### 7.5 HTTP fallback
 
-If the Python or TypeScript/JavaScript project cannot append to the local file (for example,
-a sandboxed runtime), the running dashboard accepts an HTTP record. The exact request and all
-runnable examples are in `scripts/README.md` and `scripts/`.
+If the copy cannot append to the local file (for example, a sandboxed runtime), the running
+dashboard accepts an HTTP record. The exact request and all runnable examples are in
+`scripts/README.md` and `scripts/`.
 
 The file is the primary method; the HTTP endpoint is available when the dashboard is running.
 Never count the dashboard request itself.
 
-If the project cannot be instrumented at all, stop and tell the user that actual counts are
-not available. Do not present estimates as actuals.
+If the project cannot be copied or instrumented safely, stop and tell the user that actual
+counts are not available. Do not present estimates as actuals.
 
 ## 8. Phase 6 — Start the dashboard, run, then report
 
@@ -575,10 +625,12 @@ After it finishes, read the dashboard state and report the **daily cumulative** 
 | `vendor::order_detail` | HIGH | 1,498 | `0.12 CNY / call` | `179.76 CNY` |
 
 State the date and make clear that these are **daily totals**, not totals for one run. If a
-price is missing, leave the cost blank/`-`; never show `$0`. The dashboard hides the cost card
-and price/cost columns when no type has a price, showing call counts only; a supplied price is
-displayed in the user's own unit (`CNY`, `USD`, etc.). Give the dashboard URL and say that it
-remains available for today's later executions.
+price is missing, show `Unknown` in the price/cost fields; never show `$0` and never hide the
+fields. The dashboard always shows call counts, unit price, and estimated cost, and keeps
+price/cost as `Unknown` until a price is added; a supplied price is displayed in the user's own
+unit (`CNY`, `USD`, etc.). The dashboard rereads the registry and daily ledger on refresh, so a
+price added after the run updates the cost without rerunning the program. Give the dashboard
+URL and say that it remains available for today's later executions.
 
 ### 8.1 Close-out: refresh the long-term memory document — mandatory
 
@@ -640,7 +692,7 @@ a secret value, credential, request payload, or response body in memory.
 |---|---|
 | Project is not Python/TypeScript/JavaScript | Stop; explain the current scope; do not run a partial scan or imply full coverage. |
 | A key cannot be classified | Treat it as production, show the row, ask again. |
-| Price is unknown | Leave it blank; count calls only; never show zero cost; never block the run for it. |
+| Price is unknown | Show `Unknown`; count calls only; never show zero cost; never block the run for it. |
 | API type or core logic not found | Stop, name what is missing, ask the user. |
 | Counter cannot write | Stop and report; do not claim the counts are complete. |
 | Dashboard cannot start | Say so plainly; do not claim the user saw a panel. |
@@ -659,9 +711,12 @@ a secret value, credential, request payload, or response body in memory.
 - [ ] Optional prices stored with the user's unit, or left blank.
 - [ ] `.api-guardrail/registry.json` contains the policy and is read at the start of later tasks.
 - [ ] The pre-run estimate table showed call counts and the user explicitly said **Run**.
-- [ ] Missing prices were not treated as a blocker.
+- [ ] Missing prices were shown as `Unknown` and were not treated as a blocker.
+- [ ] The counter was added only to a disposable copy; the original source is unchanged.
+- [ ] The disposable copy was removed after the run.
 - [ ] The central counter records every outbound attempt in the daily ledger.
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
+- [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
 - [ ] The long-term memory block was refreshed after the run with the date, project path, and daily total.
 - [ ] No secret value, fabricated price, per-run log, or hidden bypass exists.
 

@@ -78,23 +78,27 @@ python skills/api-call-guardrail/scripts/dashboard_template.py --root .
 
 It binds to `127.0.0.1:8787`, reads the project record and the selected day's ledger, and
 displays daily totals by API type. It uses only the Python standard library and sends nothing
-off the machine. If no API type has a price, the cost card and price/cost columns are hidden;
-calls remain visible. A supplied price is shown in the user's own unit (`CNY`, `USD`, etc.).
-The EPAM dark/cyan liquid-glass template can be adapted for a project, but the daily
-aggregation, local-only binding, and registry fields should remain.
+off the machine. Price and cost fields are always visible: an unknown price is shown as
+`Unknown`, never as zero or omitted. A supplied price is shown in the user's own unit (`CNY`,
+`USD`, etc.). The dashboard rereads the registry and daily ledger on every refresh, so a later
+price update is reflected without rerunning the program. The EPAM dark/cyan liquid-glass
+template can be adapted for a project, but the daily aggregation, local-only binding, and
+registry fields should remain.
 
 ## Core guarantees
 
 - No run without an explicit confirmation.
 - Confirmation is based on estimated call counts; a missing price never blocks a run.
+- Price and cost are always visible; a missing price is shown as `Unknown`, never omitted or
+  treated as zero.
 - The standing procedure is written to the agent's long-term memory before discovery and
   refreshed after the run.
 - Production keys are called out; unknown key environment is treated as production.
-- Unknown prices never become `$0` or "free".
 - Every outbound attempt is counted once; retries count.
 - Actual reporting is daily, never per-run.
+- The original source is never instrumented: a disposable copy is created, run, and removed.
 - Project writes stay inside `.api-guardrail/`; the only outside write is the agent's memory
-  document.
+  document, plus the temporary copy that is removed after the run.
 - No external price lookup, no remote scripts, no telemetry.
 
 See [SECURITY.md](SECURITY.md) for the side-effect boundary.
