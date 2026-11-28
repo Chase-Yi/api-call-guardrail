@@ -27,11 +27,19 @@ behaviour.
 `guardrail.py` starts the panel through `ensure_dashboard()`:
 
 1. read `<logs_dir>/dashboard.json` → `{pid, port, url, run_id, started_at}`;
-2. if `GET /api/state` on that port answers, **reuse it** and just open the browser;
-3. otherwise spawn a detached child (`--port <free> --no-open`), which on Windows also breaks
-   away from the parent's job object so it is not killed when the command's process tree is
-   torn down, then poll `/api/state` until it answers, record it in `dashboard.json`, and open
-   the browser.
+2. if `GET /api/state` on that port answers **and reports the same `root`**, reuse it and just
+   open the browser;
+3. otherwise spawn a windowless child (base interpreter's `pythonw`, `--no-open`, detached and
+   on Windows breaking away from the parent's job object) — the child picks its own port and
+   writes `dashboard.json` itself, so the CLI never guesses;
+4. poll that file until the panel answers for this root, then open the browser.
+
+The panel exits on its own:
+
+- `POST /api/bye` (sent by `navigator.sendBeacon` when the page unloads) sets a 4-second grace
+  deadline; any later request cancels it, so a reload keeps the panel alive;
+- `--idle-timeout` (default 600 s) stops it when nothing has asked for state in that window;
+- on the way out it deletes `dashboard.json`, so a stale pointer never survives.
 
 Opt-outs: `--no-open` (panel keeps running, no browser), `GUARDRAIL_NO_DASHBOARD=1` and
 `run --no-dashboard` (no panel at all).

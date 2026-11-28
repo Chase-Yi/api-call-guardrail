@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
 import threading
@@ -40,6 +41,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guardrail as G  # type: ignore  # noqa: E402
 
 DEFAULT_PORT = 8787
+IDLE_TIMEOUT = 600.0   # seconds without a request before the panel stops itself (0 = never)
+BYE_GRACE = 4.0        # seconds to wait after the page says it is closing
 
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -49,65 +52,89 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <title>API cost guardrail</title>
 <style>
   :root{
-    --bg:#0d1117; --bg2:#131a23; --panel:#161d27; --line:#243040; --line2:#2e3d50;
-    --fg:#e6edf3; --fg2:#9aa7b8; --fg3:#6b7a8d;
-    --accent:#4aa8ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149;
+    --bg:#0a0a0b; --bg2:#141011; --panel:#231f20; --panel2:#1a1617;
+    --line:rgba(0,246,255,.13); --line2:rgba(0,246,255,.28);
+    --fg:#f2fafb; --fg2:#a0a0a0; --fg3:#6f7175;
+    --accent:#00f6ff; --accent2:#00fff0; --accent3:#76cdd8;
+    --ok:#00f6ff; --warn:#ffb020; --bad:#ff4d6d;
+    --glow:0 0 22px rgba(0,246,255,.35);
     --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:radial-gradient(1200px 600px at 15% -10%,#16243a 0%,var(--bg) 55%);
+  body{margin:0;background:
+         radial-gradient(980px 460px at 10% -12%, rgba(0,246,255,.13), transparent 62%),
+         radial-gradient(760px 420px at 92% -6%, rgba(0,255,240,.08), transparent 64%),
+         linear-gradient(180deg,#0c0b0c 0%,var(--bg) 60%);
        color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-       min-height:100vh;padding:22px 26px 60px}
-  h1{font-size:19px;margin:0;letter-spacing:.2px}
+       min-height:100vh;padding:22px 26px 60px;position:relative;overflow-x:hidden}
+  body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+       background-image:linear-gradient(rgba(0,246,255,.045) 1px,transparent 1px),
+                        linear-gradient(90deg,rgba(0,246,255,.045) 1px,transparent 1px);
+       background-size:46px 46px;
+       -webkit-mask-image:radial-gradient(1100px 560px at 50% -4%,#000 0%,transparent 76%);
+       mask-image:radial-gradient(1100px 560px at 50% -4%,#000 0%,transparent 76%)}
+  body>*{position:relative;z-index:1}
+  h1{font-size:19px;margin:0;letter-spacing:.3px;font-weight:650}
   .sub{color:var(--fg2);font-size:12.5px;margin-top:3px}
   header{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;
          border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px;flex-wrap:wrap}
   .brand{display:flex;gap:12px;align-items:center}
-  .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px rgba(63,185,80,.15)}
+  .brandmark{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;flex:none;
+         background:linear-gradient(140deg,var(--accent2),var(--accent) 55%,#0e6d72);
+         box-shadow:0 0 18px rgba(0,246,255,.45);color:#04211f;font-weight:800;font-size:13px;
+         font-family:var(--mono)}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--accent2);
+       box-shadow:0 0 0 4px rgba(0,246,255,.14), 0 0 14px rgba(0,246,255,.6)}
   .dot.live{animation:pulse 2s infinite}
-  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  @keyframes pulse{0%,100%{opacity:1;box-shadow:0 0 0 4px rgba(0,246,255,.14),0 0 14px rgba(0,246,255,.6)}
+                   50%{opacity:.45;box-shadow:0 0 0 7px rgba(0,246,255,.06),0 0 6px rgba(0,246,255,.25)}}
   select,button{background:var(--panel);color:var(--fg);border:1px solid var(--line2);
         border-radius:8px;padding:7px 11px;font-size:13px;font-family:inherit;cursor:pointer;
         max-width:100%}
-  select:hover,button:hover{border-color:var(--accent)}
+  select:hover,button:hover{border-color:var(--accent);box-shadow:0 0 14px rgba(0,246,255,.22)}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:20px}
-  .card{background:linear-gradient(180deg,var(--panel),var(--bg2));border:1px solid var(--line);
-        border-radius:12px;padding:15px 17px}
-  .card .k{color:var(--fg3);font-size:11px;text-transform:uppercase;letter-spacing:.9px;font-weight:600}
-  .card .v{font:600 26px/1.2 var(--mono);margin-top:7px;font-variant-numeric:tabular-nums}
+  .card{background:linear-gradient(180deg,rgba(35,31,32,.95),rgba(20,16,17,.92));
+        border:1px solid var(--line);border-radius:12px;padding:15px 17px;
+        box-shadow:inset 0 1px 0 rgba(0,246,255,.09), 0 10px 30px rgba(0,0,0,.35)}
+  .card .k{color:var(--accent3);font-size:11px;text-transform:uppercase;letter-spacing:.9px;font-weight:600}
+  .card .v{font:600 26px/1.2 var(--mono);margin-top:7px;font-variant-numeric:tabular-nums;
+        color:#fff;text-shadow:var(--glow)}
   .card .m{color:var(--fg2);font-size:11.5px;margin-top:5px}
-  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:17px 19px;
-         margin-bottom:18px;min-width:0}
+  .panel{background:rgba(35,31,32,.72);border:1px solid var(--line);border-radius:12px;padding:17px 19px;
+         margin-bottom:18px;min-width:0;box-shadow:inset 0 1px 0 rgba(0,246,255,.06)}
   .tablewrap{overflow-x:auto;min-width:0}
-  .panel h2{font-size:13px;margin:0 0 14px;color:var(--fg2);text-transform:uppercase;letter-spacing:.9px;font-weight:600}
+  .panel h2{font-size:13px;margin:0 0 14px;color:var(--accent3);text-transform:uppercase;letter-spacing:.9px;font-weight:600}
   table{width:100%;border-collapse:collapse;font-size:13px}
-  th{text-align:right;color:var(--fg3);font-weight:600;font-size:11px;text-transform:uppercase;
+  th{text-align:right;color:var(--fg2);font-weight:600;font-size:11px;text-transform:uppercase;
      letter-spacing:.7px;padding:7px 9px;border-bottom:1px solid var(--line2);white-space:nowrap}
   th:first-child,td:first-child{text-align:left}
-  td{padding:8px 9px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;text-align:right}
-  td:first-child{text-align:left;font-family:var(--mono);font-size:12.5px}
+  td{padding:8px 9px;border-bottom:1px solid rgba(0,246,255,.08);font-variant-numeric:tabular-nums;text-align:right}
+  td:first-child{text-align:left;font-family:var(--mono);font-size:12.5px;color:#dff9fb}
   tr:last-child td{border-bottom:none}
-  tr:hover td{background:rgba(74,168,255,.045)}
-  .bar{position:relative;height:5px;border-radius:3px;background:var(--line);min-width:60px}
-  .bar>i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:linear-gradient(90deg,#2f81f7,#4aa8ff)}
+  tr:hover td{background:rgba(0,246,255,.055)}
+  .bar{position:relative;height:5px;border-radius:3px;background:rgba(0,246,255,.1);min-width:44px}
+  .bar>i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;
+         background:linear-gradient(90deg,var(--accent2),var(--accent));box-shadow:0 0 12px rgba(0,246,255,.45)}
   .pill{display:inline-block;padding:1px 7px;border-radius:20px;font-size:11px;font-weight:600}
-  .pill.ok{background:rgba(63,185,80,.15);color:var(--ok)}
-  .pill.warn{background:rgba(210,153,34,.15);color:var(--warn)}
-  .pill.bad{background:rgba(248,81,73,.15);color:var(--bad)}
-  .gauge{height:9px;border-radius:5px;background:var(--line);overflow:hidden;margin-top:11px;position:relative}
-  .gauge>i{display:block;height:100%;border-radius:5px;background:linear-gradient(90deg,#2f81f7,#4aa8ff);transition:width .5s}
-  .gauge.over>i{background:linear-gradient(90deg,#f85149,#ff7b72)}
+  .pill.ok{background:rgba(0,246,255,.12);color:var(--accent);border:1px solid rgba(0,246,255,.3)}
+  .pill.warn{background:rgba(255,176,32,.14);color:var(--warn)}
+  .pill.bad{background:rgba(255,77,109,.14);color:var(--bad)}
+  .gauge{height:9px;border-radius:5px;background:rgba(0,246,255,.1);overflow:hidden;margin-top:11px;position:relative}
+  .gauge>i{display:block;height:100%;border-radius:5px;
+           background:linear-gradient(90deg,var(--accent2),var(--accent));
+           box-shadow:0 0 16px rgba(0,246,255,.45);transition:width .5s}
+  .gauge.over>i{background:linear-gradient(90deg,#ff4d6d,#ff8fa3);box-shadow:0 0 16px rgba(255,77,109,.5)}
   .spark{display:flex;align-items:flex-end;gap:2px;height:74px;margin-top:8px}
-  .spark>i{flex:1;background:linear-gradient(180deg,#4aa8ff,#1f6feb);border-radius:2px 2px 0 0;min-height:1px;
-           position:relative;opacity:.85}
-  .spark>i:hover{opacity:1}
+  .spark>i{flex:1;background:linear-gradient(180deg,var(--accent),rgba(0,255,240,.25));
+           border-radius:2px 2px 0 0;min-height:1px;position:relative;opacity:.9}
+  .spark>i:hover{opacity:1;box-shadow:0 0 10px rgba(0,246,255,.6)}
   .two{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:18px;min-width:0}
   @media(max-width:980px){.two{grid-template-columns:minmax(0,1fr)}}
   .empty{color:var(--fg3);text-align:center;padding:34px 10px;font-size:13px}
   .banner{border-radius:10px;padding:13px 16px;margin-bottom:18px;font-size:13px;
           display:flex;gap:12px;align-items:flex-start;border:1px solid}
-  .banner.bad{background:rgba(248,81,73,.09);border-color:rgba(248,81,73,.35);color:#ffb4ae}
-  .banner.bad b{color:#ff7b72}
+  .banner.bad{background:rgba(255,77,109,.09);border-color:rgba(255,77,109,.38);color:#ffc2cd}
+  .banner.bad b{color:var(--bad)}
   .mono{font-family:var(--mono)}
   footer{color:var(--fg3);font-size:11.5px;margin-top:26px;border-top:1px solid var(--line);padding-top:14px}
   a{color:var(--accent)}
@@ -123,6 +150,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="brand">
+    <span class="brandmark">AC</span>
     <span class="dot live" id="liveness"></span>
     <div>
       <h1>API cost guardrail <span class="pill ok" id="mode">listening</span></h1>
@@ -165,7 +193,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <table>
       <thead><tr>
         <th>endpoint</th><th>calls today</th><th>cap</th><th>left</th>
-        <th>spent today</th><th>cap $</th><th>left $</th><th>usage</th>
+        <th>spent</th><th>cap $</th><th>left $</th><th>usage</th>
       </tr></thead>
       <tbody id="dailyRows">
         <tr><td colspan="8" class="empty">no daily caps configured</td></tr>
@@ -176,7 +204,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <footer>
   Local only &middot; reads recost NDJSON + <span class="mono">logs/paid_api_runs</span> &middot;
-  prices from recost registry and <span class="mono">.api-guardrail/pricing.json</span>
+  prices from recost registry and <span class="mono">.api-guardrail/pricing.json</span> &middot;
+  this panel closes itself when you close the tab
 </footer>
 
 <script>
@@ -187,6 +216,9 @@ let timer = null;
 const money = n => (n === null || n === undefined) ? "?" :
   (n < 0.01 && n > 0 ? "$" + n.toFixed(6) : "$" + n.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}));
 const num = n => (n === null || n === undefined) ? "?" : Number(n).toLocaleString();
+
+// Closing or leaving the tab tells the server to stop, so no stray process is left behind.
+addEventListener("pagehide", () => { try { navigator.sendBeacon("/api/bye"); } catch (e) {} });
 
 async function loadRuns(){
   try{
@@ -315,9 +347,9 @@ async function poll(){
         <td>${money(r.usd)}</td>
         <td>${r.max_usd ? money(r.max_usd) : "-"}</td>
         <td>${r.remaining_usd === null ? "-" : money(r.remaining_usd)}</td>
-        <td>${cap ? `<div style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
-            <div class="bar" style="flex:1;min-width:50px"><i style="width:${Math.max(2,pct)}%"></i></div>
-            <span class="${cls}" style="width:42px">${pct.toFixed(0)}%</span></div>` : "-"}</td>
+        <td>${cap ? `<div style="display:flex;align-items:center;gap:6px;justify-content:flex-end">
+            <div class="bar" style="flex:1;min-width:40px"><i style="width:${Math.max(2,pct)}%"></i></div>
+            <span class="${cls}" style="min-width:34px;text-align:center">${pct.toFixed(0)}%</span></div>` : "-"}</td>
       </tr>`;
     }).join("") : `<tr><td colspan="8" class="empty">no calls recorded today</td></tr>`;
   }
@@ -364,7 +396,11 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
         catalog = None
 
     windows = list(G.iter_windows(local_dir, project_id))
-    actual = G.aggregate(windows, run_id, catalog=catalog)
+    try:
+        actual = G.aggregate(windows, run_id, catalog=catalog)
+    except Exception as exc:  # a corrupt pricing file must not blank the whole panel
+        actual = {"calls": 0, "errors": 0, "usd": 0.0, "started_at": None,
+                  "ended_at": None, "by_endpoint": [], "timeline": [], "error": str(exc)}
 
     run_dir = paths.run_dir(run_id) if run_id else None
     approval = G.read_json(run_dir / "approval.json", {}) or {} if run_dir else {}
@@ -441,6 +477,7 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
 
     return {
         "generated_at": G.now_iso(),
+        "root": str(paths.root),
         "project_id": config.get("project_id"),
         "run_id": run_id,
         "pricing_mode": (actual_doc.get("pricing_mode")
@@ -512,6 +549,16 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
 
+            if parsed.path == "/api/bye":
+                # The page is closing. Stop unless something talks to us again during the
+                # grace window (a reload, for instance, cancels this).
+                setattr(self.server, "grace_until", time.time() + BYE_GRACE)
+                self._send(200, b'{"ok":true}', "application/json")
+                return
+
+            setattr(self.server, "last_seen", time.time())
+            setattr(self.server, "grace_until", None)
+
             if parsed.path in ("/", "/index.html"):
                 cfg = json.dumps({"run_id": default_run or ""})
                 html = INDEX_HTML.replace("__CFG__", cfg)
@@ -523,7 +570,9 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
                 try:
                     payload = _state_payload(paths, run_id)
                 except Exception as exc:  # never let the UI die on a bad artifact
-                    payload = {"error": str(exc), "generated_at": G.now_iso()}
+                    # `root` must survive the error path: the CLI identifies a panel by it.
+                    payload = {"error": str(exc), "root": str(paths.root),
+                               "generated_at": G.now_iso()}
                 self._send(200, json.dumps(payload, default=str).encode("utf-8"),
                            "application/json; charset=utf-8")
                 return
@@ -535,18 +584,86 @@ def make_handler(paths: G.Paths, default_run: Optional[str]):
 
             self._send(404, b'{"error":"not found"}', "application/json")
 
+        def do_POST(self) -> None:  # noqa: N802
+            # navigator.sendBeacon() always posts; treat it exactly like the GET form.
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/bye":
+                setattr(self.server, "grace_until", time.time() + BYE_GRACE)
+                self._send(200, b'{"ok":true}', "application/json")
+                return
+            self._send(404, b'{"error":"not found"}', "application/json")
+
     return Handler
 
 
+def _state_path(paths: G.Paths) -> Path:
+    return paths.runs_root() / G.DASHBOARD_STATE
+
+
+def _write_state(paths: G.Paths, port: int, url: str, run_id: Optional[str]) -> None:
+    try:
+        G.write_json(_state_path(paths), {"pid": os.getpid(), "port": port, "url": url,
+                                         "run_id": run_id, "started_at": G.now_iso()})
+    except OSError:
+        pass
+
+
+def _clear_state(paths: G.Paths, port: int) -> None:
+    state = G.read_json(_state_path(paths), {}) or {}
+    if int(state.get("port") or 0) == int(port or 0):
+        try:
+            _state_path(paths).unlink()
+        except OSError:
+            pass
+
+
+def _panel_serves_root(port: int, root: Path) -> bool:
+    """True if the dashboard on that port is serving this very project."""
+    if not port:
+        return False
+    try:
+        import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{port}/api/state", timeout=0.8) as resp:
+            if resp.status != 200:
+                return False
+            payload = json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception:
+        return False
+    try:
+        return Path(str(payload.get("root") or "")).resolve() == Path(root).resolve()
+    except OSError:
+        return False
+
+
+def _already_running(paths: G.Paths) -> Optional[int]:
+    state = G.read_json(_state_path(paths), {}) or {}
+    port = int(state.get("port") or 0)
+    return port if _panel_serves_root(port, paths.root) else None
+
+
 def serve(paths: G.Paths, run_id: Optional[str] = None, port: Optional[int] = None,
-          open_browser: bool = True, block: bool = True) -> Optional[ThreadingHTTPServer]:
+          open_browser: bool = True, block: bool = True,
+          idle_timeout: float = IDLE_TIMEOUT) -> Optional[ThreadingHTTPServer]:
     """Start the dashboard. With ``block=False`` returns the server immediately."""
+    existing = _already_running(paths)
+    if not existing:
+        # Give a sibling that is still starting a moment to claim the project.
+        for _ in range(10):
+            existing = _already_running(paths)
+            if existing:
+                break
+            time.sleep(0.15)
+    if existing:
+        # Single instance per project: a second launch is a duplicate, not a second panel.
+        print(f"[guardrail] dashboard already running on http://127.0.0.1:{existing}/")
+        return None
     chosen = _free_port(port or DEFAULT_PORT)
     server = ThreadingHTTPServer(("127.0.0.1", chosen), make_handler(paths, run_id))
+    setattr(server, "last_seen", time.time())
+    setattr(server, "grace_until", None)
     url = f"http://127.0.0.1:{chosen}/" + (f"?run={run_id}" if run_id else "")
-
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    _write_state(paths, chosen, url, run_id)
 
     print()
     print(f"[guardrail] dashboard  ->  {url}")
@@ -562,18 +679,34 @@ def serve(paths: G.Paths, run_id: Optional[str] = None, port: Optional[int] = No
         except Exception:
             pass
 
-    if block:
-        try:
-            while True:
-                time.sleep(0.5)
-        except KeyboardInterrupt:
-            print("\n[guardrail] dashboard stopped")
-        finally:
-            server.shutdown()
-            server.server_close()
-        return None
+    def _watch() -> None:
+        """Stop when the page said goodbye, or when nobody has looked at us for a while."""
+        while True:
+            time.sleep(0.5)
+            now = time.time()
+            grace = getattr(server, "grace_until", None)
+            if grace and now >= grace:
+                break
+            if idle_timeout and now - getattr(server, "last_seen", now) > idle_timeout:
+                break
+        # Called from this thread, never from the one inside serve_forever().
+        server.shutdown()
 
-    return server
+    if not block:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=_watch, daemon=True).start()
+        return server
+
+    # Blocking mode: serve_forever owns the main thread, the watcher stops it from outside.
+    threading.Thread(target=_watch, daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[guardrail] dashboard stopped")
+    finally:
+        server.server_close()
+        _clear_state(paths, chosen)
+    return None
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -583,11 +716,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--run-id")
     parser.add_argument("--port", type=int)
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--idle-timeout", type=float, default=IDLE_TIMEOUT,
+                        help="stop after this many seconds without a request (0 = never)")
     args = parser.parse_args(argv)
 
     paths = G.Paths(Path(args.root) if args.root else None)
     serve(paths, run_id=args.run_id, port=args.port,
-          open_browser=not args.no_open, block=True)
+          open_browser=not args.no_open, block=True, idle_timeout=args.idle_timeout)
     return 0
 
 

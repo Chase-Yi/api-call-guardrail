@@ -11,7 +11,7 @@ description: >
   interception, then enforces a mandatory human confirmation gate, a runtime circuit
   breaker, and a local dashboard that opens after every run.
 license: MIT
-version: 1.5.0
+version: 1.6.0
 ---
 
 # API Cost Guardrail
@@ -1098,9 +1098,15 @@ cost starts it (or reuses the running one) and opens it in the user's browser.**
 | `log` / `status` | opens, focused on the most recent run |
 
 - **One panel per project.** The process is recorded in `<logs_dir>/dashboard.json` and
-  reused, so a second command does not open a second tab.
+  reused, so a second command does not open a second tab. A panel is only reused when it
+  answers **and** reports the same project root.
+- **It runs windowless.** The panel is started with a GUI-subsystem interpreter and detached
+  flags, so the user never sees a console window flash.
 - **It outlives the command that started it** (detached, and on Windows detached from the
   parent's process tree too), so the user can keep watching while the next step runs.
+- **It closes itself.** When the tab is closed the page signals goodbye and the panel stops a
+  few seconds later; with no browser at all it stops after 10 minutes without a request. The
+  state pointer is removed with it, so the next command simply starts a fresh panel.
 - `--no-open` keeps the panel running but does not touch the browser — for headless
   sessions. `GUARDRAIL_NO_DASHBOARD=1` or `run --no-dashboard` skips it entirely: CI only.
 - If the panel is not running and cannot be started, say so and quote the numbers in text;

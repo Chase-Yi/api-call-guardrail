@@ -28,7 +28,6 @@ Companion UI:      scripts/guardrail_dashboard.py (local monitoring dashboard)
 from __future__ import annotations
 
 import argparse
-import getpass
 import hashlib
 import json
 import os
@@ -36,7 +35,6 @@ import platform
 import re
 import secrets
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -46,14 +44,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
 DEFAULT_RUNS_DIR = "logs/paid_api_runs"
 ASSET_PRICES = "recost_builtin_prices.json"
 RUN_LOG_NAME = "api_call_log.jsonl"
-DASHBOARD_PORT = 8787
 DASHBOARD_STATE = "dashboard.json"
 MODE_COST = "cost"
 MODE_COUNT_ONLY = "count-only"
@@ -88,27 +85,26 @@ def self_hint(fix: str, width: int = 74) -> str:
 _DASHBOARD_OPENED: set = set()
 
 
-def _dashboard_answers(port: int) -> bool:
-    """True if a guardrail dashboard is serving on that port right now."""
+def _dashboard_answers(port: int, root: Optional[Path] = None) -> bool:
+    """True if a guardrail dashboard for *this* project is serving on that port."""
     if not port:
         return False
+    payload: Any = {}
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=0.8) as resp:
-            return resp.status == 200
+        # Never route 127.0.0.1 through an http_proxy that may be set in the environment.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{port}/api/state", timeout=0.8) as resp:
+            if resp.status != 200:
+                return False
+            payload = json.loads(resp.read().decode("utf-8") or "{}")
     except Exception:
         return False
-
-
-def _free_dashboard_port(preferred: int) -> int:
-    for candidate in range(preferred, preferred + 40):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                sock.bind(("127.0.0.1", candidate))
-                return candidate
-            except OSError:
-                continue
-    return preferred
+    if root is None:
+        return True
+    try:
+        return Path(str(payload.get("root") or "")).resolve() == Path(root).resolve()
+    except OSError:
+        return False
 
 
 def _show_dashboard(url: str, open_browser: bool) -> None:
@@ -130,6 +126,23 @@ def _latest_run_id(paths: Paths) -> Optional[str]:
     return names[-1] if names else None
 
 
+def _dashboard_exe() -> str:
+    """The windowless interpreter to run the panel with.
+
+    A venv's pythonw.exe is a launcher that re-executes the base interpreter (the state
+    file's pid would then belong to a grandchild). Prefer the base interpreter's pythonw
+    so the process we start is the process that serves.
+    """
+    exe = sys.executable
+    if os.name != "nt":
+        return exe
+    base = getattr(sys, "_base_executable", "") or exe
+    for candidate in (Path(base).with_name("pythonw.exe"), Path(exe).with_name("pythonw.exe")):
+        if candidate.exists():
+            return str(candidate)
+    return exe
+
+
 def ensure_dashboard(paths: Paths, run_id: Optional[str] = None, port: Optional[int] = None,
                      open_browser: bool = True) -> Optional[str]:
     """Make sure the local panel is running, then show it to the user.
@@ -145,23 +158,31 @@ def ensure_dashboard(paths: Paths, run_id: Optional[str] = None, port: Optional[
     run_id = run_id or _latest_run_id(paths)
     state = read_json(state_path, {}) or {}
     existing = int(state.get("port") or 0)
-    if _dashboard_answers(existing):
-        url = f"http://127.0.0.1:{existing}/" + (f"?run={run_id}" if run_id else "")
+    if _dashboard_answers(existing, paths.root):
+        url = str(state.get("url") or f"http://127.0.0.1:{existing}/")
+        if run_id:
+            url = url.split("?")[0] + f"?run={run_id}"
         _show_dashboard(url, open_browser)
         return url
+    try:
+        state_path.unlink()  # stale pointer to a panel that is no longer running
+    except OSError:
+        pass
 
-    chosen = _free_dashboard_port(port or DASHBOARD_PORT)
     script = Path(__file__).resolve().parent / "guardrail_dashboard.py"
-    cmd = [sys.executable, str(script), "--root", str(paths.root),
-           "--port", str(chosen), "--no-open"]
+    exe = _dashboard_exe()
+    cmd = [exe, str(script), "--root", str(paths.root), "--no-open"]
     if run_id:
         cmd += ["--run-id", run_id]
+    if port:
+        cmd += ["--port", str(port)]
     # The panel must not die with the command that started it. On Windows that means
     # escaping the parent's job object as well as detaching from its console; some shells
     # and agent terminals kill their whole process tree when a command ends.
     if os.name == "nt":
         attempts: List[Optional[int]] = [0x00000008 | 0x00000200 | 0x01000000,  # + BREAKAWAY_FROM_JOB
-                                         0x00000008 | 0x00000200]                # DETACHED | NEW_GROUP
+                                         0x00000008 | 0x00000200,               # DETACHED | NEW_GROUP
+                                         0x08000000]                            # CREATE_NO_WINDOW
     else:
         attempts = [None]
     proc = None
@@ -178,16 +199,27 @@ def ensure_dashboard(paths: Paths, run_id: Optional[str] = None, port: Optional[
         except OSError:
             continue
     if proc is None:  # pragma: no cover - depends on the host
-        warn("could not start the dashboard process")
+        warn("could not start the dashboard process; the numbers above are the record")
         return None
 
-    url = f"http://127.0.0.1:{chosen}/" + (f"?run={run_id}" if run_id else "")
-    for _ in range(40):
-        if _dashboard_answers(chosen):
+    # The panel writes its own state file (it is the only one that knows the real port),
+    # so wait for an entry that answers for this project -- ours, or a sibling that won a
+    # startup race. The loser exits by itself thanks to the single-instance guard.
+    deadline = time.time() + 10
+    url = ""
+    while time.time() < deadline:
+        state = read_json(state_path, {}) or {}
+        candidate = int(state.get("port") or 0)
+        if candidate and _dashboard_answers(candidate, paths.root):
+            url = str(state.get("url") or f"http://127.0.0.1:{candidate}/")
             break
-        time.sleep(0.15)
-    write_json(state_path, {"pid": proc.pid, "port": chosen, "url": url,
-                            "run_id": run_id, "started_at": now_iso()})
+        if proc.poll() is not None and not candidate:
+            break
+        time.sleep(0.2)
+    if not url:
+        warn("the dashboard did not start; the numbers above are the record")
+        return None
+
     _show_dashboard(url, open_browser)
     return url
 
@@ -292,14 +324,23 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def read_json(path: Path, default: Any = None) -> Any:
+def read_json(path: Path, default: Any = None, strict: bool = False) -> Any:
+    """Read JSON, tolerating a corrupt artifact unless the caller demands otherwise.
+
+    A malformed file must not take down a long-running reader (the dashboard answers HTTP
+    requests), so the default is warn-and-use-default; plan loading passes ``strict=True``
+    because a broken plan is a user error worth stopping for.
+    """
     try:
         with path.open("r", encoding="utf-8") as fh:
             return json.load(fh)
     except FileNotFoundError:
         return default
     except json.JSONDecodeError as exc:
-        die(f"invalid JSON in {path}: {exc}", EXIT_USAGE)
+        if strict:
+            die(f"invalid JSON in {path}: {exc}", EXIT_USAGE)
+        warn(f"ignoring invalid JSON in {path}: {exc}")
+        return default
 
 
 def write_json(path: Path, obj: Any) -> None:
@@ -2038,7 +2079,7 @@ def _print_daily_warnings(warnings: List[str]) -> None:
 
 
 def _load_plan(path: Path) -> Dict[str, Any]:
-    plan = read_json(path)
+    plan = read_json(path, strict=True)
     if not plan:
         die(f"plan not found: {path}", EXIT_USAGE)
     if not plan.get("endpoints"):
