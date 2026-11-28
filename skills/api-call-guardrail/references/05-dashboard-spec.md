@@ -198,7 +198,7 @@ yet" rather than erroring.
 - **Currency** — the dashboard prints `$`. For another currency, format from
   `pricing.json.currency` and pre-convert prices in that file; do not convert at display
   time, or the number stops matching the approval.
-- **Persistent history** — the NDJSON files are the history. To keep more than one
+- **Long-term history** — the NDJSON files are the history. To keep more than one
   project, point `RECOST_LOCAL_DIR` at a shared directory and use distinct `project_id`s.
 - **Alerting** — read `breach.json` from your CI/agent loop; do not add network calls to
   the dashboard.

@@ -2,14 +2,6 @@
 
 <a href="https://skills.sh/Chase-Yi/api-cost-guardrail/api-cost-guardrail"><img alt="skills.sh" src="https://img.shields.io/badge/skills.sh-api--cost--guardrail-3c1f76"></a>
 
-<!--
-Why a shields badge and not the official one: https://skills.sh/b/chase-yi/api-cost-guardrail
-renders "resource not found" until the skill has at least one recorded install. Once the
-install count registers, swap the line above for:
-
-<a href="https://skills.sh/chase-yi/api-cost-guardrail/api-cost-guardrail"><img alt="skills.sh" src="https://skills.sh/b/chase-yi/api-cost-guardrail" height="28"></a>
--->
-
 **A skill that teaches a coding agent to prove what a program will cost before it runs — and what it actually cost afterwards.**
 
 Built on **three discovery methods that check each other** — a per-line regex scan, a syntax-tree scan for **both** stacks (Python's `ast`, and a structural parser for TypeScript/JavaScript), and the coding agent's own reading of your code — plus the [`recost`](https://pypi.org/project/recost/) and `@recost-dev/node` SDKs for runtime evidence, wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
@@ -48,7 +40,7 @@ flowchart LR
     S["you ask for a run,<br/>or for another run"] --> G{"does that path<br/>reach a paid API?"}
     G -- no --> X["run it, nothing is billed"]
     G -- yes --> A["find the calls, three ways<br/>regex + syntax tree + reading the code"]
-    A --> B["price one call<br/>your number, or the vendor page"]
+    A --> B["price one call<br/>your number or invoice"]
     B --> C["estimate<br/>calls x price"]
     C --> D["show you the numbers<br/>you say go"]
     D --> E["run with limits<br/>ceiling + daily allowance"]
@@ -116,7 +108,7 @@ The skill is written for the agent. You answer two questions and then read the r
 | Puts the program under the runtime, then verifies the brakes are actually wired | — |
 | Scans the repository: which config keys reach which code, which call sites can multiply, which API keys exist | Reads the danger list; says test or production for each key |
 | Names the call sites that buy the same payload over and over, with the line and the cost | Reviews them, and decides whether to switch that path to a recorded fixture |
-| Works out the real cost of one API call — asks you, or looks it up on the vendor's pricing page | Gives a price, or tells it to look one up |
+| Works out the real cost of one API call by asking you; it never browses or fetches a page | Gives a price, or chooses count-only |
 | Multiplies the call count and shows the estimate, the ceiling and the daily allowance | Says go, reduce scope, or cancel |
 | Runs once under those limits, then opens the dashboard | Reads calls, cost and the delta |
 | Tells you every API key that looks like production, and what to do about it | Decides |
@@ -150,8 +142,8 @@ cannot obtain on its own.
   replay alternative to put in front of you.
 - **Credential triage.** Every key-like setting is listed with where it is declared and read,
   so the agent can ask about each one and warn on production keys.
-- **Price catalog with provenance.** Every price carries where it came from: your invoice, a
-  vendor page with a date, or a rough built-in average that is clearly labelled as such.
+- **Price catalog with provenance.** Every price carries where it came from: your invoice,
+  a contract, or a rough built-in average that is clearly labelled as such.
 - **Explicit estimation.** A named multiplier chain with a source on every factor, and
   low / expected / high bands. Nothing is a single opaque number. When no price can be
   found, the run continues in **count-only** mode: calls estimated and capped, cost shown
@@ -240,9 +232,8 @@ A call no interceptor can see is metered explicitly by the application.
 8. **Credentials come first.** A production key inside a development loop is how a test run
    becomes an invoice — and how a secret becomes public.
 9. **Nothing is configured behind your back.** The skill writes exactly one folder inside
-   your project — `.api-guardrail/` — and nothing else. It will not touch `AGENTS.md`, `CLAUDE.md`,
-   `copilot-instructions.md`, Cursor rules, memory entries or startup hooks — the snippet in
-   `assets/` is there for **you** to paste. See `SECURITY.md`.
+   your project — `.api-guardrail/` — and nothing else. It does not modify files or settings
+   outside that folder. See `SECURITY.md`.
 
 ## What's inside
 
@@ -256,75 +247,35 @@ skills/api-call-guardrail/
     scripts/                 the command-line tool, the in-process runtime that holds
                              the brakes, and the local dashboard
     assets/                  config, pricing and plan templates, a price snapshot,
-                             a snippet to paste into your agent's instructions, and
-                             the Node runtime (`node/guardrail.cjs` + `.mjs`)
-.claude-plugin/
-    marketplace.json         the Claude Code plugin marketplace entry
+                             optional reference text, and the Node runtime
+                             (`node/guardrail.cjs` + `.mjs`)
 SECURITY.md                  what the skill touches, with whose permission, and what it
                              never does
 ```
 
-The repository is laid out as `skills/<name>/SKILL.md`. That is the layout the public skills
-index (skills.sh) and the Claude Code plugin marketplace both scan, which is why the skill is
-discoverable and installable without you copying files by hand.
+The repository is laid out as `skills/<name>/SKILL.md` so the folder can be copied into an
+agent's skills directory.
 
 ## Install
 
-**The short version: paste a prompt, and your agent installs it.**
-
-Give the block below to any coding agent — Claude Code, GitHub Copilot in VS Code, Codex,
-Cursor — and it does the whole installation itself:
-
-> Install the skill `api-cost-guardrail` from `https://github.com/Chase-Yi/api-cost-guardrail`.
->
-> Copy the folder `skills/api-call-guardrail/` from that repository into your skills directory:
-> Claude Code `~/.claude/skills/`, GitHub Copilot `~/.copilot/skills/`, Codex / Cursor / other
-> agents `~/.agents/skills/`. The result must be
-> `<skills-dir>/api-cost-guardrail/SKILL.md`, with `references/`, `scripts/` and `assets/` next
-> to it.
->
-> Then read that `SKILL.md` from top to bottom and run its `check` command against this
-> repository. Report which checks fail, and do not modify any instruction file, memory entry,
-> or agent configuration — if you think one should change, tell me and let me decide.
-
-Keep the folder intact. The scripts load `assets/` from the directory above themselves, so a
-`SKILL.md` copied on its own is not an installation — the agent will notice and say so.
-
-**Verify what you install.** Every route here copies files from a GitHub repository into your
-agent's skills directory, so read `skills/api-call-guardrail/scripts/` once before you install.
-There are three standard-library Python files and two dependency-free Node files, no build
-step, no post-install hook and no network code beyond `127.0.0.1`. For byte-for-byte
-reproducibility, clone the repository and check out a specific commit before copying.
-
-### Other install routes
-
-The skill's page on [skills.sh](https://skills.sh/Chase-Yi/api-cost-guardrail) lists the
-current one-line install command for each agent, and the Claude Code marketplace entry is
-`api-cost-guardrail` (repository `Chase-Yi/api-cost-guardrail`). Both copy the same folder;
-the plain-git route below is the one you can verify line by line.
-
-### If you would rather install it yourself
-
-Clone the repository, then copy `skills/api-call-guardrail/` into the skills directory for
-your agent. Nothing is executed and no dependency is installed by the copy.
-
-### Where the folder goes
+Obtain a reviewed copy of `skills/api-call-guardrail/` from this repository at a commit you
+have checked, then copy the whole folder into the skills directory your agent uses:
 
 | Agent | Skills directory |
 |---|---|
 | GitHub Copilot (VS Code, CLI) | `~/.copilot/skills/` |
 | Claude Code | `~/.claude/skills/` |
-| Codex, Cursor, and other agents that read `AGENTS.md` | `~/.agents/skills/` |
+| Codex, Cursor, and other agents | `~/.agents/skills/` |
 
-For an agent that reads `AGENTS.md` but has no skills directory, point it at `SKILL.md` and
-paste `assets/agents-snippet.md` into `AGENTS.md` yourself — the skill will not add it for
-you, and will show you the text instead.
+Keep the folder intact: `SKILL.md`, `references/`, `scripts/` and `assets/` must stay
+together because the scripts load `assets/` from the directory above themselves. Nothing is
+executed and no dependency is installed by the copy. The skill itself does not fetch or
+install remote content during a task.
 
 ## What it does not do
 
-The skill leaves your agent configuration alone: no `AGENTS.md`, no `CLAUDE.md`, no
-`copilot-instructions.md`, no Cursor rules, no memory entry, no process-wide startup hook —
-not on its own, and not after asking. Persistence is your edit, not the agent's.
+The skill writes only inside `.api-guardrail/` in your project; it does not modify files or
+settings outside that folder.
 
 It also does not stop a determined developer, it does not price asynchronous billing (per-record
 storage, or output tokens beyond the p90 you assumed), and it cannot see traffic that bypasses

@@ -203,7 +203,7 @@ For a production key:
    `.env.example` with placeholders.
 4. Use the vendor's sandbox or a **mock API** for development and tests. A mock cannot bill,
    leak, or rate-limit you. Offer to build one (recorded fixture, stub server) — it removes
-   the recurring cost permanently.
+   the recurring cost for future runs.
 
 Practical checks worth running:
 

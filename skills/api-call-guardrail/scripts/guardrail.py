@@ -48,7 +48,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.19.1"
+VERSION = "1.19.2"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -4285,7 +4285,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     enforce_no_breach = run_dir / "breach.json"
     breached = enforce_no_breach.exists()
 
-    # Final flush: the app's own atexit hook normally handles this; give it a moment.
+    # Final flush: the app's own atexit handler normally handles this; give it a moment.
     time.sleep(0.3)
 
     cfg = read_json(paths.config, {}) or {}

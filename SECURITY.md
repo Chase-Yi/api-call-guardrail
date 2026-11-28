@@ -15,24 +15,21 @@ human or automated — can check each claim against the code.
 
 ## What it never writes
 
-- **No agent instruction file.** Not `AGENTS.md`, not `CLAUDE.md`, not
-  `.github/copilot-instructions.md`, not `.cursor/rules/*`. `SKILL.md` opens with that
-  prohibition and repeats it at the end. Persistence is a change the user makes by pasting
-  `assets/agents-snippet.md` themselves; the skill only tells them the text exists.
-- **No memory entry, no user-scoped or global configuration.**
-- **No process-wide import hook, shell profile, or other startup hook.** A program that
-  cannot be edited is wrapped by an explicit launcher script inside the project
+- **Nothing outside `.api-guardrail/` in your project.** A program that cannot be edited is
+  wrapped by an explicit launcher script inside that folder
   (`python .api-guardrail/boot.py <entrypoint>`), which affects exactly one command line.
-- **No settings, CI or ignore-file edits** unless you asked for that specific change.
+- **No host or agent environment changes.** The skill does not modify files or settings
+  outside the project, and does not install or fetch remote content during a task.
+- **No CI or ignore-file edits** unless you asked for that specific change.
 
 ## What it never does
 
 - **No telemetry, no analytics, no phone-home.** This skill sends nothing anywhere.
 - **No network calls of its own** beyond `127.0.0.1`. The only outbound traffic is what your
-  program already sends, plus an optional pricing-page lookup you explicitly asked for.
+  program already sends; the skill does not browse or fetch external content.
 - **Never prints, logs, or copies a secret.** The scanner reports key *names* and locations
   (`declared at .env:2, read at src/client.py:6`), never values.
-- **No `curl | bash`, no remote scripts, no post-install hooks.** The three scripts are
+- **No `curl | bash`, no remote scripts, no install-time code.** The three scripts are
   standard-library Python and the Node runtime is dependency-free JavaScript; you can read
   every line of them.
 - **No hidden state.** Approvals, the daily ledger and the run log are plain JSON/JSONL inside
@@ -40,15 +37,12 @@ human or automated — can check each claim against the code.
 - **Never relaxes its own brakes.** It does not raise a ceiling, raise a daily cap, delete the
   ledger, or clear a paid cache to make a run pass.
 
-## The one thing that looks alarming
+## Side-effect boundary
 
-A skill that talks about persistent rules is worth a second look, because persistent rules are
-what malicious skills use. This one draws the line in the opposite direction:
+The skill is deliberately boring about side effects:
 
-- it **forbids** the agent from writing any instruction file, memory entry, or startup hook,
-  even after asking — the text in `assets/agents-snippet.md` is for the human to paste;
-- everything it does write stays **inside one folder in your project** (`.api-guardrail/`),
-  where it is a reviewable diff that travels with the code;
+- everything it writes stays **inside one folder in your project** (`.api-guardrail/`), where
+  it is a reviewable diff that travels with the code;
 - it **adds** cost discipline; it never disables a safeguard, asks for credentials, or grants
   itself new tools;
 - deleting `.api-guardrail/` and the two entrypoint lines removes the behaviour entirely.

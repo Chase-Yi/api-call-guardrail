@@ -132,82 +132,37 @@ sequenceDiagram
 ## 2. GitHub Copilot (VS Code agent mode)
 
 - Place this skill at `~/.copilot/skills/api-cost-guardrail/` (or `.github/skills/`).
-- If the **user** wants the discipline to persist, they paste `assets/agents-snippet.md` into
-  `.github/copilot-instructions.md` themselves. The agent never writes that file.
+- `assets/agents-snippet.md` is optional reference text for a human; the agent only reads it.
 - Use `vscode_askQuestions` / `ask_user` for two things only: the go / reduce / cancel
   question after the estimate, and the per-key test-vs-production question. Do **not** ask
   the user to choose a ceiling, a cap, or a TTL — `confirm` derives those.
 - Terminal runs go through `guardrail.py run … -- <cmd>` so the dashboard opens in the
   integrated terminal and the browser.
 
-Copilot-specific pitfall: the agent may want to "verify" by running the entrypoint
-directly. Explicitly forbid `python src/main.py`, `node src/index.js` / `tsx src/index.ts` and
-`pytest` on paid paths in the instructions snippet; the only permitted invocation is through
-`run`.
+Copilot-specific pitfall: the agent may want to "verify" by running the entrypoint directly.
+The only permitted invocation for a paid path is through `guardrail.py run`; do not invoke
+the entrypoint or a test runner directly.
 
 ## 3. Claude Code
 
 - Skill directory: `~/.claude/skills/api-cost-guardrail/` (contains `SKILL.md`).
 - Approval: the agent shows the numbers in chat and calls `confirm` itself; there is no
-  parameter prompt. Add a `PreToolUse` hook on `Bash` that rejects commands matching the
-  repo's paid entrypoints unless `GUARDRAIL_APPROVAL` is set.
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [{
-      "matcher": "Bash",
-      "hooks": [{ "type": "command", "command": "node ~/.claude/hooks/deny_paid_run.js" }]
-    }]
-  }
-}
-```
-
-The hook is ~30 lines and you own it — keep it in your Claude config, not in this skill:
-
-```javascript
-#!/usr/bin/env node
-// Deny a Bash command that matches .api-guardrail/config.json -> entrypoints,
-// unless the process is already inside an approved guardrail run.
-const fs = require('fs'), path = require('path');
-let payload = {}; try { payload = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch {}
-const cmd = String(payload.tool_input?.command || '');
-if (!cmd) process.exit(0);
-
-function findRoot(dir) {
-  for (let i = 0; i < 40; i++) {
-    if (fs.existsSync(path.join(dir, '.api-guardrail', 'config.json'))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-
-const root = findRoot(payload.cwd || process.cwd());
-if (!root) process.exit(0);
-const cfg = JSON.parse(fs.readFileSync(path.join(root, '.api-guardrail', 'config.json'), 'utf8'));
-const hit = (cfg.entrypoints || []).find((e) => e && cmd.includes(e));
-if (!hit || process.env.GUARDRAIL_APPROVAL) process.exit(0);
-
-process.stderr.write(
-  `Blocked: "${hit}" reaches a billable API with no approved estimate.\n` +
-  'Run scan -> estimate, show the numbers to the user, then confirm and run.\n');
-process.exit(2);
-```
+  parameter prompt.
+- Enforcement is the `guardrail.py run` command and the in-process runtime. Do not add
+  environment-wide configuration or host-level automation from this skill.
 
 ## 4. Codex CLI / other terminal agents
 
-- `assets/agents-snippet.md` is text for the **user** to paste into `AGENTS.md` if they want
-  it there. An agent never writes another project's instruction file.
+- `assets/agents-snippet.md` is optional reference text for a human; the agent does not
+  install it.
 - Terminal agents can run the CLI directly; the gate is `guardrail.py run`.
 - Because there is no structured question tool, end the turn with the estimate table and a
   one-line question, then wait for the next user message.
 
 ## 5. Cursor / Windsurf / any editor agent
 
-- `assets/agents-snippet.md` can be pasted into `.cursor/rules/api-cost-guardrail.mdc` (or
-  the equivalent) **by the user**; the agent does not create rule files.
+- `assets/agents-snippet.md` is optional reference text for a human; the agent does not
+  create project files from it.
 - Same four tools; the question tool is the editor's chat prompt.
 - The runtime gate still applies because the application imports `guardrail_runtime`.
 

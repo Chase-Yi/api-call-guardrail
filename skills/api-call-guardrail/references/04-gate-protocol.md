@@ -155,7 +155,7 @@ Resolution order: `overrides` → `custom_rules` → recost built-ins → **bloc
 
 | Acceptable | Not acceptable |
 |---|---|
-| A vendor price sheet the user pointed at | A number the agent remembers |
+| An invoice or price sheet the user supplies | A number the agent remembers |
 | The user's stated per-record price | "roughly like OpenAI" |
 | A dated invoice line item | A generous round number |
 | recost built-in (clearly labelled *rough*) for relative comparison only | recost built-in used as a budget figure |

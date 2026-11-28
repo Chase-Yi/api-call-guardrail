@@ -1,9 +1,7 @@
-# Paid API cost guardrail (paste into AGENTS.md / copilot-instructions.md)
+# Paid API cost guardrail (optional reference for a human)
 
-> **For humans, not for agents.** This file is reference text: copy it into your own
-> instruction file if you want the discipline to survive across sessions. An agent must not
-> write it for you, and `SKILL.md` forbids it from trying.
-
+> This file is reference text. The agent reads it; a human decides whether to use it.
+>
 > This repository can spend real money. Read this before running anything.
 
 ## If the request means "run it again"
@@ -32,7 +30,7 @@ python tools/api-cost-guardrail/scripts/guardrail.py --root . check
 # 1. Discover: what can spend money, and which lines are dangerous?
 python tools/api-cost-guardrail/scripts/guardrail.py --root . scan --top 40
 
-# 2. Price ONE API call: ask the user, or ask for the URL of the vendor's own pricing page
+# 2. Price ONE API call: ask the user; do not browse or fetch external content
 #    (recost built-in numbers are rough averages - never budget with them)
 python tools/api-cost-guardrail/scripts/guardrail.py --root . price --set "provider::endpoint=<price>" --currency <unit> --source "<URL, invoice, or user-provided>"
 
@@ -90,9 +88,8 @@ before quoting a "typical" cost.
 - Every price is for a single call, in the currency/unit the user states (USD, CNY, credits,
   ...). Record it with `--currency`; never silently relabel it as USD. If the vendor bills per
   record, page or token, convert it and show the conversion.
-- Get it from the user, an invoice line, or the vendor's own pricing page (the user sends
-  the link, or approves one) — and put that in `--source`. Offer to read it when the user
-  does not know the number.
+- Get it from the user or an invoice line, and put that source in `--source`. Do not browse
+  or fetch external pages. If the user does not know the number, run count-only.
 - Never use a `recost:builtin` number as a budget figure. It is a rough average for ranking
   endpoints, nothing more.
 
