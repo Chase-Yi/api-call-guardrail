@@ -125,7 +125,7 @@ not fail. `guardrail.py run` picks a free port automatically.
 {
   "generated_at": "2026-11-28T10:20:03Z",
   "project_id": "api-call-guardrail",
-  "run_id": "run-20261128-101500-ab12",
+  "run_id": "run-20261128101500",
   "telemetry_dir": "C:/Users/x/.recost/local-telemetry",
   "actual": {
     "calls": 4500, "errors": 12, "usd": 540.00,

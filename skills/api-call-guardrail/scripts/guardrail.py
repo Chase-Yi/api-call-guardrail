@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.15.3"
+VERSION = "1.16.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -298,9 +298,31 @@ def parse_iso(value: str) -> Optional[datetime]:
         return None
 
 
-def new_run_id() -> str:
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return f"run-{stamp}-{secrets.token_hex(2)}"
+def new_run_id(paths: Optional["Paths"] = None) -> str:
+    """`run-YYYYMMDDHHMMSS`, the moment the approval was minted.
+
+    Second resolution is what a human reads; uniqueness is guaranteed by claiming the
+    run directory atomically: two approvals in the same second get `-2`, `-3`, … So the
+    id is never reused, even by two processes racing on the same project.
+    """
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    base = f"run-{stamp}"
+    if paths is None:
+        return base
+    for seq in range(1, 1000):
+        candidate = base if seq == 1 else f"{base}-{seq}"
+        if (paths.approvals / f"{candidate}.json").exists():
+            continue
+        try:
+            paths.run_dir(candidate).mkdir(parents=True, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+        except OSError:
+            break
+    # The filesystem refused to let us claim a directory (read-only, exotic mount):
+    # keep the timestamp readable and append a random tail so the id is still unique.
+    return f"{base}-{secrets.token_hex(3)}"
 
 
 def sha256_text(text: str) -> str:
@@ -319,6 +341,9 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_WARNED_BAD_JSON: set = set()
+
+
 def read_json(path: Path, default: Any = None, strict: bool = False) -> Any:
     """Read JSON, tolerating a corrupt artifact unless the caller demands otherwise.
 
@@ -330,14 +355,24 @@ def read_json(path: Path, default: Any = None, strict: bool = False) -> Any:
         # utf-8-sig: Notepad and PowerShell write a BOM on Windows, and a BOM would
         # otherwise discard the whole file (plan, approval, pricing, runtime.json).
         with path.open("r", encoding="utf-8-sig") as fh:
-            return json.load(fh)
+            value = json.load(fh)
     except FileNotFoundError:
         return default
     except json.JSONDecodeError as exc:
         if strict:
             die(f"invalid JSON in {path}: {exc}", EXIT_USAGE)
-        warn(f"ignoring invalid JSON in {path}: {exc}")
+        if str(path) not in _WARNED_BAD_JSON:
+            _WARNED_BAD_JSON.add(str(path))
+            warn(f"ignoring invalid JSON in {path}: {exc}")
         return default
+    # When the caller asked for an object, a hand-edited array or scalar is not one:
+    # returning it would turn every later `.get` into a traceback.
+    if isinstance(default, dict) and not isinstance(value, dict):
+        if str(path) not in _WARNED_BAD_JSON:
+            _WARNED_BAD_JSON.add(str(path))
+            warn(f"ignoring non-object JSON in {path}: expected an object")
+        return default
+    return value
 
 
 def write_json(path: Path, obj: Any) -> None:
@@ -388,9 +423,22 @@ def cost_text(usd: Optional[float], tracked: bool = True) -> str:
 def count(n: Optional[float]) -> str:
     if n is None:
         return "?"
-    if float(n).is_integer():
-        return f"{int(n):,}"
-    return f"{n:,.2f}"
+    try:
+        value = float(n)
+    except (TypeError, ValueError):
+        return "?"
+    if value.is_integer():
+        return f"{int(value):,}"
+    return f"{value:,.2f}"
+
+
+def safe_run_id(value: Any, label: str = "--run-id") -> str:
+    """A run id becomes a directory name: no separators, no `..`, nothing exotic."""
+    rid = str(value or "").strip()
+    if (not rid or len(rid) > 120 or ".." in rid
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", rid)):
+        die(f"{label} is not a valid run id: {value!r}", EXIT_USAGE)
+    return rid
 
 
 def rule(title: str = "", width: int = 78) -> None:
@@ -592,8 +640,10 @@ def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
     if not actual_doc:
         return None
     manifest = read_json(run_dir / "manifest.json", {}) or {}
-    actual = actual_doc.get("actual", {}) or {}
-    predicted = actual_doc.get("predicted") or {}
+    raw_actual = actual_doc.get("actual")
+    actual = raw_actual if isinstance(raw_actual, dict) else {}
+    raw_predicted = actual_doc.get("predicted")
+    predicted = raw_predicted if isinstance(raw_predicted, dict) else {}
     # The window the *program* occupied: manifest.start is written before the child starts,
     # actual.finished_at after it exits. Telemetry timestamps are only a fallback.
     started = manifest.get("started_at") or actual.get("started_at") or actual_doc.get("finished_at")
@@ -601,7 +651,11 @@ def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
     endpoints: Dict[str, Dict[str, Any]] = {}
     pricing_mode = actual_doc.get("pricing_mode", MODE_COST)
     count_only = pricing_mode == MODE_COUNT_ONLY
-    for bucket in actual.get("by_endpoint", []) or []:
+    raw_endpoints = actual.get("by_endpoint")
+    endpoint_list = raw_endpoints if isinstance(raw_endpoints, list) else []
+    for bucket in endpoint_list:
+        if not isinstance(bucket, dict):
+            continue
         key = f"{bucket.get('provider')}::{bucket.get('endpoint')}"
         endpoints[key] = {
             "calls": int(_num(bucket.get("calls"))),
@@ -660,14 +714,20 @@ def read_api_call_log(paths: Paths) -> List[Dict[str, Any]]:
         write_api_call_log(paths)
     entries: List[Dict[str, Any]] = []
     if path.exists():
-        for line in path.read_text(encoding="utf-8-sig").splitlines():
+        try:
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
             line = line.strip()
             if not line:
                 continue
             try:
-                entries.append(json.loads(line))
+                entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if isinstance(entry, dict):
+                entries.append(entry)
     return entries
 
 
@@ -2572,7 +2632,7 @@ def build_approval(paths: Paths, plan_path: Path, plan: Dict[str, Any],
                    est: Dict[str, Any], approved_by: str, method: str,
                    budget_usd: Optional[float], budget_calls: Optional[float],
                    ttl_days: float, pricing_mode: str = MODE_COST) -> Dict[str, Any]:
-    run_id = new_run_id()
+    run_id = new_run_id(paths)
     count_only = pricing_mode == MODE_COUNT_ONLY
     if count_only:
         max_usd = None
@@ -2622,7 +2682,7 @@ def verify_approval(path: Path, plan: Optional[Dict[str, Any]],
                     catalog: Optional[PricingCatalog]) -> List[str]:
     problems: List[str] = []
     approval = read_json(path)
-    if not approval:
+    if not isinstance(approval, dict) or not approval:
         return [f"approval file not found or unreadable: {path}"]
 
     expires = parse_iso(approval.get("expires_at", ""))
@@ -2664,9 +2724,11 @@ def iter_windows(local_dir: Path, project_id: Optional[str] = None) -> Iterable[
                     if not line:
                         continue
                     try:
-                        yield json.loads(line)
+                        window = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if isinstance(window, dict):
+                        yield window
         except OSError:
             continue
 
@@ -2780,7 +2842,9 @@ def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
 # ---------------------------------------------------------------------------
 
 def daily_journal_path(paths: Paths, day: Optional[str] = None) -> Path:
-    stamp = day or datetime.now().date().isoformat()
+    stamp = str(day or datetime.now().date().isoformat())
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+        die("--date must be a calendar date in YYYY-MM-DD form", EXIT_USAGE)
     return paths.state / "ledger" / f"daily-{stamp}.jsonl"
 
 
@@ -2803,6 +2867,8 @@ def read_daily_usage(paths: Paths, day: Optional[str] = None) -> Dict[str, Any]:
                     try:
                         row = json.loads(line)
                     except json.JSONDecodeError:
+                        continue
+                    if not isinstance(row, dict):
                         continue
                     key = str(row.get("k", "unknown/unknown"))
                     try:
@@ -3325,7 +3391,9 @@ def cmd_price(args: argparse.Namespace) -> int:
         if value < 0:
             die(f"--set value is negative: {raw!r} -- a price cannot be below zero", EXIT_USAGE)
         doc = read_json(paths.pricing, {}) or {}
-        doc.setdefault("overrides", {})[key] = {
+        if not isinstance(doc.get("overrides"), dict):
+            doc["overrides"] = {}
+        doc["overrides"][key] = {
             "usd_per_call": value,
             "source": args.source or "user-provided",
             "note": args.note or "",
@@ -3343,6 +3411,8 @@ def cmd_price(args: argparse.Namespace) -> int:
         if not required.issubset(parts):
             die("--add-custom needs host= provider= endpoint= usd= [path=]", EXIT_USAGE)
         doc = read_json(paths.pricing, {}) or {}
+        if not isinstance(doc.get("custom_rules"), list):
+            doc["custom_rules"] = []
         usd = _float_arg(parts["usd"], "--add-custom usd=")
         rule_doc = {
             "host_pattern": parts["host"],
@@ -3353,7 +3423,7 @@ def cmd_price(args: argparse.Namespace) -> int:
             "source": parts.get("source", "user-provided"),
             "set_at": now_iso(),
         }
-        doc.setdefault("custom_rules", []).append(rule_doc)
+        doc["custom_rules"].append(rule_doc)
         write_json(paths.pricing, doc)
         info(f"added custom rule {rule_doc['host_pattern']}{rule_doc['path_prefix'] or ''} "
              f"-> {rule_doc['provider']}::{rule_doc['endpoint']} @ {money(rule_doc['usd_per_call'])}")
@@ -3373,14 +3443,14 @@ def cmd_price(args: argparse.Namespace) -> int:
         for key, entry in sorted(catalog.overrides.items()):
             rows.append([key, money(entry.get("usd_per_call")), entry.get("source", "-")])
         for entry in catalog.custom_rules:
-            rows.append([f"{entry['provider']}::{entry['endpoint']}",
+            rows.append([f"{entry.get('provider')}::{entry.get('endpoint')}",
                          money(entry.get("usd_per_call")), entry.get("source", "-")])
         if rows:
             table(["endpoint key", "USD/call", "source"], rows, ["l", "r", "l"])
         else:
             print("(no overrides or custom rules yet)")
             print("Everything falls back to recost's built-in rough averages:")
-            rows = [[f"{r['provider']}::{r['endpoint']}", money(r.get('usd_per_call'))]
+            rows = [[f"{r.get('provider')}::{r.get('endpoint')}", money(r.get('usd_per_call'))]
                     for r in catalog.builtin_rules if r.get("endpoint")][:40]
             table(["provider::endpoint", "USD/call"], rows, ["l", "r"])
     print()
@@ -3594,15 +3664,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.approval:
         approval_path = Path(args.approval).resolve()
     elif args.run_id:
-        approval_path = paths.approvals / f"{args.run_id}.json"
+        approval_path = paths.approvals / f"{safe_run_id(args.run_id)}.json"
     else:
         die("run needs --approval <file> or --run-id <id>", EXIT_USAGE)
 
     approval = read_json(approval_path)
-    if not approval:
-        die(f"approval not found: {approval_path}", EXIT_GATE_BLOCKED)
+    if not isinstance(approval, dict) or not approval:
+        die(f"approval not found or not an object: {approval_path}", EXIT_GATE_BLOCKED)
 
-    plan_path = Path(approval.get("plan_path", "")).resolve()
+    plan_path = Path(str(approval.get("plan_path", ""))).resolve()
     plan = read_json(plan_path) if plan_path.exists() else None
     catalog = PricingCatalog(paths)
     problems = verify_approval(approval_path, plan, catalog)
@@ -3635,11 +3705,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             print("[guardrail] Then run `guardrail.py check` to confirm the brakes are wired.")
             die("refusing to run an uninstrumented program", EXIT_UNINSTRUMENTED)
 
-    run_id = approval["run_id"]
+    run_id = safe_run_id(approval["run_id"], "approval run_id")
     run_dir = paths.run_dir(run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
 
     budget = approval.get("budget", {})
+    if not isinstance(budget, dict):
+        budget = {}
     pricing_mode = approval.get("pricing_mode", MODE_COST)
     count_only = pricing_mode == MODE_COUNT_ONLY
     env = os.environ.copy()
@@ -3651,8 +3723,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "GUARDRAIL_ON_BREACH": str(budget.get("on_breach", "raise")),
         "GUARDRAIL_REQUIRE_APPROVAL": "1",
         "GUARDRAIL_PRICING_MODE": pricing_mode,
-        "GUARDRAIL_PROJECT_ID": (read_json(paths.config, {}) or {}).get("project_id", ""),
-    })
+        "GUARDRAIL_PROJECT_ID": (read_json(paths.config, {}) or {}).get("project_id", ""),    })
     if budget.get("max_usd") is not None:
         env["GUARDRAIL_MAX_USD"] = str(budget["max_usd"])
     else:
@@ -3743,7 +3814,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     telemetry_source = "recost-ndjson"
     if not actuals["calls"] and runtime_doc:
         by_endpoint = []
-        for key, bucket in (runtime_doc.get("by_endpoint") or {}).items():
+        raw_by_endpoint = runtime_doc.get("by_endpoint")
+        if not isinstance(raw_by_endpoint, dict):
+            raw_by_endpoint = {}
+        for key, bucket in raw_by_endpoint.items():
+            if not isinstance(bucket, dict):
+                continue
             by_endpoint.append({
                 "provider": bucket.get("provider"),
                 "endpoint": bucket.get("endpoint"),
@@ -3789,16 +3865,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     print()
     rule("RESULT")
     breach_doc = read_json(enforce_no_breach) if breached else {}
-    breach_kind = (breach_doc or {}).get("kind", "budget")
+    if not isinstance(breach_doc, dict):
+        breach_doc = {}
+    breach_kind = breach_doc.get("kind", "budget")
     breach_label = "DAILY LIMIT REACHED" if breach_kind == "daily_limit" else "BUDGET BREACH"
     print(f"exit code : {exit_code}{'  (' + breach_label + ')' if breached else ''}")
-    if breached and (breach_doc or {}).get("reason"):
+    if breached and breach_doc.get("reason"):
         print(f"breach    : {breach_doc['reason']}")
-    print(f"protected : " + ("yes - runtime started, brakes active" if runtime_started
+    print("protected : " + ("yes - runtime started, brakes active" if runtime_started
                             else "NO - the runtime never started"))
     print(f"elapsed   : {elapsed:.1f}s")
+    scope = approval.get("scope")
+    approved_calls = scope.get("calls") if isinstance(scope, dict) else None
     print(f"calls     : {count(actuals['calls'])} actual vs "
-          f"{count((approval.get('scope') or {}).get('calls'))} approved")
+          f"{count(approved_calls)} approved")
     if count_only:
         print("cost      : not tracked -- no unit price was known for this run; take the money "
               "from the vendor's own invoice")
@@ -3884,23 +3964,26 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_report(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
-    run_dir = paths.run_dir(args.run_id)
+    run_id = safe_run_id(args.run_id)
+    run_dir = paths.run_dir(run_id)
     actual_doc = read_json(run_dir / "actual.json")
-    if not actual_doc:
+    if not isinstance(actual_doc, dict) or not actual_doc:
         die(f"no actual.json for {args.run_id} -- was the run started via `guardrail.py run`?",
             EXIT_USAGE)
 
     approval = read_json(run_dir / "approval.json", {}) or {}
-    predicted = approval.get("scope", {})
-    actual = actual_doc.get("actual", {})
-    budget = actual_doc.get("budget", {})
+    manifest = read_json(run_dir / "manifest.json", {}) or {}
+    scope = approval.get("scope")
+    predicted = scope if isinstance(scope, dict) else {}
+    raw_actual = actual_doc.get("actual")
+    actual = raw_actual if isinstance(raw_actual, dict) else {}
     count_only = actual_doc.get("pricing_mode") == MODE_COUNT_ONLY
 
     lines = [
-        f"# API cost report -- {args.run_id}",
+        f"# API cost report -- {run_id}",
         "",
-        f"- entrypoint: `{(read_json(run_dir / 'manifest.json', {}) or {}).get('command')}`",
-        f"- started: {actual_doc.get('started_at') or (read_json(run_dir / 'manifest.json', {}) or {}).get('started_at')}",
+        f"- entrypoint: `{manifest.get('command')}`",
+        f"- started: {actual_doc.get('started_at') or manifest.get('started_at')}",
         f"- finished: {actual_doc.get('finished_at')}",
         f"- exit code: {actual_doc.get('child_exit_code')}",
         f"- budget breach: {'YES' if actual_doc.get('breached') else 'no'}",
@@ -3914,10 +3997,16 @@ def cmd_report(args: argparse.Namespace) -> int:
     a_calls = actual.get("calls")
     p_usd = predicted.get("usd_expected")
     a_usd = actual.get("usd")
+
     def _delta(a, p):
-        if a is None or p in (None, 0):
+        try:
+            av, pv = float(a), float(p)
+        except (TypeError, ValueError):
             return "-"
-        return f"{(a - p) / p * 100:+.1f}%"
+        if pv == 0:
+            return "-"
+        return f"{(av - pv) / pv * 100:+.1f}%"
+
     lines.append(f"| calls | {count(p_calls)} | {count(a_calls)} | {_delta(a_calls, p_calls)} |")
     if count_only:
         lines.append("| cost | not tracked | not tracked | - |")
@@ -3931,10 +4020,17 @@ def cmd_report(args: argparse.Namespace) -> int:
     lines.append("")
     lines.append("| provider/endpoint | calls | cost | errors | avg latency |")
     lines.append("|---|---:|---:|---:|---:|")
-    for b in actual.get("by_endpoint", []):
-        lines.append(f"| `{b['provider']}/{b['endpoint']}` | {count(b['calls'])} | "
-                     f"{'-' if count_only else money(b['usd'])} | {b['errors']} | "
-                     f"{b['avg_latency']:.0f} ms |")
+    raw_endpoints = actual.get("by_endpoint")
+    endpoints = raw_endpoints if isinstance(raw_endpoints, list) else []
+    for b in endpoints:
+        if not isinstance(b, dict):
+            continue
+        provider = b.get("provider")
+        endpoint = b.get("endpoint")
+        lines.append(f"| `{provider}/{endpoint}` | {count(b.get('calls'))} | "
+                     f"{'-' if count_only else money(b.get('usd'))} | "
+                     f"{int(_num(b.get('errors')))} | "
+                     f"{_num(b.get('avg_latency')):.0f} ms |")
     lines.append("")
     if actual_doc.get("breached"):
         lines.append("## Breach")
@@ -3956,10 +4052,11 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
+    run_id = safe_run_id(args.run_id) if args.run_id else None
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import guardrail_dashboard as dash  # type: ignore
     try:
-        dash.serve(paths, run_id=args.run_id, port=args.port,
+        dash.serve(paths, run_id=run_id, port=args.port,
                    open_browser=not args.no_open, block=True)
     except OSError as exc:
         die(f"cannot start the dashboard: {exc} (try --port on a free port)", EXIT_USAGE)
@@ -4135,15 +4232,26 @@ def cmd_status(args: argparse.Namespace) -> int:
         actual = read_json(run_dir / "actual.json", {}) or {}
         approval = read_json(run_dir / "approval.json", {}) or {}
         manifest = read_json(run_dir / "manifest.json", {}) or {}
-        predicted = approval.get("scope", {}) or {}
-        actuals = actual.get("actual", {}) or {}
+        if not isinstance(actual, dict):
+            actual = {}
+        if not isinstance(approval, dict):
+            approval = {}
+        if not isinstance(manifest, dict):
+            manifest = {}
+        scope = approval.get("scope")
+        predicted = scope if isinstance(scope, dict) else {}
+        actuals = actual.get("actual")
+        if not isinstance(actuals, dict):
+            actuals = {}
         # A count-only run has no price, so its cost columns must read "not tracked" --
         # never "?" for the prediction and "$0.00" for the actual.
         mode = actual.get("pricing_mode") or approval.get("pricing_mode") or MODE_COST
         tracked = mode != MODE_COUNT_ONLY
+        started = manifest.get("started_at") or predicted.get("started_at") or "-"
+        started = str(started)[:19] if started is not None else "-"
         rows.append([
             run_dir.name,
-            (manifest.get("started_at") or predicted.get("started_at") or "-")[:19],
+            started,
             count(predicted.get("calls")),
             count(actuals.get("calls")) if actual else "-",
             cost_text(predicted.get("usd_expected"), tracked),

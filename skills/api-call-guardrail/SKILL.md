@@ -15,7 +15,7 @@ description: >
   mandatory human confirmation gate, a runtime circuit breaker, and a local dashboard that
   opens after every run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.15.3
+version: 1.16.0
 ---
 
 # API Cost Guardrail
@@ -1044,7 +1044,7 @@ number**, and you use their answer verbatim (Phase 2).
 
 ```bash
 python scripts/guardrail.py run \
-    --approval .api-guardrail/approvals/run-20261128-101500-ab12.json \
+    --approval .api-guardrail/approvals/run-20261128101500.json \
     -- python src/run_batch.py --input payloads.json
 ```
 
@@ -1588,7 +1588,7 @@ run**, each one describing the window a single execution occupied and what every
 cost inside it.
 
 ```json
-{"version": 1, "run_id": "run-20261128-101500-ab12",
+{"version": 1, "run_id": "run-20261128101500",
  "started_at": "2026-11-28T10:15:02Z", "ended_at": "2026-11-28T10:17:44Z",
  "duration_s": 162.4, "exit_code": 0, "protected": true, "breached": false,
  "predicted_calls": 4500, "predicted_usd": 540.0,

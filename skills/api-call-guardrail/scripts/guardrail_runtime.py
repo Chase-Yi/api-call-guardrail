@@ -65,7 +65,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.15.3"
+VERSION = "1.16.0"
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +371,8 @@ class DailyLedger:
                     try:
                         row = json.loads(line)
                     except Exception:
+                        continue
+                    if not isinstance(row, dict):
                         continue
                     key = str(row.get("k", "unknown/unknown"))
                     try:

@@ -112,7 +112,7 @@ One JSON object per line, `json.dumps(WindowSummary.to_dict())`:
 ```json
 {
   "protocolVersion": "1.0",
-  "environment": "run:run-20261128-101500-ab12",
+  "environment": "run:run-20261128101500",
   "sdkLanguage": "python",
   "sdkVersion": "0.1.3",
   "windowStart": "2026-11-28T10:15:00.123Z",

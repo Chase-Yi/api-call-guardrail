@@ -18,7 +18,7 @@ Everything runs on 127.0.0.1, no external assets, no CDN, no telemetry of its ow
 
 Usage
 -----
-    python scripts/guardrail_dashboard.py --run-id run-20261128-101500-ab12
+    python scripts/guardrail_dashboard.py --run-id run-20261128101500
     python scripts/guardrail_dashboard.py --port 8787 --no-open
 """
 
@@ -734,7 +734,12 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
     # `guardrail.py run` does, so the panel never shows 0 calls while the CLI reports some.
     if not actual["calls"] and runtime:
         buckets = []
-        for bucket_key, bucket in (runtime.get("by_endpoint") or {}).items():
+        raw_buckets = runtime.get("by_endpoint")
+        if not isinstance(raw_buckets, dict):
+            raw_buckets = {}
+        for bucket_key, bucket in raw_buckets.items():
+            if not isinstance(bucket, dict):
+                continue
             buckets.append({
                 "provider": bucket.get("provider"),
                 "endpoint": bucket.get("endpoint"),
@@ -767,13 +772,14 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
     # Last resort for a finished run: the reconciled record `guardrail.py run` wrote. Without
     # this the panel says "no telemetry" for a run that plainly has numbers, whenever recost is
     # not installed or its local telemetry directory has moved.
-    if not actual.get("calls") and (actual_doc.get("actual") or {}).get("calls"):
-        recorded = dict(actual_doc["actual"])
+    recorded_raw = actual_doc.get("actual")
+    recorded_raw = recorded_raw if isinstance(recorded_raw, dict) else {}
+    if not actual.get("calls") and recorded_raw.get("calls"):
+        recorded = dict(recorded_raw)
         recorded.setdefault("timeline", [])
         actual = recorded
         if count_only:
             actual["usd"] = None
-
     unpriced_calls = 0
     if runtime:
         unpriced_calls = G._int_or_zero(runtime.get("unpriced_attempts"))
@@ -860,15 +866,18 @@ def _runs_payload(paths: G.Paths) -> Dict[str, Any]:
             actual = G.read_json(run_dir / "actual.json", {}) or {}
             approval = G.read_json(run_dir / "approval.json", {}) or {}
             mode = actual.get("pricing_mode") or approval.get("pricing_mode") or "cost"
+            actual_body = actual.get("actual")
+            actual_body = actual_body if isinstance(actual_body, dict) else {}
+            scope = approval.get("scope")
+            scope = scope if isinstance(scope, dict) else {}
             runs.append({
                 "run_id": run_dir.name,
                 "started_at": (G.read_json(run_dir / "manifest.json", {}) or {}).get("started_at"),
                 "breached": bool(actual.get("breached")),
                 "pricing_mode": mode,
-                "calls": (actual.get("actual") or {}).get("calls"),
-                "usd": (None if mode == "count-only"
-                        else (actual.get("actual") or {}).get("usd")),
-                "predicted_calls": (approval.get("scope") or {}).get("calls"),
+                "calls": actual_body.get("calls"),
+                "usd": (None if mode == "count-only" else actual_body.get("usd")),
+                "predicted_calls": scope.get("calls"),
             })
     return {"runs": runs}
 

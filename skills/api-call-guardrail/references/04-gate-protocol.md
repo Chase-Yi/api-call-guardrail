@@ -53,7 +53,7 @@ stateDiagram-v2
 ```json
 {
   "version": 1,
-  "run_id": "run-20261128-101500-ab12",
+  "run_id": "run-20261128101500",
   "created_at": "2026-11-28T10:15:00Z",
   "expires_at": "2026-12-05T10:15:00Z",
   "approved_by": "user",
@@ -81,6 +81,12 @@ stateDiagram-v2
 three differences: `usd_low`, `usd_expected`, `usd_high` are `null`; `scope.unpriced_endpoints`
 lists the endpoints with no price; and `budget.max_usd` is `null` while `budget.max_calls` is
 **the number the user chose** (`confirm --count-only` refuses to run without it).
+
+**`run_id` is the moment of approval.** It is `run-YYYYMMDDHHMMSS`, so runs sort
+chronologically by name. Uniqueness is enforced by claiming `logs/paid_api_runs/<run_id>/`
+atomically: a second approval in the same second becomes `…-2`, then `…-3`. Because a run id
+becomes a directory name, every command that accepts one (`--run-id`, the `run_id` inside an
+approval) validates it — no separators, no `..`.
 
 ## 3. Verification rules
 
