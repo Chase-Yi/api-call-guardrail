@@ -45,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.15.0"
+VERSION = "1.15.1"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -498,6 +498,8 @@ def node_runtime_is_wired(root: Path) -> Tuple[bool, str]:
         for name in filenames:
             if Path(name).suffix.lower() not in JS_EXT:
                 continue
+            if name.lower() in {"guardrail.cjs", "guardrail.mjs"}:
+                continue  # the brake itself is not evidence that anything starts it
             path = Path(dirpath) / name
             try:
                 if path.stat().st_size > 512 * 1024:
@@ -505,7 +507,10 @@ def node_runtime_is_wired(root: Path) -> Tuple[bool, str]:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            if "@recost-dev/node" in text and "GUARDRAIL_MAX_CALLS" in text:
+            starts_wrapper = "guardrail.cjs" in text or "guardrail.mjs" in text
+            starts_sdk = ("@recost-dev/node" in text
+                          and ("init(" in text or "init (" in text))
+            if starts_wrapper or starts_sdk:
                 try:
                     return True, str(path.relative_to(root)).replace("\\", "/") + " (node)"
                 except ValueError:
