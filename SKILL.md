@@ -76,7 +76,7 @@ If no tool can enforce this, say so instead of pretending the run is guarded.
   `boto3`, `fetch`, `axios`, `RestTemplate`, `HttpClient`, `curl`, or any vendor SDK;
 - the task says run, execute, e2e, integration test, smoke test, regression, batch, backfill,
   refresh, re-run, reproduce, or loop over;
-- the user mentions cost, budget, quota, balance, billing, “how many calls”, or rate limits;
+- the user mentions cost, budget, quota, balance, billing, "how many calls", or rate limits;
 - you are about to wrap a network call in a loop, a retry, or a concurrency pool;
 - you see an API key you have not seen before.
 
