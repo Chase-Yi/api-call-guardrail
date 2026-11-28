@@ -565,9 +565,17 @@ def _bind_server(paths: G.Paths, run_id: Optional[str],
     """Bind the first free port at or above ``preferred`` (no check-then-bind race)."""
     handler = make_handler(paths, run_id)
     last: Optional[OSError] = None
+
+    class _Server(ThreadingHTTPServer):
+        # Windows SO_REUSEADDR permits two live listeners on one port; the second
+        # one silently loses every request (and writes a state file pointing at the
+        # wrong panel). POSIX still needs reuse for restart-after-TIME_WAIT.
+        allow_reuse_address = os.name != "nt"
+        daemon_threads = True
+
     for port in range(preferred, preferred + 40):
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+            server = _Server(("127.0.0.1", port), handler)
             server.daemon_threads = True
             return server, port
         except OSError as exc:
@@ -614,13 +622,19 @@ def _site_index(paths: G.Paths, catalog: Any) -> Dict[str, Any]:
         return _SITE_CACHE["index"]
 
     doc = G.read_json(paths.inventory, {}) or {}
+    if not isinstance(doc, dict):
+        doc = {}
     rules: List[Dict[str, Any]] = []
     if catalog is not None:
         rules = list(catalog.custom_rules) + list(catalog.builtin_rules)
 
     sites: Dict[str, List[Dict[str, Any]]] = {}
     unmapped = 0
-    for site in doc.get("call_sites", []) or []:
+    raw_sites = doc.get("call_sites")
+    raw_sites = raw_sites if isinstance(raw_sites, list) else []
+    for site in raw_sites:
+        if not isinstance(site, dict):
+            continue
         hosts = [h for h in (site.get("hosts") or []) if h]
         text = " ".join([str(site.get("evidence") or "")] + [str(u) for u in (site.get("url_hints") or [])])
         keys = set()
@@ -657,7 +671,7 @@ def _site_index(paths: G.Paths, catalog: Any) -> Dict[str, Any]:
         bucket.sort(key=lambda r: (r["file"], r["line"]))
 
     index = {"sites": sites, "generated_at": doc.get("generated_at"),
-             "total": len(doc.get("call_sites", []) or []), "unmapped": unmapped}
+             "total": len(raw_sites), "unmapped": unmapped}
     _SITE_CACHE.update(stamp=stamp, index=index)
     return index
 
@@ -679,8 +693,12 @@ def _code_payload(paths: G.Paths, rel: str, line: int, ctx: int = 10) -> Dict[st
         return {"error": "outside the project"}
 
     inventory = G.read_json(paths.inventory, {}) or {}
+    if not isinstance(inventory, dict):
+        inventory = {}
+    raw_sites = inventory.get("call_sites")
+    raw_sites = raw_sites if isinstance(raw_sites, list) else []
     known = {str(s.get("file") or "").replace("\\", "/")
-             for s in (inventory.get("call_sites") or [])}
+             for s in raw_sites if isinstance(s, dict)}
     if rel not in known:
         return {"error": "not a call site in .api-guardrail/inventory.json"}
 
@@ -743,9 +761,9 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
             buckets.append({
                 "provider": bucket.get("provider"),
                 "endpoint": bucket.get("endpoint"),
-                "calls": bucket.get("attempts", 0),
+                "calls": G._int_or_zero(bucket.get("attempts")),
                 "errors": 0,
-                "usd": None if count_only else bucket.get("usd", 0.0),
+                "usd": None if count_only else G._num(bucket.get("usd")),
                 "share": 0.0,
                 "p95_max": 0.0,
                 "avg_latency": 0.0,
@@ -777,6 +795,14 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
     if not actual.get("calls") and recorded_raw.get("calls"):
         recorded = dict(recorded_raw)
         recorded.setdefault("timeline", [])
+        recorded.setdefault("by_endpoint", [])
+        if not isinstance(recorded.get("timeline"), list):
+            recorded["timeline"] = []
+        if not isinstance(recorded.get("by_endpoint"), list):
+            recorded["by_endpoint"] = []
+        recorded["calls"] = G._int_or_zero(recorded.get("calls"))
+        recorded["usd"] = None if count_only else G._num(recorded.get("usd"))
+        recorded["errors"] = G._int_or_zero(recorded.get("errors"))
         actual = recorded
         if count_only:
             actual["usd"] = None
@@ -861,24 +887,32 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
 def _runs_payload(paths: G.Paths) -> Dict[str, Any]:
     root = paths.runs_root()
     runs: List[Dict[str, Any]] = []
-    if root.is_dir():
-        for run_dir in sorted([p for p in root.iterdir() if p.is_dir()], reverse=True)[:80]:
-            actual = G.read_json(run_dir / "actual.json", {}) or {}
-            approval = G.read_json(run_dir / "approval.json", {}) or {}
-            mode = actual.get("pricing_mode") or approval.get("pricing_mode") or "cost"
-            actual_body = actual.get("actual")
-            actual_body = actual_body if isinstance(actual_body, dict) else {}
-            scope = approval.get("scope")
-            scope = scope if isinstance(scope, dict) else {}
-            runs.append({
-                "run_id": run_dir.name,
-                "started_at": (G.read_json(run_dir / "manifest.json", {}) or {}).get("started_at"),
-                "breached": bool(actual.get("breached")),
-                "pricing_mode": mode,
-                "calls": actual_body.get("calls"),
-                "usd": (None if mode == "count-only" else actual_body.get("usd")),
-                "predicted_calls": scope.get("calls"),
-            })
+    try:
+        run_dirs = sorted([p for p in root.iterdir() if p.is_dir()], reverse=True)[:80] \
+            if root.is_dir() else []
+    except OSError:
+        run_dirs = []
+    for run_dir in run_dirs:
+        actual = G.read_json(run_dir / "actual.json", {}) or {}
+        approval = G.read_json(run_dir / "approval.json", {}) or {}
+        if not isinstance(actual, dict):
+            actual = {}
+        if not isinstance(approval, dict):
+            approval = {}
+        mode = actual.get("pricing_mode") or approval.get("pricing_mode") or "cost"
+        actual_body = actual.get("actual")
+        actual_body = actual_body if isinstance(actual_body, dict) else {}
+        scope = approval.get("scope")
+        scope = scope if isinstance(scope, dict) else {}
+        runs.append({
+            "run_id": run_dir.name,
+            "started_at": (G.read_json(run_dir / "manifest.json", {}) or {}).get("started_at"),
+            "breached": bool(actual.get("breached")),
+            "pricing_mode": mode,
+            "calls": actual_body.get("calls"),
+            "usd": (None if mode == "count-only" else actual_body.get("usd")),
+            "predicted_calls": scope.get("calls"),
+        })
     return {"runs": runs}
 
 
@@ -1023,8 +1057,10 @@ def _panel_serves_root(port: int, root: Path) -> bool:
     except Exception:
         return False
     try:
+        if not isinstance(payload, dict):
+            return False
         return Path(str(payload.get("root") or "")).resolve() == Path(root).resolve()
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return False
 
 
@@ -1112,6 +1148,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--idle-timeout", type=float, default=IDLE_TIMEOUT,
                         help="stop after this many seconds without a request (0 = never)")
     args = parser.parse_args(argv)
+    if args.port is not None and not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    if not (args.idle_timeout >= 0):
+        parser.error("--idle-timeout must be zero or a positive number")
 
     paths = G.Paths(Path(args.root) if args.root else None)
     serve(paths, run_id=args.run_id, port=args.port,

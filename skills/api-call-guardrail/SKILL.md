@@ -15,7 +15,7 @@ description: >
   mandatory human confirmation gate, a runtime circuit breaker, and a local dashboard that
   opens after every run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.17.0
+version: 1.18.0
 ---
 
 # API Cost Guardrail
@@ -1086,6 +1086,7 @@ Keep the guardrail scripts in a neutral place so several repositories can share 
 <repo>/                       <- project under guardrail
   .api-guardrail/             <- the only folder the skill creates
     config.json pricing.json inventory.json plans/ approvals/
+    recost_builtin_prices.json  <- price snapshot copied by `init` (CLI + Node brake)
     runs/                     <- one directory per run, largest forever
       api_call_log.jsonl      <- one line per run: window, calls, cost per endpoint
   tools/api-cost-guardrail/   <- this skill (vendored or submodule)
@@ -1097,13 +1098,9 @@ that). On macOS/Linux use `python3` when `python` is not on `PATH`.
 
 **Exactly one folder, forever.** `init` creates `.api-guardrail/` and nothing else in the
 project. Every later command — `scan`, `price`, `confirm`, `run`, `report`, `daily`, `log`,
-`status`, the dashboard state — writes only inside it. `logs/`, `logs_dir` siblings and
-per-run folders at the project root do not exist in this design. Projects initialised by a
-pre-1.17 version are migrated, not abandoned: `init` (and the first `run`) merges the old
-`logs/paid_api_runs/` tree into `.api-guardrail/runs/`, removes the empty `logs/` folder,
-and rewrites the old `logs_dir` value. A stale config that still names
-`logs/paid_api_runs` is treated as `.api-guardrail/runs`, so no command can recreate the
-old tree.
+`status`, the dashboard state — writes only inside it. No sibling folder is created at the
+project root: run artifacts, the run log and the dashboard state all live under
+`.api-guardrail/runs/`.
 
 ### 5.2 Python — the application under test
 
@@ -1197,7 +1194,7 @@ a dependency-free file that enforces the same two limits as `guardrail_runtime.p
 
 | It reads | It writes |
 |---|---|
-| `GUARDRAIL_RUN_ID`, `GUARDRAIL_RUN_DIR`, `GUARDRAIL_APPROVAL`, `GUARDRAIL_ROOT`, `GUARDRAIL_PROJECT_ID`, `GUARDRAIL_MAX_USD`, `GUARDRAIL_MAX_CALLS`, `GUARDRAIL_PRICING_MODE`, `GUARDRAIL_ALLOW_UNPRICED`, `GUARDRAIL_ON_BREACH` | `runtime_started.json` at start, `breach.json` on a trip, one line per call in `.api-guardrail/ledger/` |
+| `GUARDRAIL_RUN_ID`, `GUARDRAIL_RUN_DIR`, `GUARDRAIL_APPROVAL`, `GUARDRAIL_ROOT`, `GUARDRAIL_PROJECT_ID`, `GUARDRAIL_MAX_USD`, `GUARDRAIL_MAX_CALLS`, `GUARDRAIL_PRICING_MODE`, `GUARDRAIL_ALLOW_UNPRICED`, `GUARDRAIL_ON_BREACH` | `runtime_started.json` at start, `runtime.json` at exit, `breach.json` on a trip, one line per call in `.api-guardrail/ledger/` |
 
 It reads the same `.api-guardrail/config.json` and `pricing.json` (`exclude_hosts`,
 `exclude_patterns`, `daily_limits`, `custom_rules`, `overrides`).
@@ -1233,9 +1230,11 @@ those, meter explicitly: `guardrail.track('vendor::order_detail', 1)` accepts a 
 `provider::endpoint`, exactly like the Python helper.
 
 **Pricing note.** The brake resolves a URL with the project's `custom_rules` first, then
-`overrides['provider::endpoint']`. An override only applies when the URL maps to that provider,
-so give the vendor's host a `custom_rules` entry (`host_pattern`, optional `path_prefix`) when
-it is not in recost's built-in table.
+`overrides['provider::endpoint']`, then the built-in snapshot that `init` copies to
+`.api-guardrail/recost_builtin_prices.json`. An override only applies when the URL maps to
+that provider, so give the vendor's host a `custom_rules` entry (`host_pattern`, optional
+`path_prefix`) when it is not in that table. The snapshot values are rough averages for
+ranking, never a substitute for the vendor's real per-call price.
 
 **Mixed repositories.** Frontend TS/JS + backend Python: both scanners fill one inventory; wire
 both entrypoints; `check` shows `runtime wired` for each side plus `recost installed` and

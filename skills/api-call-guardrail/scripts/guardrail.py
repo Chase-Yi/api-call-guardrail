@@ -31,6 +31,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -46,12 +47,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.17.0"
+VERSION = "1.18.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
 DEFAULT_RUNS_DIR = ".api-guardrail/runs"
-LEGACY_RUNS_DIR = "logs/paid_api_runs"
 RESERVED_RUN_IDS = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} \
     | {f"lpt{i}" for i in range(1, 10)}
 ASSET_PRICES = "recost_builtin_prices.json"
@@ -59,12 +59,6 @@ RUN_LOG_NAME = "api_call_log.jsonl"
 DASHBOARD_STATE = "dashboard.json"
 MODE_COST = "cost"
 MODE_COUNT_ONLY = "count-only"
-
-
-def _is_legacy_logs_dir(value: Any) -> bool:
-    """True for the pre-1.17 default, in any separator/case style."""
-    normalized = re.sub(r"/+", "/", str(value or "").replace("\\", "/")).strip("/")
-    return normalized.lower() == LEGACY_RUNS_DIR
 
 EXIT_OK = 0
 EXIT_GATE_BLOCKED = 2
@@ -113,8 +107,10 @@ def _dashboard_answers(port: int, root: Optional[Path] = None) -> bool:
     if root is None:
         return True
     try:
+        if not isinstance(payload, dict):
+            return False
         return Path(str(payload.get("root") or "")).resolve() == Path(root).resolve()
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return False
 
 
@@ -130,10 +126,13 @@ def _show_dashboard(url: str, open_browser: bool) -> None:
 
 def _latest_run_id(paths: Paths) -> Optional[str]:
     root = paths.runs_root()
-    if not root.is_dir():
+    try:
+        if not root.is_dir():
+            return None
+        names = sorted(p.name for p in root.iterdir()
+                       if p.is_dir() and (p / "actual.json").exists())
+    except OSError:
         return None
-    names = sorted(p.name for p in root.iterdir()
-                   if p.is_dir() and (p / "actual.json").exists())
     return names[-1] if names else None
 
 
@@ -245,7 +244,7 @@ SKIP_DIRS = {
 
 SCAN_EXT = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
-    ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".env", ".json",
+    ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".env", ".json",
 }
 
 MAX_SCAN_BYTES = 2 * 1024 * 1024
@@ -375,6 +374,13 @@ def read_json(path: Path, default: Any = None, strict: bool = False) -> Any:
             _WARNED_BAD_JSON.add(str(path))
             warn(f"ignoring invalid JSON in {path}: {exc}")
         return default
+    except (UnicodeDecodeError, ValueError) as exc:
+        if strict:
+            die(f"invalid text encoding in {path}: {exc}", EXIT_USAGE)
+        if str(path) not in _WARNED_BAD_JSON:
+            _WARNED_BAD_JSON.add(str(path))
+            warn(f"ignoring unreadable text in {path}: {exc}")
+        return default
     except OSError as exc:
         if strict:
             die(f"cannot read {path}: {exc}", EXIT_USAGE)
@@ -428,6 +434,8 @@ def money(usd: Optional[float]) -> str:
         value = float(usd)
     except (TypeError, ValueError):
         return "?"
+    if not math.isfinite(value):
+        return "?"
     if value == 0:
         return "$0.00"
     if value < 0.01:
@@ -450,6 +458,8 @@ def count(n: Optional[float]) -> str:
     try:
         value = float(n)
     except (TypeError, ValueError):
+        return "?"
+    if not math.isfinite(value):
         return "?"
     if value.is_integer():
         return f"{int(value):,}"
@@ -507,6 +517,8 @@ def _whole(value: Any) -> Any:
         num = float(value)
     except (TypeError, ValueError):
         return value
+    if not math.isfinite(num):
+        return value
     return int(num) if num.is_integer() else num
 
 
@@ -516,6 +528,8 @@ def _float_arg(raw: Any, flag: str) -> float:
         value = float(raw)
     except (TypeError, ValueError):
         die(f"{flag} expects a number, got {raw!r}", EXIT_USAGE)
+    if not math.isfinite(value):
+        die(f"{flag} expects a finite number, got {raw!r}", EXIT_USAGE)
     if value < 0:
         die(f"{flag} cannot be negative (got {value:g})", EXIT_USAGE)
     return value
@@ -525,16 +539,29 @@ def _int_or_zero(value: Any) -> int:
     """A hand-edited state file must not crash a command: 0 when it is not a number."""
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _port_or_die(value: Any, flag: str = "--port") -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        die(f"{flag} expects a TCP port number", EXIT_USAGE)
+    if not 1 <= port <= 65535:
+        die(f"{flag} must be between 1 and 65535 (got {port})", EXIT_USAGE)
+    return port
 
 
 def _num(value: Any, default: float = 0.0) -> float:
     """Same idea for artifacts people edit by hand: a bad number is 0, not a traceback."""
     try:
-        return float(value)
+        result = float(value)
     except (TypeError, ValueError):
         return default
+    return result if math.isfinite(result) else default
 
 
 def python_runtime_is_wired(root: Path) -> Tuple[bool, str]:
@@ -647,21 +674,13 @@ class Paths:
         self.assets = Path(__file__).resolve().parent.parent / "assets"
         self.builtin_prices = self.assets / ASSET_PRICES
 
-    def effective_logs_dir(self) -> str:
-        """Config `logs_dir`, with the old `logs/paid_api_runs` default normalised away.
-
-        A project upgraded without re-running `init` keeps its old config.json. That
-        value must never authorise writing outside `.api-guardrail/` again.
-        """
+    def runs_root(self) -> Path:
+        """Config `logs_dir`, defaulting to the one folder the skill owns."""
         cfg = read_json(self.config, {}) or {}
         rel = cfg.get("logs_dir") or DEFAULT_RUNS_DIR
-        if not isinstance(rel, str) or not rel.strip() or _is_legacy_logs_dir(rel):
-            return DEFAULT_RUNS_DIR     # a hand-edited config must not crash every command
-        return rel.strip()
-
-    def runs_root(self) -> Path:
-        rel = self.effective_logs_dir()
-        p = Path(rel)
+        if not isinstance(rel, str) or not rel.strip():
+            rel = DEFAULT_RUNS_DIR        # a hand-edited config must not crash every command
+        p = Path(rel.strip())
         return p if p.is_absolute() else self.root / p
 
     def run_dir(self, run_id: str) -> Path:
@@ -729,12 +748,14 @@ def write_api_call_log(paths: Paths) -> Path:
     """
     root = paths.runs_root()
     out = paths.api_call_log()
-    if not root.is_dir():
+    try:
+        if not root.is_dir():
+            return out
+        run_dirs = [p for p in root.iterdir() if p.is_dir()]
+    except OSError:
         return out
     entries = []
-    for run_dir in root.iterdir():
-        if not run_dir.is_dir():
-            continue
+    for run_dir in run_dirs:
         entry = build_run_log_entry(run_dir)
         if entry:
             entries.append(entry)
@@ -754,7 +775,7 @@ def read_api_call_log(paths: Paths) -> List[Dict[str, Any]]:
     if path.exists():
         try:
             lines = path.read_text(encoding="utf-8-sig").splitlines()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             lines = []
         for line in lines:
             line = line.strip()
@@ -773,9 +794,9 @@ def read_api_call_log(paths: Paths) -> List[Dict[str, Any]]:
 # Price catalog
 # ---------------------------------------------------------------------------
 
-def _host_matches(pattern: str, host: str) -> bool:
-    pattern = (pattern or "").strip().lower()
-    host = (host or "").strip().lower()
+def _host_matches(pattern: Any, host: Any) -> bool:
+    pattern = str(pattern or "").strip().lower()
+    host = str(host or "").strip().lower()
     if not pattern or not host:
         return False
     if pattern.startswith("*."):
@@ -830,8 +851,7 @@ class PricingCatalog:
 
     # -- sources ----------------------------------------------------------
 
-    @staticmethod
-    def _load_builtin() -> List[Dict[str, Any]]:
+    def _load_builtin(self) -> List[Dict[str, Any]]:
         try:
             import recost  # type: ignore
 
@@ -850,11 +870,21 @@ class PricingCatalog:
         except Exception:
             pass
 
-        bundled = read_json(Paths().builtin_prices, {}) or {}
-        rules = bundled.get("rules", []) or []
+        bundled = read_json(self.paths.builtin_prices, {}) or {}
+        rules = bundled.get("rules", []) if isinstance(bundled, dict) else []
+        if not isinstance(rules, list) or not rules:
+            bundled = read_json(self.paths.state / ASSET_PRICES, {}) or {}
+            rules = bundled.get("rules", []) if isinstance(bundled, dict) else []
+        if not isinstance(rules, list):
+            return []
+        cleaned: List[Dict[str, Any]] = []
         for r in rules:
-            r.setdefault("source", "recost:snapshot")
-        return rules
+            if not isinstance(r, dict):
+                continue
+            entry = dict(r)
+            entry.setdefault("source", "recost:snapshot")
+            cleaned.append(entry)
+        return cleaned
 
     # -- lookups ----------------------------------------------------------
 
@@ -891,7 +921,7 @@ class PricingCatalog:
             if not _host_matches(rule.get("host_pattern", ""), host):
                 continue
             prefix = rule.get("path_prefix")
-            if prefix and not path.startswith(prefix):
+            if prefix and not path.startswith(str(prefix)):
                 continue
             provider = rule.get("provider", "unknown")
             endpoint = rule.get("endpoint") or path
@@ -910,7 +940,7 @@ class PricingCatalog:
             if not _host_matches(rule.get("host_pattern", ""), host):
                 continue
             prefix = rule.get("path_prefix")
-            if prefix and not path.startswith(prefix):
+            if prefix and not path.startswith(str(prefix)):
                 continue
             provider = rule.get("provider", "unknown")
             endpoint = rule.get("endpoint") or path
@@ -933,9 +963,10 @@ class PricingCatalog:
         if value is None:
             return None
         try:
-            return float(value)
+            price = float(value)
         except (TypeError, ValueError):
             return None
+        return price if math.isfinite(price) else None
 
     # -- reporting --------------------------------------------------------
 
@@ -2486,17 +2517,25 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
     dims = plan.get("dimensions")
     if dims is None:
         dims = []
+    if not isinstance(dims, list):
+        die("plan.dimensions must be a list", EXIT_USAGE)
     units = 1.0
     chain: List[Dict[str, Any]] = []
     for d in dims:
+        if not isinstance(d, dict):
+            die("every plan.dimensions entry must be an object", EXIT_USAGE)
         raw = d.get("count", 1)
         try:
             value = float(raw)
         except (TypeError, ValueError):
             die(f"dimension {d.get('name')!r} has non-numeric count {raw!r}", EXIT_USAGE)
+        if not math.isfinite(value):
+            die(f"dimension {d.get('name')!r} has a non-finite count {raw!r}", EXIT_USAGE)
         if value < 0:
             die(f"dimension {d.get('name')!r} has negative count", EXIT_USAGE)
         units *= value
+        if not math.isfinite(units):
+            die("plan dimensions overflow: the call count is not finite", EXIT_USAGE)
         chain.append({"name": d.get("name", "dimension"), "count": value,
                       "source": d.get("source", "")})
 
@@ -2505,16 +2544,24 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
             units = float(plan["units"])
         except (TypeError, ValueError):
             die(f"plan.units is not a number: {plan['units']!r}", EXIT_USAGE)
+        if not math.isfinite(units):
+            die(f"plan.units is not finite: {plan['units']!r}", EXIT_USAGE)
         if units < 0:
             die("plan.units is negative", EXIT_USAGE)
         chain.append({"name": "units", "count": units, "source": plan.get("units_source", "plan.units")})
+
+    endpoints = plan.get("endpoints")
+    if not isinstance(endpoints, list) or not endpoints:
+        die("plan.endpoints must be a non-empty list", EXIT_USAGE)
 
     endpoints_out: List[Dict[str, Any]] = []
     total_calls = 0.0
     total_usd = 0.0
     unpriced: List[Dict[str, str]] = []
 
-    for e in plan.get("endpoints", []) or []:
+    for e in endpoints:
+        if not isinstance(e, dict):
+            die("every plan.endpoints entry must be an object", EXIT_USAGE)
         provider = e.get("provider", "unknown")
         endpoint = e.get("endpoint", "unknown")
         try:
@@ -2522,9 +2569,13 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
         except (TypeError, ValueError):
             die(f"endpoint {provider}::{endpoint} has a non-numeric calls_per_unit "
                 f"({e.get('calls_per_unit')!r})", EXIT_USAGE)
+        if not math.isfinite(per_unit):
+            die(f"endpoint {provider}::{endpoint} has a non-finite calls_per_unit", EXIT_USAGE)
         if per_unit < 0:
             die(f"endpoint {provider}::{endpoint} has a negative calls_per_unit", EXIT_USAGE)
         calls = units * per_unit
+        if not math.isfinite(calls):
+            die(f"endpoint {provider}::{endpoint} call count overflows", EXIT_USAGE)
         price = e.get("usd_per_call")
         source = "plan"
         if price is None:
@@ -2540,13 +2591,19 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
             except (TypeError, ValueError):
                 die(f"endpoint {provider}::{endpoint} has a non-numeric usd_per_call "
                     f"({price!r})", EXIT_USAGE)
+            if not math.isfinite(price):
+                die(f"endpoint {provider}::{endpoint} has a non-finite usd_per_call", EXIT_USAGE)
             if price < 0:
                 die(f"endpoint {provider}::{endpoint} has a negative usd_per_call", EXIT_USAGE)
             usd = calls * price
+            if not math.isfinite(usd):
+                die(f"endpoint {provider}::{endpoint} cost overflows", EXIT_USAGE)
 
         total_calls += calls
         if usd is not None:
             total_usd += usd
+        if not math.isfinite(total_calls) or not math.isfinite(total_usd):
+            die("estimate overflow: totals are not finite; reduce the plan counts", EXIT_USAGE)
 
         endpoints_out.append({
             "provider": provider,
@@ -2568,8 +2625,14 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
         contingency_pct = float(plan.get("contingency_pct", 20.0))
     except (TypeError, ValueError):
         die("plan.bands and plan.contingency_pct must be numbers", EXIT_USAGE)
+    if not all(math.isfinite(x) for x in (low_factor, high_factor, contingency_pct)):
+        die("plan.bands and plan.contingency_pct must be finite numbers", EXIT_USAGE)
+    if low_factor < 0 or high_factor < 0 or contingency_pct < 0:
+        die("plan.bands and plan.contingency_pct cannot be negative", EXIT_USAGE)
     high_with_contingency = total_usd * (1.0 + contingency_pct / 100.0)
     effective_high = max(total_usd * high_factor, high_with_contingency)
+    if not math.isfinite(effective_high):
+        die("estimate bands overflow; reduce the plan counts or contingency", EXIT_USAGE)
 
     return {
         "version": SCHEMA_VERSION,
@@ -2723,12 +2786,28 @@ def verify_approval(path: Path, plan: Optional[Dict[str, Any]],
     if not isinstance(approval, dict) or not approval:
         return [f"approval file not found or unreadable: {path}"]
 
+    run_id = approval.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        problems.append("approval has no run_id")
+
+    if plan is None or not isinstance(plan, dict):
+        problems.append("approval has no readable plan -- re-run estimate + confirm")
+    elif approval.get("plan_sha256") != sha256_obj(plan):
+        problems.append("plan changed after approval (plan_sha256 mismatch) -- re-run estimate + confirm")
+
+    mode = approval.get("pricing_mode", MODE_COST)
+    if mode not in (MODE_COST, MODE_COUNT_ONLY):
+        problems.append(f"approval has an unknown pricing_mode: {mode!r}")
+
+    budget = approval.get("budget")
+    if not isinstance(budget, dict):
+        problems.append("approval has no budget object")
+    elif budget.get("max_usd") is None and budget.get("max_calls") is None:
+        problems.append("approval has no ceiling (max_usd and max_calls are both empty)")
+
     expires = parse_iso(approval.get("expires_at", ""))
     if expires and expires < datetime.now(timezone.utc):
         problems.append(f"approval expired at {approval['expires_at']}")
-
-    if plan is not None and approval.get("plan_sha256") != sha256_obj(plan):
-        problems.append("plan changed after approval (plan_sha256 mismatch) -- re-run estimate + confirm")
 
     if catalog is not None and approval.get("prices_sha256") != catalog.catalog_hash():
         problems.append("price catalog changed after approval (prices_sha256 mismatch) -- re-confirm")
@@ -2754,7 +2833,11 @@ def iter_windows(local_dir: Path, project_id: Optional[str] = None) -> Iterable[
     if not local_dir.is_dir():
         return
     pattern = f"{project_id}.jsonl" if project_id else "*.jsonl"
-    for path in sorted(local_dir.glob(pattern)):
+    try:
+        files = sorted(local_dir.glob(pattern))
+    except (OSError, ValueError):
+        return
+    for path in files:
         try:
             with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
                 for line in fh:
@@ -2853,7 +2936,8 @@ def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
 
         calls += w_calls
         usd += w_usd
-        ws, we = w.get("windowStart"), w.get("windowEnd")
+        ws = w.get("windowStart") if isinstance(w.get("windowStart"), str) else None
+        we = w.get("windowEnd") if isinstance(w.get("windowEnd"), str) else None
         first = ws if first is None or (ws and ws < first) else first
         last = we if last is None or (we and we > last) else last
         timeline.append({"window_start": ws, "window_end": we, "calls": w_calls, "usd": w_usd,
@@ -2964,9 +3048,10 @@ def _num_or_none(value: Any) -> Optional[float]:
     if value is None:
         return None
     try:
-        return float(value)
+        result = float(value)
     except (TypeError, ValueError):
         return None
+    return result if math.isfinite(result) else None
 
 
 def _cap_label(rule_doc: Dict[str, Any]) -> str:
@@ -3033,9 +3118,11 @@ def cmd_limits(args: argparse.Namespace) -> int:
     if not isinstance(raw, dict):
         raw = {}
         cfg["daily_limits"] = raw
-    raw.setdefault("default", {"max_calls": None, "max_usd": None})
-    raw.setdefault("per_endpoint", {})
-    raw.setdefault("global", {"max_calls": None, "max_usd": None})
+    for section, fallback in (("default", {"max_calls": None, "max_usd": None}),
+                              ("per_endpoint", {}),
+                              ("global", {"max_calls": None, "max_usd": None})):
+        if not isinstance(raw.get(section), dict):
+            raw[section] = dict(fallback) if isinstance(fallback, dict) else fallback
 
     changed = False
 
@@ -3047,16 +3134,16 @@ def cmd_limits(args: argparse.Namespace) -> int:
         changed = True
 
     if args.default_calls is not None:
-        raw["default"]["max_calls"] = args.default_calls
+        raw["default"]["max_calls"] = _float_arg(args.default_calls, "--default-calls")
         changed = True
     if args.default_usd is not None:
-        raw["default"]["max_usd"] = args.default_usd
+        raw["default"]["max_usd"] = _float_arg(args.default_usd, "--default-usd")
         changed = True
     if args.global_calls is not None:
-        raw["global"]["max_calls"] = args.global_calls
+        raw["global"]["max_calls"] = _float_arg(args.global_calls, "--global-calls")
         changed = True
     if args.global_usd is not None:
-        raw["global"]["max_usd"] = args.global_usd
+        raw["global"]["max_usd"] = _float_arg(args.global_usd, "--global-usd")
         changed = True
 
     for spec in (args.set or []):
@@ -3064,7 +3151,10 @@ def cmd_limits(args: argparse.Namespace) -> int:
             die("--set expects 'provider::endpoint=MAX_CALLS'", EXIT_USAGE)
         key, value = spec.split("=", 1)
         limit = _float_arg(value, "--set")
-        entry = raw["per_endpoint"].setdefault(key, {"max_calls": None, "max_usd": None})
+        entry = raw["per_endpoint"].get(key)
+        if not isinstance(entry, dict):
+            entry = {"max_calls": None, "max_usd": None}
+            raw["per_endpoint"][key] = entry
         entry["max_calls"] = limit
         changed = True
         info(f"daily cap for {key}: {count(limit)} calls/day")
@@ -3074,7 +3164,10 @@ def cmd_limits(args: argparse.Namespace) -> int:
             die("--set-usd expects 'provider::endpoint=USD'", EXIT_USAGE)
         key, value = spec.split("=", 1)
         limit = _float_arg(value, "--set-usd")
-        entry = raw["per_endpoint"].setdefault(key, {"max_calls": None, "max_usd": None})
+        entry = raw["per_endpoint"].get(key)
+        if not isinstance(entry, dict):
+            entry = {"max_calls": None, "max_usd": None}
+            raw["per_endpoint"][key] = entry
         entry["max_usd"] = limit
         changed = True
         info(f"daily cap for {key}: {money(limit)}/day")
@@ -3211,84 +3304,35 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
-def _move_merge(src: Path, dest: Path, counter: List[int]) -> None:
-    """Move `src` to `dest`, merging directories and never overwriting a file."""
-    if src.is_dir() and not src.is_symlink():
-        dest.mkdir(parents=True, exist_ok=True)
-        for item in list(src.iterdir()):
-            _move_merge(item, dest / item.name, counter)
-        try:
-            src.rmdir()
-        except OSError:
-            pass
-        return
-    if dest.exists():
-        return  # a newer artifact already sits there
-    try:
-        shutil.move(str(src), str(dest))
-        counter[0] += 1
-    except OSError as exc:
-        warn(f"could not move {src} into {dest}: {exc}")
-
-
-def _migrate_legacy_runs(paths: Paths) -> None:
-    """Move the pre-1.17 ``logs/paid_api_runs`` tree into ``.api-guardrail/runs`` once.
-
-    The skill owns exactly one directory in the project. A project initialised by an
-    older version keeps its history: the run folders move, and the legacy `logs/` folder
-    disappears when nothing else lives there.
-    """
-    legacy = paths.root / "logs" / "paid_api_runs"
-    target = paths.root / DEFAULT_RUNS_DIR
-    try:
-        if not legacy.is_dir() or legacy.resolve() == target.resolve():
-            return
-        target.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        warn(f"could not migrate logs/paid_api_runs: {exc}")
-        return
-    moved = [0]
-    for child in list(legacy.iterdir()):
-        _move_merge(child, target / child.name, moved)
-    try:
-        legacy.rmdir()
-    except OSError:
-        pass
-    try:
-        (paths.root / "logs").rmdir()
-    except OSError:
-        pass
-    if moved[0]:
-        info(f"moved {moved[0]} run artifact(s) from logs/paid_api_runs into {DEFAULT_RUNS_DIR}")
-
-
-def _ensure_run_root(paths: Paths) -> None:
-    """Upgraded projects keep their history even if `init` was never run again."""
-    if paths.effective_logs_dir() == DEFAULT_RUNS_DIR:
-        _migrate_legacy_runs(paths)
-
-
 def cmd_init(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
     try:
         paths.state.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         die(f"cannot create {paths.state}: {exc}", EXIT_USAGE)
-    if paths.effective_logs_dir() == DEFAULT_RUNS_DIR:
-        _migrate_legacy_runs(paths)   # only when the project did not choose another root
-    if paths.config.exists():
-        cfg = read_json(paths.config, {}) or {}
-        if _is_legacy_logs_dir(cfg.get("logs_dir")):
-            cfg["logs_dir"] = DEFAULT_RUNS_DIR
-            write_json(paths.config, cfg)
-            info(f"config logs_dir -> {DEFAULT_RUNS_DIR}")
-    paths.plans.mkdir(exist_ok=True)
-    paths.approvals.mkdir(exist_ok=True)
-    paths.runs_root().mkdir(parents=True, exist_ok=True)
+    try:
+        paths.plans.mkdir(exist_ok=True)
+        paths.approvals.mkdir(exist_ok=True)
+        paths.runs_root().mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        die(f"cannot create the guardrail state folders under {paths.state}: {exc}", EXIT_USAGE)
 
     gitkeep = paths.runs_root() / ".gitignore"
     if not gitkeep.exists():
-        gitkeep.write_text("*\n!.gitignore\n", encoding="utf-8")
+        try:
+            gitkeep.write_text("*\n!.gitignore\n", encoding="utf-8")
+        except OSError as exc:
+            warn(f"cannot write {gitkeep}: {exc}")
+
+    # The Node brake cannot read the installed skill's assets once it is vendored into a
+    # project, so keep a copy of the built-in price snapshot in the one state folder.
+    snapshot_src = paths.assets / ASSET_PRICES
+    snapshot_dst = paths.state / ASSET_PRICES
+    if snapshot_src.exists():
+        try:
+            shutil.copyfile(snapshot_src, snapshot_dst)
+        except OSError:
+            pass
 
     if not paths.config.exists():
         cfg = dict(DEFAULT_CONFIG)
@@ -3332,7 +3376,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
              "(scanning anyway, inventory will be written to the same place)")
     cfg = read_json(paths.config, {}) or {}
     scan_cfg = cfg.get("scan") if isinstance(cfg.get("scan"), dict) else {}
-    extra = list(scan_cfg.get("extra_call_patterns") or [])
+    declared = scan_cfg.get("extra_call_patterns") if isinstance(scan_cfg, dict) else None
+    extra = [item for item in declared if isinstance(item, dict)] \
+        if isinstance(declared, list) else []
     for regex in (getattr(args, "extra_pattern", None) or []):
         extra.append({"regex": regex, "kind": "custom-cli"})
     scanner = Scanner(paths.root, extra)
@@ -3490,12 +3536,7 @@ def cmd_price(args: argparse.Namespace) -> int:
         key, raw = args.set.split("=", 1)
         if "::" not in key:
             die("--set key must be '<provider>::<endpoint>'", EXIT_USAGE)
-        try:
-            value = float(raw)
-        except ValueError:
-            die(f"--set value is not a number: {raw!r}", EXIT_USAGE)
-        if value < 0:
-            die(f"--set value is negative: {raw!r} -- a price cannot be below zero", EXIT_USAGE)
+        value = _float_arg(raw, "--set value")
         doc = read_json(paths.pricing, {}) or {}
         if not isinstance(doc.get("overrides"), dict):
             doc["overrides"] = {}
@@ -3576,10 +3617,11 @@ def _print_daily_warnings(warnings: List[str]) -> None:
 
 def _load_plan(path: Path) -> Dict[str, Any]:
     plan = read_json(path, strict=True)
-    if not plan:
-        die(f"plan not found: {path}", EXIT_USAGE)
-    if not plan.get("endpoints"):
-        die("plan has no 'endpoints' -- nothing to estimate", EXIT_USAGE)
+    if not isinstance(plan, dict) or not plan:
+        die(f"plan not found or not an object: {path}", EXIT_USAGE)
+    endpoints = plan.get("endpoints")
+    if not isinstance(endpoints, list) or not endpoints:
+        die("plan has no 'endpoints' list -- nothing to estimate", EXIT_USAGE)
     return plan
 
 
@@ -3666,6 +3708,21 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     count_only = bool(getattr(args, "count_only", False))
     mode = MODE_COUNT_ONLY if count_only else MODE_COST
 
+    if args.budget_usd is not None:
+        args.budget_usd = _float_arg(args.budget_usd, "--budget-usd")
+    if args.budget_calls is not None:
+        args.budget_calls = _float_arg(args.budget_calls, "--budget-calls")
+        if args.budget_calls <= 0:
+            die("--budget-calls must be a positive number of calls; a ceiling of 0 would "
+                "block the very first request.", EXIT_USAGE)
+    try:
+        ttl_days = float(args.ttl_days)
+    except (TypeError, ValueError):
+        die("--ttl-days expects a number", EXIT_USAGE)
+    if not math.isfinite(ttl_days) or ttl_days <= 0:
+        die("--ttl-days must be a positive finite number of days", EXIT_USAGE)
+    args.ttl_days = ttl_days
+
     if count_only:
         if args.budget_calls is None:
             die("count-only mode needs the call ceiling the user chose: --budget-calls <N>. "
@@ -3674,9 +3731,6 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         if args.budget_usd is not None:
             die("--budget-usd has no meaning in count-only mode (no prices are known). "
                 "Drop it, or price the endpoints and confirm in cost mode.", EXIT_USAGE)
-        if float(args.budget_calls) <= 0:
-            die("--budget-calls must be a positive number of calls; a ceiling of 0 would "
-                "block the very first request.", EXIT_USAGE)
     elif est["unpriced"]:
         render_estimate(plan, est)
         print("Refusing to confirm in cost mode: the estimate contains unpriced endpoints.\n"
@@ -3766,6 +3820,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
+    port = _port_or_die(args.port)
 
     if args.approval:
         approval_path = Path(args.approval).resolve()
@@ -3779,7 +3834,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         die(f"approval not found or not an object: {approval_path}", EXIT_GATE_BLOCKED)
 
     plan_path = Path(str(approval.get("plan_path", ""))).resolve()
-    plan = read_json(plan_path) if plan_path.exists() else None
+    plan = read_json(plan_path) if plan_path.is_file() else None
     catalog = PricingCatalog(paths)
     problems = verify_approval(approval_path, plan, catalog)
     if problems:
@@ -3811,8 +3866,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print("[guardrail] Then run `guardrail.py check` to confirm the brakes are wired.")
             die("refusing to run an uninstrumented program", EXIT_UNINSTRUMENTED)
 
-    run_id = safe_run_id(approval["run_id"], "approval run_id")
-    _ensure_run_root(paths)   # upgraded project: move old artifacts before writing
+    run_id = safe_run_id(approval.get("run_id"), "approval run_id")
     run_dir = paths.run_dir(run_id)
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -3830,7 +3884,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "GUARDRAIL_RUN_DIR": str(run_dir),
         "GUARDRAIL_APPROVAL": str(approval_path),
         "GUARDRAIL_ROOT": str(paths.root),
-        "GUARDRAIL_MAX_CALLS": str(budget.get("max_calls") or ""),
+        "GUARDRAIL_MAX_CALLS": ("" if budget.get("max_calls") is None
+                                else str(budget.get("max_calls"))),
         "GUARDRAIL_ON_BREACH": str(budget.get("on_breach", "raise")),
         "GUARDRAIL_REQUIRE_APPROVAL": "1",
         "GUARDRAIL_PRICING_MODE": pricing_mode,
@@ -3903,6 +3958,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     except FileNotFoundError:
         die(f"command not found: {args.cmd[0]}", EXIT_USAGE)
         return EXIT_USAGE
+    except OSError as exc:
+        die(f"cannot start the command: {exc}", EXIT_USAGE)
+        return EXIT_USAGE
     except KeyboardInterrupt:
         exit_code = 130
 
@@ -3935,9 +3993,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             by_endpoint.append({
                 "provider": bucket.get("provider"),
                 "endpoint": bucket.get("endpoint"),
-                "calls": bucket.get("attempts", 0),
+                "calls": int(_num(bucket.get("attempts"))),
                 "errors": 0,
-                "usd": bucket.get("usd", 0.0),
+                "usd": _num(bucket.get("usd")),
                 "p95_max": 0.0,
                 "avg_latency": 0.0,
                 "usd_source": "runtime-guard",
@@ -3995,8 +4053,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("cost      : not tracked -- no unit price was known for this run; take the money "
               "from the vendor's own invoice")
     else:
+        expected_usd = scope.get("usd_expected") if isinstance(scope, dict) else None
         print(f"cost      : {money(actuals['usd'])} actual vs "
-              f"{money((approval.get('scope') or {}).get('usd_expected'))} expected")
+              f"{money(expected_usd)} expected")
     if actuals["errors"]:
         print(f"errors    : {actuals['errors']} failed requests")
     if actuals["by_endpoint"]:
@@ -4056,7 +4115,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"run log   : {shown_log}  (one line per run: window, calls, cost per endpoint)")
 
     if not args.no_dashboard:
-        ensure_dashboard(paths, run_id, args.port, open_browser=not args.no_open)
+        ensure_dashboard(paths, run_id, port, open_browser=not args.no_open)
 
     if not runtime_started:
         print()
@@ -4076,7 +4135,6 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_report(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
-    _ensure_run_root(paths)
     run_id = safe_run_id(args.run_id)
     run_dir = paths.run_dir(run_id)
     actual_doc = read_json(run_dir / "actual.json")
@@ -4165,12 +4223,12 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
-    _ensure_run_root(paths)
     run_id = safe_run_id(args.run_id) if args.run_id else None
+    port = _port_or_die(args.port)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import guardrail_dashboard as dash  # type: ignore
     try:
-        dash.serve(paths, run_id=run_id, port=args.port,
+        dash.serve(paths, run_id=run_id, port=port,
                    open_browser=not args.no_open, block=True)
     except OSError as exc:
         die(f"cannot start the dashboard: {exc} (try --port on a free port)", EXIT_USAGE)
@@ -4293,7 +4351,6 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_log(args: argparse.Namespace) -> int:
     """Every run as one row: the window it occupied, its calls, and its cost."""
     paths = Paths(args.root)
-    _ensure_run_root(paths)
     entries = read_api_call_log(paths)
     if not entries:
         die("no runs in the log yet -- `guardrail.py run` writes one line per run", EXIT_USAGE)
@@ -4338,13 +4395,16 @@ def cmd_log(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
-    _ensure_run_root(paths)
     root = paths.runs_root()
     if not root.is_dir():
         die("no runs yet -- run `guardrail.py init` then a gated run", EXIT_USAGE)
 
     rows = []
-    for run_dir in sorted([p for p in root.iterdir() if p.is_dir()], reverse=True):
+    try:
+        run_dirs = sorted([p for p in root.iterdir() if p.is_dir()], reverse=True)
+    except OSError as exc:
+        die(f"cannot read the runs directory {root}: {exc}", EXIT_USAGE)
+    for run_dir in run_dirs:
         actual = read_json(run_dir / "actual.json", {}) or {}
         approval = read_json(run_dir / "approval.json", {}) or {}
         manifest = read_json(run_dir / "manifest.json", {}) or {}

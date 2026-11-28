@@ -240,9 +240,7 @@ A call no interceptor can see is metered explicitly by the application.
 9. **Nothing is configured behind your back.** The skill writes exactly one folder inside
    your project — `.api-guardrail/` — and nothing else. It will not touch `AGENTS.md`, `CLAUDE.md`,
    `copilot-instructions.md`, Cursor rules, memory entries or startup hooks — the snippet in
-   `assets/` is there for **you** to paste. Projects from older versions are migrated: the
-   former `logs/paid_api_runs/` tree is merged into `.api-guardrail/runs/` and the empty
-   `logs/` folder is removed. See `SECURITY.md`.
+   `assets/` is there for **you** to paste. See `SECURITY.md`.
 
 ## What's inside
 

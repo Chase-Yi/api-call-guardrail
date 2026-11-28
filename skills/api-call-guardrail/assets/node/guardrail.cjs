@@ -59,7 +59,13 @@ function readJson(file, fallback) {
 
 function writeJson(file, doc) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(doc, null, 2) + '\n');
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n');
+    fs.renameSync(tmp, file);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* already renamed */ }
+  }
 }
 
 function envNumber(name) {
@@ -186,7 +192,8 @@ class DailyLedger {
           continue;
         }
         const key = String(row.k || 'unknown/unknown');
-        const cost = Number(row.u || 0) || 0;
+        let cost = Number(row.u || 0) || 0;
+        if (!Number.isFinite(cost)) cost = 0;
         this.calls.set(key, (this.calls.get(key) || 0) + 1);
         this.usd.set(key, (this.usd.get(key) || 0) + cost);
         this.totalCalls += 1;
@@ -247,7 +254,8 @@ class DailyLedger {
 
   record(key, cost) {
     if (!this.enabled) return;
-    const value = Number(cost || 0);
+    let value = Number(cost || 0);
+    if (!Number.isFinite(value)) value = 0;
     this.calls.set(key, (this.calls.get(key) || 0) + 1);
     this.usd.set(key, (this.usd.get(key) || 0) + value);
     this.totalCalls += 1;
@@ -294,14 +302,16 @@ class Guard {
     this.tripped = false;
     this.byKey = new Map();
     this.warned = false;
+    this.startedAt = isoNow();
   }
 
   priceFor(rawUrl) {
     const { host, path: pathName } = splitUrl(rawUrl);
-    for (const rule of this.customRules) {
+    const rules = [...(this.customRules || []), ...(this.builtinRules || [])];
+    for (const rule of rules) {
       if (!hostMatches(rule.host_pattern, host)) continue;
       const prefix = rule.path_prefix;
-      if (prefix && !pathName.startsWith(prefix)) continue;
+      if (prefix && !pathName.startsWith(String(prefix))) continue;
       const provider = rule.provider || 'unknown';
       const endpoint = rule.endpoint || pathName;
       let price = rule.usd_per_call === undefined || rule.usd_per_call === null
@@ -319,7 +329,8 @@ class Guard {
   priceForKey(provider, endpoint) {
     const override = overridePrice(this.overrides[`${provider}::${endpoint}`]);
     if (override !== null) return override;
-    for (const rule of this.customRules) {
+    const rules = [...(this.customRules || []), ...(this.builtinRules || [])];
+    for (const rule of rules) {
       if (rule.provider === provider && rule.endpoint === endpoint) {
         const value = Number(rule.usd_per_call);
         return rule.usd_per_call === undefined || rule.usd_per_call === null || !Number.isFinite(value)
@@ -330,8 +341,10 @@ class Guard {
   }
 
   isExcluded(rawUrl, host) {
-    if (this.excludeHosts.includes(host)) return true;
-    return this.excludePatterns.some((p) => p && (rawUrl.includes(p) || host.includes(p)));
+    const hosts = Array.isArray(this.excludeHosts) ? this.excludeHosts : [];
+    const patterns = Array.isArray(this.excludePatterns) ? this.excludePatterns : [];
+    if (hosts.includes(host)) return true;
+    return patterns.some((p) => p && (rawUrl.includes(p) || host.includes(p)));
   }
 
   before(rawUrl, method) {
@@ -468,6 +481,30 @@ function requestUrl(input) {
   return '';
 }
 
+const SAFE_RUN_ID = /^[A-Za-z0-9._-]+$/;
+
+function safeRunId(value) {
+  const text = String(value || '').trim();
+  if (!text || text === '.' || text === '..' || text.includes('..') || text.endsWith('.')) return '';
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(text)) return '';
+  return SAFE_RUN_ID.test(text) ? text : '';
+}
+
+function readBuiltinPrices(root) {
+  const candidates = [
+    path.join(root, '.api-guardrail', 'recost_builtin_prices.json'),
+    path.join(__dirname, 'recost_builtin_prices.json'),
+    path.join(__dirname, '..', 'recost_builtin_prices.json'),
+  ];
+  for (const file of candidates) {
+    const doc = readJson(file, null);
+    if (doc && typeof doc === 'object' && Array.isArray(doc.rules)) {
+      return doc.rules.filter((rule) => rule && typeof rule === 'object');
+    }
+  }
+  return [];
+}
+
 let current = null;
 
 function init(options) {
@@ -475,10 +512,18 @@ function init(options) {
   const opts = options || {};
   const env = process.env;
   const root = findRoot(env.GUARDRAIL_ROOT || opts.root);
-  const cfg = readJson(path.join(root, '.api-guardrail', 'config.json'), {}) || {};
-  const pricing = readJson(path.join(root, '.api-guardrail', 'pricing.json'), {}) || {};
+  const cfgRaw = readJson(path.join(root, '.api-guardrail', 'config.json'), {});
+  const cfg = cfgRaw && typeof cfgRaw === 'object' && !Array.isArray(cfgRaw) ? cfgRaw : {};
+  const pricingRaw = readJson(path.join(root, '.api-guardrail', 'pricing.json'), {});
+  const pricing = pricingRaw && typeof pricingRaw === 'object' && !Array.isArray(pricingRaw)
+    ? pricingRaw : {};
+  const builtinRules = readBuiltinPrices(root);
 
-  const runId = env.GUARDRAIL_RUN_ID || 'direct';
+  const rawRunId = env.GUARDRAIL_RUN_ID || '';
+  const runId = rawRunId ? safeRunId(rawRunId) : 'direct';
+  if (rawRunId && !runId) {
+    throw new GuardrailError('guardrail: GUARDRAIL_RUN_ID contains invalid path characters', 'BAD_RUN_ID');
+  }
   const approvalPath = env.GUARDRAIL_APPROVAL || '';
   let runDir = '';
   if (env.GUARDRAIL_RUN_DIR) {
@@ -486,11 +531,8 @@ function init(options) {
       ? path.resolve(env.GUARDRAIL_RUN_DIR)
       : path.resolve(root, env.GUARDRAIL_RUN_DIR);
   } else if (env.GUARDRAIL_RUN_ID) {
-    let configured = typeof cfg.logs_dir === 'string' && cfg.logs_dir.trim()
+    const configured = typeof cfg.logs_dir === 'string' && cfg.logs_dir.trim()
       ? cfg.logs_dir.trim() : '.api-guardrail/runs';
-    if (configured.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') === 'logs/paid_api_runs') {
-      configured = '.api-guardrail/runs';
-    }
     const logsRoot = path.isAbsolute(configured) ? configured : path.join(root, configured);
     runDir = path.join(logsRoot, env.GUARDRAIL_RUN_ID);
   }
@@ -516,6 +558,7 @@ function init(options) {
     excludePatterns,
     overrides: pricing.overrides && typeof pricing.overrides === 'object' ? pricing.overrides : {},
     customRules: Array.isArray(pricing.custom_rules) ? pricing.custom_rules : [],
+    builtinRules,
     daily,
   });
 
@@ -555,10 +598,36 @@ function init(options) {
   }
 
   const originals = [];
+  let runtimeWritten = false;
+
+  const writeRuntime = () => {
+    if (runtimeWritten || !runDir) return;
+    runtimeWritten = true;
+    try {
+      writeJson(path.join(runDir, 'runtime.json'), {
+        version: 1,
+        run_id: runId,
+        generated_at: isoNow(),
+        started_at: guard.startedAt || isoNow(),
+        pricing_mode: pricingMode,
+        attempts: guard.attempts,
+        unpriced_attempts: guard.unpricedAttempts,
+        usd: pricingMode === MODE_COUNT_ONLY ? null : Math.round(guard.usd * 1e6) / 1e6,
+        max_usd: guard.maxUsd,
+        max_calls: guard.maxCalls,
+        tripped: guard.tripped,
+        by_endpoint: Object.fromEntries(guard.byKey),
+        daily: guard.daily ? guard.daily.snapshot() : null,
+      });
+    } catch {
+      // the CLI reports the run from telemetry if this cannot be written
+    }
+  };
 
   // A program that simply ends must still leave telemetry behind: the Python
   // runtime does this with atexit, so the Node runtime flushes on the way out.
   const flushTelemetry = () => {
+    writeRuntime();
     if (recostHandle && typeof recostHandle.flush === 'function') {
       try {
         const pending = recostHandle.flush();
@@ -611,7 +680,7 @@ function init(options) {
     try {
       writeJson(path.join(runDir, 'runtime_started.json'), {
         version: 1,
-        run_id: env.GUARDRAIL_RUN_ID,
+        run_id: runId,
         pid: process.pid,
         started_at: isoNow(),
         runtime: 'node',
@@ -645,6 +714,15 @@ function init(options) {
       }
       for (let i = 0; i < total; i += 1) guard.before(text);
     },
+    snapshot() {
+      return {
+        attempts: guard.attempts,
+        unpriced_attempts: guard.unpricedAttempts,
+        usd: guard.usd,
+        tripped: guard.tripped,
+        by_endpoint: Object.fromEntries(guard.byKey),
+      };
+    },
     async flush() {
       if (recostHandle && typeof recostHandle.flush === 'function') {
         await recostHandle.flush();
@@ -659,6 +737,7 @@ function init(options) {
         }
       }
       originals.length = 0;
+      writeRuntime();
       if (recostHandle && typeof recostHandle.dispose === 'function') {
         try {
           await recostHandle.dispose();

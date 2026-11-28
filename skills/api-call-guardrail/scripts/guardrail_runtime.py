@@ -45,7 +45,9 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -66,7 +68,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.17.0"
+VERSION = "1.18.0"
 
 
 # ---------------------------------------------------------------------------
@@ -132,14 +134,25 @@ def _bool_env(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _finite_or_none(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
 def _float_env(name: str, default: Optional[float]) -> Optional[float]:
     raw = os.environ.get(name)
     if raw in (None, ""):
-        return default
+        return _finite_or_none(default)
     try:
-        return float(raw)
-    except ValueError:
-        return default
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _finite_or_none(default)
+    return value if math.isfinite(value) else _finite_or_none(default)
 
 
 def _int_env(value: Any, default: int) -> int:
@@ -148,6 +161,17 @@ def _int_env(value: Any, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _safe_run_id(value: Optional[str]) -> Optional[str]:
+    text = str(value or "").strip()
+    reserved = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} \
+        | {f"lpt{i}" for i in range(1, 10)}
+    if (not text or text in {".", ".."} or ".." in text or text.endswith(".")
+            or text.split(".", 1)[0].lower() in reserved
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", text)):
+        return None
+    return text
 
 
 def _find_root() -> Path:
@@ -170,9 +194,9 @@ def _split_url(url: str) -> Tuple[str, str]:
         return "", "/"
 
 
-def _host_matches(pattern: str, host: str) -> bool:
-    pattern = (pattern or "").strip().lower()
-    host = (host or "").strip().lower()
+def _host_matches(pattern: Any, host: Any) -> bool:
+    pattern = str(pattern or "").strip().lower()
+    host = str(host or "").strip().lower()
     if not pattern or not host:
         return False
     if pattern.startswith("*."):
@@ -203,14 +227,14 @@ class _Prices:
         custom = doc.get("custom_rules", [])
         self.custom_rules: List[Dict[str, Any]] = (
             [r for r in custom if isinstance(r, dict)] if isinstance(custom, list) else [])
-        self.builtin: List[Dict[str, Any]] = self._load_builtin()
+        self.builtin: List[Dict[str, Any]] = self._load_builtin(pricing_path.parent)
 
     @staticmethod
-    def _load_builtin() -> List[Dict[str, Any]]:
+    def _load_builtin(state_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
         try:
             import recost  # type: ignore
 
-            return [
+            rules = [
                 {
                     "host_pattern": r.host_pattern,
                     "path_prefix": r.path_prefix,
@@ -220,8 +244,24 @@ class _Prices:
                 }
                 for r in getattr(recost, "BUILTIN_PROVIDERS", [])
             ]
+            if rules:
+                return rules
         except Exception:
+            pass
+
+        snapshot = _read_json(
+            Path(__file__).resolve().parent.parent / "assets" / "recost_builtin_prices.json",
+            {},
+        ) or {}
+        raw_rules = snapshot.get("rules") if isinstance(snapshot, dict) else []
+        if not isinstance(raw_rules, list) or not raw_rules:
+            project_snapshot = state_dir / "recost_builtin_prices.json" if state_dir else None
+            if project_snapshot is not None:
+                snapshot = _read_json(project_snapshot, {}) or {}
+                raw_rules = snapshot.get("rules") if isinstance(snapshot, dict) else []
+        if not isinstance(raw_rules, list):
             return []
+        return [dict(rule) for rule in raw_rules if isinstance(rule, dict)]
 
     def resolve_url(self, url: str) -> Tuple[Optional[Dict[str, Any]], str, str]:
         host, path = _split_url(url)
@@ -229,7 +269,7 @@ class _Prices:
             if not _host_matches(rule.get("host_pattern", ""), host):
                 continue
             prefix = rule.get("path_prefix")
-            if prefix and not path.startswith(prefix):
+            if prefix and not path.startswith(str(prefix)):
                 continue
             provider = rule.get("provider", "unknown")
             endpoint = rule.get("endpoint") or path
@@ -243,7 +283,7 @@ class _Prices:
             if not _host_matches(rule.get("host_pattern", ""), host):
                 continue
             prefix = rule.get("path_prefix")
-            if prefix and not path.startswith(prefix):
+            if prefix and not path.startswith(str(prefix)):
                 continue
             provider = rule.get("provider", "unknown")
             endpoint = rule.get("endpoint") or path
@@ -260,17 +300,30 @@ class _Prices:
         override = self.overrides.get(f"{provider}::{endpoint}")
         if isinstance(override, dict) and override.get("usd_per_call") is not None:
             try:
-                return float(override["usd_per_call"])
+                price = float(override["usd_per_call"])
             except (TypeError, ValueError):
                 return None
+            return price if math.isfinite(price) else None
         for rule in self.custom_rules:
             if rule.get("provider") == provider and rule.get("endpoint") == endpoint:
                 value = rule.get("usd_per_call")
-                return float(value) if value is not None else None
+                if value is None:
+                    return None
+                try:
+                    price = float(value)
+                except (TypeError, ValueError):
+                    return None
+                return price if math.isfinite(price) else None
         for rule in self.builtin:
             if rule.get("provider") == provider and rule.get("endpoint") == endpoint:
                 value = rule.get("usd_per_call")
-                return float(value) if value is not None else None
+                if value is None:
+                    return None
+                try:
+                    price = float(value)
+                except (TypeError, ValueError):
+                    return None
+                return price if math.isfinite(price) else None
         return None
 
 
@@ -306,9 +359,11 @@ def _clean_rule(raw: Any) -> Dict[str, Optional[float]]:
         if value is None:
             continue
         try:
-            out[field_name] = float(value)
+            number = float(value)
         except (TypeError, ValueError):
             continue
+        if math.isfinite(number):
+            out[field_name] = number
     return out
 
 
@@ -379,6 +434,8 @@ class DailyLedger:
                     try:
                         cost = float(row.get("u", 0.0) or 0.0)
                     except (TypeError, ValueError):
+                        cost = 0.0
+                    if not math.isfinite(cost):
                         cost = 0.0
                     self.calls[key] = self.calls.get(key, 0) + 1
                     self.usd[key] = self.usd.get(key, 0.0) + cost
@@ -459,7 +516,12 @@ class DailyLedger:
     def record(self, key: str, cost: Optional[float]) -> None:
         if not self.enabled:
             return
-        value = float(cost or 0.0)
+        try:
+            value = float(cost or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if not math.isfinite(value):
+            value = 0.0
         with self._lock:
             self.calls[key] = self.calls.get(key, 0) + 1
             self.usd[key] = self.usd.get(key, 0.0) + value
@@ -536,19 +598,26 @@ class BudgetGuard:
                 price = float(entry["usd_per_call"])
             except (TypeError, ValueError):
                 price = None
+            if price is not None and not math.isfinite(price):
+                price = None
         override = self.prices.overrides.get(f"{provider}::{endpoint}")
         if isinstance(override, dict) and override.get("usd_per_call") is not None:
             try:
                 price = float(override["usd_per_call"])
             except (TypeError, ValueError):
-                pass
+                price = None
+            if price is not None and not math.isfinite(price):
+                price = None
         return price, provider, endpoint
 
     def is_excluded(self, url: str, host: str) -> bool:
-        if host in self.exclude_hosts:
+        hosts = self.exclude_hosts if isinstance(self.exclude_hosts, list) else []
+        patterns = self.exclude_patterns if isinstance(self.exclude_patterns, list) else []
+        if host in hosts:
             return True
-        for pattern in self.exclude_patterns:
-            if pattern and (pattern in url or pattern in host):
+        for pattern in patterns:
+            text = str(pattern or "")
+            if text and (text in url or text in host):
                 return True
         return False
 
@@ -663,11 +732,16 @@ class BudgetGuard:
 
         ``target`` is either a URL or ``provider::endpoint``.
         """
-        total = max(0, int(n))
-        if url:
+        try:
+            total = max(0, int(n))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise GuardrailError(f"guardrail.track(): n must be an integer, got {n!r}") from exc
+        if url is not None:
             for _ in range(total):
-                self.before_request(url)
+                self.before_request(str(url))
             return
+        if not isinstance(target, str) or not target.strip():
+            raise GuardrailError("guardrail.track(): target must be a URL or provider::endpoint")
         if "::" in target:
             provider, endpoint = target.split("::", 1)
             for _ in range(total):
@@ -749,8 +823,10 @@ class BudgetGuard:
                 guard.before_request(full, str(method).upper())
             except (BudgetExceeded, UnpricedCall):
                 raise
-            except Exception:
-                pass
+            except Exception as exc:  # fail closed: an unaccounted request must not leave
+                raise BudgetExceeded(
+                    f"guardrail: could not account for {method} {url} ({exc}); request blocked"
+                ) from exc
             return original(self_pool, method, url, *args, **kwargs)
 
         pool_cls.urlopen = _patched  # type: ignore[assignment]
@@ -769,8 +845,11 @@ class BudgetGuard:
                                      str(getattr(request, "method", "GET")).upper())
             except (BudgetExceeded, UnpricedCall):
                 raise
-            except Exception:
-                pass
+            except Exception as exc:  # fail closed
+                raise BudgetExceeded(
+                    f"guardrail: could not account for {getattr(request, 'method', 'GET')} "
+                    f"{getattr(request, 'url', '')} ({exc}); request blocked"
+                ) from exc
             return sync_original(self_client, request, *args, **kwargs)
 
         httpx.Client.send = _sync  # type: ignore[assignment]
@@ -784,8 +863,11 @@ class BudgetGuard:
                                      str(getattr(request, "method", "GET")).upper())
             except (BudgetExceeded, UnpricedCall):
                 raise
-            except Exception:
-                pass
+            except Exception as exc:  # fail closed
+                raise BudgetExceeded(
+                    f"guardrail: could not account for {getattr(request, 'method', 'GET')} "
+                    f"{getattr(request, 'url', '')} ({exc}); request blocked"
+                ) from exc
             return await async_original(self_client, request, *args, **kwargs)
 
         httpx.AsyncClient.send = _async  # type: ignore[assignment]
@@ -802,8 +884,10 @@ class BudgetGuard:
                 guard.before_request(str(url), str(method).upper())
             except (BudgetExceeded, UnpricedCall):
                 raise
-            except Exception:
-                pass
+            except Exception as exc:  # fail closed
+                raise BudgetExceeded(
+                    f"guardrail: could not account for {method} {url} ({exc}); request blocked"
+                ) from exc
             return await original(self_session, method, url, *args, **kwargs)
 
         aiohttp.ClientSession._request = _request  # type: ignore[assignment]
@@ -962,9 +1046,13 @@ def start(
         root = _find_root()
         state = root / ".api-guardrail"
         config = _read_json(state / "config.json", {}) or {}
+        if not isinstance(config, dict):
+            config = {}
         prices = _Prices(state / "pricing.json")
 
         run_id = os.environ.get("GUARDRAIL_RUN_ID") or f"adhoc-{int(time.time())}-{os.getpid()}"
+        if os.environ.get("GUARDRAIL_RUN_ID") and _safe_run_id(run_id) is None:
+            raise GuardrailError("guardrail: GUARDRAIL_RUN_ID contains invalid path characters")
         run_dir_env = os.environ.get("GUARDRAIL_RUN_DIR")
         if run_dir_env:
             run_dir = Path(run_dir_env)
@@ -972,11 +1060,14 @@ def start(
                 run_dir = root / run_dir
         else:
             runs_dir = config.get("logs_dir") or ".api-guardrail/runs"
-            if str(runs_dir).replace("\\", "/").strip("/") == "logs/paid_api_runs":
-                runs_dir = ".api-guardrail/runs"   # never recreate the pre-1.17 default
+            if not isinstance(runs_dir, str) or not runs_dir.strip():
+                runs_dir = ".api-guardrail/runs"
             runs_root = Path(runs_dir) if Path(runs_dir).is_absolute() else root / runs_dir
             run_dir = runs_root / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise GuardrailError(f"guardrail: cannot create run directory {run_dir}: {exc}") from exc
 
         # -- approval -----------------------------------------------------
         approval: Optional[Dict[str, Any]] = None
@@ -985,7 +1076,7 @@ def start(
         candidates.append(run_dir / "approval.json")
         for candidate in candidates:
             doc = _read_json(candidate)
-            if doc:
+            if isinstance(doc, dict) and doc:
                 approval = doc
                 break
 
@@ -1005,21 +1096,39 @@ def start(
 
         if approval is not None:
             expires = approval.get("expires_at", "")
-            if expires:
+            if isinstance(expires, str) and expires:
                 try:
                     exp = datetime.fromisoformat(expires.replace("Z", "+00:00"))
                     if exp < datetime.now(timezone.utc):
                         raise ApprovalRequired(f"guardrail: approval expired at {expires}")
-                except ValueError:
+                except (TypeError, ValueError):
                     pass
 
         budget = (approval or {}).get("budget", {}) or {}
+        if not isinstance(budget, dict):
+            budget = {}
         resolved_max_usd = max_usd if max_usd is not None else _float_env(
             "GUARDRAIL_MAX_USD", budget.get("max_usd"))
         resolved_max_calls = max_calls if max_calls is not None else _float_env(
             "GUARDRAIL_MAX_CALLS", budget.get("max_calls"))
+        for value, name in ((resolved_max_usd, "max_usd"), (resolved_max_calls, "max_calls")):
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise GuardrailError(f"guardrail: {name} must be a finite non-negative number") from exc
+            if not math.isfinite(number) or number < 0:
+                raise GuardrailError(f"guardrail: {name} must be a finite non-negative number")
+            if name == "max_usd":
+                resolved_max_usd = number
+            else:
+                resolved_max_calls = number
+        config_budget = config.get("budget")
+        if not isinstance(config_budget, dict):
+            config_budget = {}
         resolved_on_breach = on_breach or os.environ.get("GUARDRAIL_ON_BREACH") \
-            or budget.get("on_breach") or config.get("budget", {}).get("on_breach", "raise")
+            or budget.get("on_breach") or config_budget.get("on_breach", "raise")
         resolved_pricing_mode = (os.environ.get("GUARDRAIL_PRICING_MODE")
                                  or (approval or {}).get("pricing_mode") or "cost")
         # In count-only mode no prices exist by definition. Blocking every unpriced call
@@ -1043,6 +1152,14 @@ def start(
             enabled=daily_enabled,
         ).load()
 
+        def _str_list(value: Any, fallback: List[str]) -> List[str]:
+            if not isinstance(value, list):
+                return list(fallback)
+            return [str(item) for item in value if isinstance(item, (str, int, float))]
+
+        recost_cfg = config.get("recost")
+        if not isinstance(recost_cfg, dict):
+            recost_cfg = {}
         guard = BudgetGuard(
             prices=prices,
             run_id=run_id,
@@ -1051,8 +1168,8 @@ def start(
             max_calls=resolved_max_calls,
             on_breach=str(resolved_on_breach),
             block_unpriced=resolved_block_unpriced,
-            exclude_hosts=list(config.get("exclude_hosts", ["localhost", "127.0.0.1"])),
-            exclude_patterns=list(config.get("exclude_patterns", [])),
+            exclude_hosts=_str_list(config.get("exclude_hosts"), ["localhost", "127.0.0.1"]),
+            exclude_patterns=_str_list(config.get("exclude_patterns"), []),
             daily=daily_ledger,
             pricing_mode=str(resolved_pricing_mode),
         )
@@ -1063,7 +1180,7 @@ def start(
         # never appears in telemetry as a failed-but-billed call.
         recost_handle = None
         recost_available = False
-        if enable_recost and config.get("recost", {}).get("enabled", True):
+        if enable_recost and recost_cfg.get("enabled", True):
             try:
                 import recost  # type: ignore
                 from recost import ProviderDef, RecostConfig  # type: ignore
@@ -1089,9 +1206,9 @@ def start(
                     environment=f"run:{run_id}",                    # <- run attribution
                     local_transport="file",
                     flush_interval_ms=_int_env(
-                        config.get("recost", {}).get("flush_interval_ms", 1000), 1000),
-                    exclude_hosts=list(config.get("exclude_hosts", ["localhost", "127.0.0.1"])),
-                    exclude_patterns=list(config.get("exclude_patterns", [])),
+                        recost_cfg.get("flush_interval_ms", 1000), 1000),
+                    exclude_hosts=_str_list(config.get("exclude_hosts"), ["localhost", "127.0.0.1"]),
+                    exclude_patterns=_str_list(config.get("exclude_patterns"), []),
                     custom_providers=custom,
                     debug=debug,
                 ))
