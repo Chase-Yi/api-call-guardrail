@@ -1,5 +1,15 @@
 # api-cost-guardrail
 
+<a href="https://skills.sh/Chase-Yi/api-cost-guardrail/api-cost-guardrail"><img alt="skills.sh" src="https://img.shields.io/badge/skills.sh-api--cost--guardrail-3c1f76"></a>
+
+<!--
+Why a shields badge and not the official one: https://skills.sh/b/chase-yi/api-cost-guardrail
+renders "resource not found" until the skill has at least one recorded install. Once the
+install count registers, swap the line above for:
+
+<a href="https://skills.sh/chase-yi/api-cost-guardrail/api-cost-guardrail"><img alt="skills.sh" src="https://skills.sh/b/chase-yi/api-cost-guardrail" height="28"></a>
+-->
+
 **A skill that teaches a coding agent to prove what a program will cost before it runs — and what it actually cost afterwards.**
 
 Built on the [`recost`](https://pypi.org/project/recost/) Python SDK for runtime interception, wrapped in a two-level spend brake, a parameter-free approval flow, and a local dashboard that opens after every run.
