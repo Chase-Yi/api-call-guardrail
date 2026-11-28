@@ -68,7 +68,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.18.0"
+VERSION = "1.19.1"
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +134,22 @@ def _bool_env(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _safe_print(text: str, **kwargs: Any) -> None:
+    """Print a guardrail message without letting a cp1252 console kill accounting.
+
+    Endpoint names and URLs can contain non-ASCII characters. A UnicodeEncodeError
+    from ``print`` used to be caught by the HTTP wrapper as a failed accounting
+    step, turning a valid request into a false BudgetExceeded.
+    """
+    try:
+        print(text, **kwargs)
+    except UnicodeEncodeError:
+        try:
+            print(text.encode("ascii", "backslashreplace").decode("ascii"), **kwargs)
+        except Exception:
+            pass
+
+
 def _finite_or_none(value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
@@ -163,11 +179,67 @@ def _int_env(value: Any, default: int) -> int:
         return default
 
 
+def _config_enabled(value: Any, default: bool = True) -> bool:
+    """Read a boolean flag from hand-edited config, accepting "false"/"0"/"off"."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "off", "disabled"}
+    return default
+
+
+def _parse_approval_expiry(value: Any) -> Optional[datetime]:
+    """Parse an approval expiry without letting a malformed value crash/fail open.
+
+    Returns an aware UTC datetime, or None when the value is missing or invalid.
+    The caller treats None as a hard approval failure.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _ceiling_value(raw: Any, name: str) -> Optional[float]:
+    """Validate one run ceiling from an env var, approval or config.
+
+    ``None``/empty means unset. Anything else must be a finite, non-negative
+    number; treating an invalid value as None would silently remove the brake.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    if isinstance(raw, bool):
+        raise GuardrailError(f"guardrail: {name} must be a finite non-negative number")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise GuardrailError(
+            f"guardrail: {name} must be a finite non-negative number"
+        ) from exc
+    if not math.isfinite(value) or value < 0:
+        raise GuardrailError(
+            f"guardrail: {name} must be a finite non-negative number"
+        )
+    return value
+
+
 def _safe_run_id(value: Optional[str]) -> Optional[str]:
     text = str(value or "").strip()
     reserved = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} \
         | {f"lpt{i}" for i in range(1, 10)}
-    if (not text or text in {".", ".."} or ".." in text or text.endswith(".")
+    if (not text or len(text) > 120 or text in {".", ".."} or ".." in text
+            or text.endswith(".")
             or text.split(".", 1)[0].lower() in reserved
             or not re.fullmatch(r"[A-Za-z0-9._-]+", text)):
         return None
@@ -192,6 +264,32 @@ def _split_url(url: str) -> Tuple[str, str]:
         return (p.hostname or "").lower(), (p.path or "/")
     except Exception:
         return "", "/"
+
+
+def _redact_url_text(value: Any) -> str:
+    """Remove credentials from a URL before it appears in an error/breach file.
+
+    A paid API often carries its key in the query string. The breaker's messages
+    and `breach.json` are read by agents and dashboards, so they must not become
+    a second copy of that key.
+    """
+    text = str(value or "")
+    text = re.sub(r"(://)[^/@\s]+@", r"\1***@", text)
+    # Scheme-less DSNs (`user:pass@host`) and header values are also common.
+    text = re.sub(r"\b([A-Za-z0-9._%+\-]+):([^@\s/]+)@([A-Za-z0-9.\-]+)",
+                  r"\1:***@\3", text)
+    text = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/\-=]+", r"\1 ***", text)
+
+    def query(match: "re.Match[str]") -> str:
+        name, val = match.group(2), match.group(3)
+        secret = re.search(
+            r"(?i)(key|token|secret|password|passwd|credential|auth|sig|session|cookie)",
+            name)
+        return f"{match.group(1)}{name}={'***' if secret else val}"
+
+    text = re.sub(
+        r"([?&#;])([A-Za-z0-9_.\-]+)=([^&#;\s]+)", query, text)
+    return text
 
 
 def _host_matches(pattern: Any, host: Any) -> bool:
@@ -297,33 +395,25 @@ class _Prices:
 
     def resolve_key(self, provider: str, endpoint: str) -> Optional[float]:
         """Price a ``provider::endpoint`` pair directly, without a URL."""
-        override = self.overrides.get(f"{provider}::{endpoint}")
-        if isinstance(override, dict) and override.get("usd_per_call") is not None:
+        def valid(value: Any) -> Optional[float]:
+            if value is None or isinstance(value, bool):
+                return None
             try:
-                price = float(override["usd_per_call"])
+                price = float(value)
             except (TypeError, ValueError):
                 return None
-            return price if math.isfinite(price) else None
+            # A negative price must never offset spend already counted.
+            return price if math.isfinite(price) and price >= 0 else None
+
+        override = self.overrides.get(f"{provider}::{endpoint}")
+        if isinstance(override, dict) and override.get("usd_per_call") is not None:
+            return valid(override.get("usd_per_call"))
         for rule in self.custom_rules:
             if rule.get("provider") == provider and rule.get("endpoint") == endpoint:
-                value = rule.get("usd_per_call")
-                if value is None:
-                    return None
-                try:
-                    price = float(value)
-                except (TypeError, ValueError):
-                    return None
-                return price if math.isfinite(price) else None
+                return valid(rule.get("usd_per_call"))
         for rule in self.builtin:
             if rule.get("provider") == provider and rule.get("endpoint") == endpoint:
-                value = rule.get("usd_per_call")
-                if value is None:
-                    return None
-                try:
-                    price = float(value)
-                except (TypeError, ValueError):
-                    return None
-                return price if math.isfinite(price) else None
+                return valid(rule.get("usd_per_call"))
         return None
 
 
@@ -350,7 +440,12 @@ def _local_today() -> str:
 
 
 def _clean_rule(raw: Any) -> Dict[str, Optional[float]]:
-    """Normalise one daily rule to {max_calls, max_usd}."""
+    """Normalise one daily rule to {max_calls, max_usd}.
+
+    A non-empty value that is not a finite non-negative number is rejected:
+    silently dropping it would turn a typo into "no daily cap" and fail open.
+    Empty strings are treated as unset so hand-edited templates remain usable.
+    """
     out: Dict[str, Optional[float]] = {"max_calls": None, "max_usd": None}
     if not isinstance(raw, dict):
         return out
@@ -358,12 +453,21 @@ def _clean_rule(raw: Any) -> Dict[str, Optional[float]]:
         value = raw.get(field_name)
         if value is None:
             continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if isinstance(value, bool):
+            raise GuardrailError(
+                f"guardrail: daily_limits.{field_name} must be a finite non-negative number")
         try:
             number = float(value)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(number):
-            out[field_name] = number
+        except (TypeError, ValueError) as exc:
+            raise GuardrailError(
+                f"guardrail: daily_limits.{field_name} must be a finite non-negative number"
+            ) from exc
+        if not math.isfinite(number) or number < 0:
+            raise GuardrailError(
+                f"guardrail: daily_limits.{field_name} must be a finite non-negative number")
+        out[field_name] = number
     return out
 
 
@@ -435,7 +539,9 @@ class DailyLedger:
                         cost = float(row.get("u", 0.0) or 0.0)
                     except (TypeError, ValueError):
                         cost = 0.0
-                    if not math.isfinite(cost):
+                    # Negative rows would refund the day and defeat the cap; a
+                    # corrupted journal is treated as zero cost, never a credit.
+                    if not math.isfinite(cost) or cost < 0:
                         cost = 0.0
                     self.calls[key] = self.calls.get(key, 0) + 1
                     self.usd[key] = self.usd.get(key, 0.0) + cost
@@ -452,7 +558,9 @@ class DailyLedger:
             if self._fh is None:
                 path = self.journal_path()
                 path.parent.mkdir(parents=True, exist_ok=True)
-                self._fh = path.open("a", encoding="utf-8", newline="\n")
+                # Line-buffered: a crash/kill must not lose calls that were already
+                # counted in this process, or the next process gets a fresh allowance.
+                self._fh = path.open("a", encoding="utf-8", newline="\n", buffering=1)
             import json as _json
             self._fh.write(_json.dumps({
                 "t": _now_iso(), "k": key, "u": round(cost, 6), "r": self.run_id,
@@ -520,7 +628,7 @@ class DailyLedger:
             value = float(cost or 0.0)
         except (TypeError, ValueError):
             value = 0.0
-        if not math.isfinite(value):
+        if not math.isfinite(value) or value < 0:
             value = 0.0
         with self._lock:
             self.calls[key] = self.calls.get(key, 0) + 1
@@ -598,7 +706,7 @@ class BudgetGuard:
                 price = float(entry["usd_per_call"])
             except (TypeError, ValueError):
                 price = None
-            if price is not None and not math.isfinite(price):
+            if price is not None and (not math.isfinite(price) or price < 0):
                 price = None
         override = self.prices.overrides.get(f"{provider}::{endpoint}")
         if isinstance(override, dict) and override.get("usd_per_call") is not None:
@@ -606,7 +714,7 @@ class BudgetGuard:
                 price = float(override["usd_per_call"])
             except (TypeError, ValueError):
                 price = None
-            if price is not None and not math.isfinite(price):
+            if price is not None and (not math.isfinite(price) or price < 0):
                 price = None
         return price, provider, endpoint
 
@@ -631,14 +739,16 @@ class BudgetGuard:
         if self.is_excluded(url, host):
             return
         price, provider, endpoint = self.price_for(url)
-        self._account(provider, endpoint, price, method, url)
+        # Only the message label is redacted; pricing already used the real URL.
+        self._account(provider, endpoint, price, method, _redact_url_text(url))
 
     def before_key(self, provider: str, endpoint: str, method: str = "CALL") -> None:
         """Meter a call identified by ``provider::endpoint`` rather than by URL."""
         if not self.enabled:
             return
         price = self.prices.resolve_key(provider, endpoint)
-        self._account(provider, endpoint, price, method, f"{provider}::{endpoint}")
+        self._account(provider, endpoint, price, method,
+                      _redact_url_text(f"{provider}::{endpoint}"))
 
     def _account(self, provider: str, endpoint: str, price: Optional[float],
                  method: str, label: str) -> None:
@@ -670,8 +780,16 @@ class BudgetGuard:
                     self._write_breach("daily_limit", str(exc),
                                        {"daily": self.daily.snapshot()})
                     if self.on_breach == "exit":
-                        print(f"[guardrail] {exc} Exiting with code 4.", flush=True)
+                        _safe_print(f"[guardrail] {exc} Exiting with code 4.", flush=True)
                         self._snapshot()
+                        # os._exit() skips atexit: flush the ledger before dying, or
+                        # the calls that led to this breach may be lost and the next
+                        # process would get a fresh daily allowance.
+                        if self.daily is not None:
+                            try:
+                                self.daily.close()
+                            except Exception:
+                                pass
                         os._exit(4)
                     raise
 
@@ -695,8 +813,13 @@ class BudgetGuard:
                     f"{reason[0]}. Blocked {method} {label}."
                 )
                 if self.on_breach == "exit":
-                    print(f"[guardrail] {message} Exiting with code 4.", flush=True)
+                    _safe_print(f"[guardrail] {message} Exiting with code 4.", flush=True)
                     self._snapshot()
+                    if self.daily is not None:
+                        try:
+                            self.daily.close()
+                        except Exception:
+                            pass
                     os._exit(4)
                 raise BudgetExceeded(message)
 
@@ -714,12 +837,12 @@ class BudgetGuard:
                 if not self._warned:
                     self._warned = True
                     if self.pricing_mode == "count-only":
-                        print(f"[guardrail] count-only run: {key} has no price; calls are "
-                              f"counted against the call ceiling, cost is not tracked",
-                              flush=True)
+                        _safe_print(f"[guardrail] count-only run: {key} has no price; calls are "
+                                    f"counted against the call ceiling, cost is not tracked",
+                                    flush=True)
                     else:
-                        print(f"[guardrail] WARNING: unpriced endpoint {key}; "
-                              f"counting as $0.00", flush=True)
+                        _safe_print(f"[guardrail] WARNING: unpriced endpoint {key}; "
+                                    f"counting as $0.00", flush=True)
             else:
                 self.usd += price
                 bucket["usd"] += price
@@ -732,6 +855,8 @@ class BudgetGuard:
 
         ``target`` is either a URL or ``provider::endpoint``.
         """
+        if not self.enabled:
+            return
         try:
             total = max(0, int(n))
         except (TypeError, ValueError, OverflowError) as exc:
@@ -797,8 +922,8 @@ class BudgetGuard:
         except Exception:
             pass
         if not installed:
-            print("[guardrail] WARNING: no HTTP library found to wrap "
-                  "(requests/httpx/aiohttp). Use guardrail.track() manually.", flush=True)
+            _safe_print("[guardrail] WARNING: no HTTP library found to wrap "
+                        "(requests/httpx/aiohttp). Use guardrail.track() manually.", flush=True)
 
     def uninstall(self) -> None:
         for owner, attr, original in reversed(self._patches):
@@ -825,7 +950,8 @@ class BudgetGuard:
                 raise
             except Exception as exc:  # fail closed: an unaccounted request must not leave
                 raise BudgetExceeded(
-                    f"guardrail: could not account for {method} {url} ({exc}); request blocked"
+                    f"guardrail: could not account for {method} "
+                    f"{_redact_url_text(url)} ({exc}); request blocked"
                 ) from exc
             return original(self_pool, method, url, *args, **kwargs)
 
@@ -848,7 +974,7 @@ class BudgetGuard:
             except Exception as exc:  # fail closed
                 raise BudgetExceeded(
                     f"guardrail: could not account for {getattr(request, 'method', 'GET')} "
-                    f"{getattr(request, 'url', '')} ({exc}); request blocked"
+                    f"{_redact_url_text(getattr(request, 'url', ''))} ({exc}); request blocked"
                 ) from exc
             return sync_original(self_client, request, *args, **kwargs)
 
@@ -866,7 +992,7 @@ class BudgetGuard:
             except Exception as exc:  # fail closed
                 raise BudgetExceeded(
                     f"guardrail: could not account for {getattr(request, 'method', 'GET')} "
-                    f"{getattr(request, 'url', '')} ({exc}); request blocked"
+                    f"{_redact_url_text(getattr(request, 'url', ''))} ({exc}); request blocked"
                 ) from exc
             return await async_original(self_client, request, *args, **kwargs)
 
@@ -886,7 +1012,8 @@ class BudgetGuard:
                 raise
             except Exception as exc:  # fail closed
                 raise BudgetExceeded(
-                    f"guardrail: could not account for {method} {url} ({exc}); request blocked"
+                    f"guardrail: could not account for {method} "
+                    f"{_redact_url_text(url)} ({exc}); request blocked"
                 ) from exc
             return await original(self_session, method, url, *args, **kwargs)
 
@@ -1037,7 +1164,10 @@ def start(
     global _runtime
 
     if _bool_env("GUARDRAIL_DISABLE"):
-        return _make_noop()
+        with _lock:
+            if _runtime is None:
+                _runtime = _make_noop()
+            return _runtime
 
     with _lock:
         if _runtime is not None:
@@ -1080,8 +1210,9 @@ def start(
                 approval = doc
                 break
 
-        need_approval = (config.get("require_approval", True)
-                         if require_approval is None else require_approval)
+        need_approval = _config_enabled(
+            config.get("require_approval") if require_approval is None else require_approval,
+            True)
         if _bool_env("GUARDRAIL_REQUIRE_APPROVAL"):
             need_approval = True
 
@@ -1094,49 +1225,66 @@ def start(
                 "Set GUARDRAIL_ALLOW_UNGATED=1 only for a deliberate, non-billable smoke run."
             )
 
+        budget: Dict[str, Any] = {}
         if approval is not None:
-            expires = approval.get("expires_at", "")
-            if isinstance(expires, str) and expires:
-                try:
-                    exp = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-                    if exp < datetime.now(timezone.utc):
-                        raise ApprovalRequired(f"guardrail: approval expired at {expires}")
-                except (TypeError, ValueError):
-                    pass
+            expires_raw = approval.get("expires_at")
+            expires = _parse_approval_expiry(expires_raw)
+            if expires is None:
+                raise ApprovalRequired(
+                    "guardrail: approval has no valid expires_at timestamp; re-run confirm")
+            if expires < datetime.now(timezone.utc):
+                raise ApprovalRequired(f"guardrail: approval expired at {expires_raw}")
+            raw_budget = approval.get("budget")
+            if not isinstance(raw_budget, dict):
+                raise ApprovalRequired("guardrail: approval has no budget object")
+            budget = raw_budget
+            # Validate both stored ceilings even when the environment overrides
+            # one of them: a malformed approval must never be treated as valid.
+            for field_name in ("max_usd", "max_calls"):
+                _ceiling_value(budget.get(field_name), f"approval budget.{field_name}")
+            if budget.get("max_usd") is None and budget.get("max_calls") is None:
+                raise ApprovalRequired("guardrail: approval has no ceiling")
 
-        budget = (approval or {}).get("budget", {}) or {}
-        if not isinstance(budget, dict):
-            budget = {}
-        resolved_max_usd = max_usd if max_usd is not None else _float_env(
-            "GUARDRAIL_MAX_USD", budget.get("max_usd"))
-        resolved_max_calls = max_calls if max_calls is not None else _float_env(
-            "GUARDRAIL_MAX_CALLS", budget.get("max_calls"))
-        for value, name in ((resolved_max_usd, "max_usd"), (resolved_max_calls, "max_calls")):
-            if value is None:
-                continue
-            try:
-                number = float(value)
-            except (TypeError, ValueError) as exc:
-                raise GuardrailError(f"guardrail: {name} must be a finite non-negative number") from exc
-            if not math.isfinite(number) or number < 0:
-                raise GuardrailError(f"guardrail: {name} must be a finite non-negative number")
-            if name == "max_usd":
-                resolved_max_usd = number
-            else:
-                resolved_max_calls = number
         config_budget = config.get("budget")
         if not isinstance(config_budget, dict):
             config_budget = {}
+
+        def _resolve_ceiling(name: str, explicit: Optional[float], stored: Any,
+                             configured: Any) -> Optional[float]:
+            if explicit is not None:
+                return _ceiling_value(explicit, name)
+            env_name = "GUARDRAIL_MAX_USD" if name == "max_usd" else "GUARDRAIL_MAX_CALLS"
+            env_raw = os.environ.get(env_name)
+            if env_raw is not None and env_raw.strip() != "":
+                return _ceiling_value(env_raw, name)
+            if approval is not None:
+                return _ceiling_value(stored, name)
+            return _ceiling_value(configured, name)
+
+        resolved_max_usd = _resolve_ceiling(
+            "max_usd", max_usd, budget.get("max_usd"), config_budget.get("default_max_usd"))
+        resolved_max_calls = _resolve_ceiling(
+            "max_calls", max_calls, budget.get("max_calls"), config_budget.get("default_max_calls"))
+        if approval is not None and resolved_max_usd is None and resolved_max_calls is None:
+            raise ApprovalRequired("guardrail: approval has no active ceiling")
+
         resolved_on_breach = on_breach or os.environ.get("GUARDRAIL_ON_BREACH") \
             or budget.get("on_breach") or config_budget.get("on_breach", "raise")
+        resolved_on_breach = str(resolved_on_breach).strip().lower()
+        if resolved_on_breach not in {"raise", "exit"}:
+            raise GuardrailError("guardrail: on_breach must be 'raise' or 'exit'")
         resolved_pricing_mode = (os.environ.get("GUARDRAIL_PRICING_MODE")
                                  or (approval or {}).get("pricing_mode") or "cost")
+        if str(resolved_pricing_mode) not in {"cost", "count-only"}:
+            raise GuardrailError(
+                f"guardrail: unknown pricing_mode {resolved_pricing_mode!r}; expected cost or count-only")
         # In count-only mode no prices exist by definition. Blocking every unpriced call
         # would make the mode unusable when the program is started directly instead of
         # through `guardrail.py run` (which sets GUARDRAIL_ALLOW_UNPRICED). The call
         # ceiling is still enforced, so nothing is left unbounded.
         resolved_block_unpriced = (not _bool_env("GUARDRAIL_ALLOW_UNPRICED")
-                                   if block_unpriced is None else block_unpriced)
+                                   if block_unpriced is None
+                                   else _config_enabled(block_unpriced, True))
         if str(resolved_pricing_mode) == "count-only" \
                 and not _bool_env("GUARDRAIL_BLOCK_UNPRICED"):
             resolved_block_unpriced = False
@@ -1144,7 +1292,7 @@ def start(
         daily_raw = config.get("daily_limits") or {}
         daily_enabled = True
         if isinstance(daily_raw, dict):
-            daily_enabled = bool(daily_raw.get("enabled", True))
+            daily_enabled = _config_enabled(daily_raw.get("enabled"), True)
         daily_ledger = DailyLedger(
             root=root,
             limits=DailyLedger.normalize_limits(daily_raw if isinstance(daily_raw, dict) else {}),
@@ -1180,7 +1328,8 @@ def start(
         # never appears in telemetry as a failed-but-billed call.
         recost_handle = None
         recost_available = False
-        if enable_recost and recost_cfg.get("enabled", True):
+        if _config_enabled(enable_recost, True) and _config_enabled(
+                recost_cfg.get("enabled"), True):
             try:
                 import recost  # type: ignore
                 from recost import ProviderDef, RecostConfig  # type: ignore
@@ -1215,12 +1364,12 @@ def start(
                 recost_available = True
             except ImportError:
                 if not _bool_env("GUARDRAIL_QUIET"):
-                    print("[guardrail] recost is not installed; telemetry file disabled. "
-                          "pip install recost", flush=True)
+                    _safe_print("[guardrail] recost is not installed; telemetry file disabled. "
+                                "pip install recost", flush=True)
             except Exception as exc:
                 if not _bool_env("GUARDRAIL_QUIET"):
-                    print(f"[guardrail] recost init failed ({exc}); continuing with breaker only.",
-                          flush=True)
+                    _safe_print(f"[guardrail] recost init failed ({exc}); "
+                                "continuing with breaker only.", flush=True)
 
         # Breaker goes on top of whatever recost installed.
         guard.install()
@@ -1282,6 +1431,11 @@ def track(target: str, n: int = 1, url: Optional[str] = None) -> None:
 
     ``guardrail.track("vendorx::order_detail", n=3)``
     ``guardrail.track(url="https://api.vendor.com/v1/x", n=1)``
+
+    If ``start()`` was never called, start it now. Silently doing nothing would
+    let an unmetered call through, which is the one thing this helper must not do.
     """
-    if _runtime is not None:
-        _runtime.guard.track(target, n=n, url=url)
+    runtime = _runtime
+    if runtime is None:
+        runtime = start()
+    runtime.guard.track(target, n=n, url=url)

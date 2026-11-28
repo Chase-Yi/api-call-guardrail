@@ -15,7 +15,7 @@ description: >
   mandatory human confirmation gate, a runtime circuit breaker, and a local dashboard that
   opens after every run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.18.0
+version: 1.19.1
 ---
 
 # API Cost Guardrail
@@ -453,7 +453,7 @@ factor, and bound both the run and the day.
 | 0a. Fit the stack | read the manifest and lockfile; install `recost` or `@recost-dev/node` **after the user approves** | the SDK in the project's own environment | `check`'s `recost installed` row is `OK` (Node: the import test in Phase 0a) |
 | 0b. Instrument | edit the entrypoint: `import guardrail_runtime as guardrail` then `guardrail.start()` | the program under test | `guardrail.py check` exits `0` |
 | 1. Discover | `guardrail.py scan` **and** read the code yourself (§2b, Phase 1b) | `.api-guardrail/inventory.json` | you know every call site, every loop, every API key's environment — and every call that re-buys data that cannot have changed |
-| 2. Price | `guardrail.py price --set …` | `.api-guardrail/pricing.json` | every endpoint priced **per single call**, with a real `source` |
+| 2. Price | `guardrail.py price --set … --currency …` | `.api-guardrail/pricing.json` | every endpoint priced **per single call**, in the user's unit, with a real `source` |
 | 2b. Allowance | `guardrail.py limits --set …` | `.api-guardrail/config.json` → `daily_limits` | every billable endpoint has a daily cap |
 | 3. Estimate | `guardrail.py estimate --plan …` | `.api-guardrail/estimates/*.json` | exit code 0 (not 3), no daily-cap warnings |
 | 4. Confirm | `guardrail.py confirm --plan …` | `.api-guardrail/approvals/<run_id>.json` | the user saw the numbers and said go |
@@ -473,7 +473,8 @@ python <skill>/scripts/guardrail.py --root . check         # exit 5 until every 
 
 # once per paid path (repeat after any scope change)
 python <skill>/scripts/guardrail.py --root . scan --top 40
-python <skill>/scripts/guardrail.py --root . price  --set "provider::endpoint=<USD>" --source "<url | invoice | user>"
+python <skill>/scripts/guardrail.py --root . price --set "provider::endpoint=<price>" \
+    --currency <unit> --source "<url | invoice | user>"
 python <skill>/scripts/guardrail.py --root . limits --set "provider::endpoint=<max_calls>"
 python <skill>/scripts/guardrail.py --root . estimate --plan .api-guardrail/plans/<plan>.json
 python <skill>/scripts/guardrail.py --root . confirm  --plan .api-guardrail/plans/<plan>.json
@@ -549,8 +550,8 @@ ceiling and the daily allowance are enforced by `assets/node/guardrail.cjs` (plu
 `guardrail.mjs` for ESM). Copy both into the project — `tools/api-cost-guardrail/` is the
 convention — and make the require/import the first line of every entrypoint that can spend
 money. They ship with this skill, add no dependency, and are part of setup, not a separate
-decision. `check` will not pass until a TS/JS file carries both the `@recost-dev/node` import
-and the brake's `GUARDRAIL_MAX_CALLS` contract.
+decision. `check` will not pass until a TS/JS file references the brake file and calls
+`init()`; an `@recost-dev/node` import alone is telemetry, not a brake.
 
 **Verify, then move on.** Exit code `0` is not verification:
 
@@ -604,7 +605,8 @@ python scripts/guardrail.py check
 ```
 
 `check` answers one question — *will this program actually be limited when it runs?* It
-checks the runtime import, `recost`, an HTTP client recost can patch, at least one real
+checks that a file both imports the runtime and calls `start()` (or references the Node
+brake and calls `init()`), `recost`, an HTTP client recost can patch, at least one real
 price, and at least one daily cap. It exits `5` if anything is missing, and it prints the
 fix for each failed row.
 
@@ -797,8 +799,10 @@ I need the real cost of one API call for these endpoints:
   vendor::order_detail       POST https://api.example-vendor.com/v2/orders/detail
   vendor::shipment_status    GET  https://api.example-vendor.com/v2/shipments
 
-Per single call, in USD. If the vendor bills per record, page or token, give me the unit
-and the average units per call; I will convert it.
+Per single call, in the currency/unit you use (for example USD, CNY, credits). State the unit
+explicitly; I will record it in pricing.json.currency and the dashboard will show that exact
+unit. If the vendor bills per record, page or token, give me the unit and the average units
+per call; I will convert it.
 
 If you would rather I read the vendor's own pricing page, say so and send me the link.
 ```
@@ -815,13 +819,16 @@ downloading, or executing something, stop and ask the user.
 
 ```bash
 python scripts/guardrail.py price --set "vendor::order_detail=0.12" \
+    --currency CNY \
     --source "vendor pricing page https://example-vendor.com/pricing (read 2026-11-28)" \
     --note "per record; 1 record = 1 call"
 ```
 
 Rules that make a price usable:
 
-- It is **per single call**, in one currency, for the tier the user is actually on.
+- It is **per single call**, in one currency/unit, for the tier the user is actually on.
+- The unit is explicit in `pricing.json.currency` (set it with `price --currency ...`). Do not
+  silently convert to USD: the dashboard prints that exact unit next to every amount.
 - It has a `source` a human can check: a URL, an invoice line, or `user-provided`.
 - If the page lists tiers or volume discounts, say which tier you used.
 - If you cannot find it, leave it unpriced. **Blocked is a correct outcome; an invented
@@ -894,7 +901,9 @@ Semantics:
 - Counters reset at **local midnight**.
 - Usage is recorded in an append-only journal,
   `.api-guardrail/ledger/daily-<YYYY-MM-DD>.jsonl`, so it is shared by every process and
-  survives a crash.
+  survives a crash. There is no cross-process lock: workers that start together can each
+  read the same remaining allowance. Budget parallel fan-out accordingly
+  (`references/04-gate-protocol.md` §7).
 - Enforcement happens **before** the request is sent. Crossing a cap raises
   `DailyLimitExceeded` (a subclass of `BudgetExceeded`) and **latches**: every subsequent
   call in that process raises immediately, so the program stops instead of limping on.
@@ -1052,8 +1061,8 @@ python scripts/guardrail.py run \
 budget into the child environment, executes it, then:
 
 1. writes `.api-guardrail/runs/<run_id>/actual.json`,
-2. appends one line per run to `.api-guardrail/runs/api_call_log.jsonl` — the window it
-   occupied, the calls and the cost of each endpoint inside that window,
+2. rebuilds `.api-guardrail/runs/api_call_log.jsonl` from the run directories — one line
+   per run, with the window it occupied, the calls and the cost of each endpoint,
 3. prints predicted vs actual per endpoint,
 4. **opens the local dashboard in the browser** — give the user that URL in your summary.
 
@@ -1067,12 +1076,31 @@ export the environment instead and run normally:
 
 ```bash
 # prints GUARDRAIL_RUN_ID=... GUARDRAIL_RUN_DIR=... GUARDRAIL_APPROVAL=... GUARDRAIL_MAX_USD=...
+set -a
 eval "$(python scripts/guardrail.py run --approval .api-guardrail/approvals/run-….json --export-env)"
+set +a
 python -m pytest tests/e2e -k paid
 python scripts/guardrail.py report --run-id "$GUARDRAIL_RUN_ID"
 ```
 
-(On PowerShell, pipe the same output through `ForEach-Object { $k,$v = $_ -split '=',2; Set-Item "env:$k" $v }`.)
+`set -a` matters: `eval` alone creates shell variables, but the test process only inherits
+**exported** environment variables.
+
+On PowerShell the values are POSIX-quoted because branches such as `run` are often launched
+from Git Bash/WSL. Pipe the same output through this to strip the quotes and set the
+variables:
+
+```powershell
+python scripts/guardrail.py run --approval .api-guardrail/approvals/run-….json --export-env |
+    ForEach-Object {
+        $k, $v = $_ -split '=', 2
+        $v = $v.Trim()
+        if ($v.Length -ge 2 -and $v.StartsWith("'") -and $v.EndsWith("'")) {
+            $v = $v.Substring(1, $v.Length - 2)
+        }
+        Set-Item "env:$k" $v
+    }
+```
 
 ---
 
@@ -1183,8 +1211,11 @@ for (const order of orders) {
 ```
 
 `track()` uses the same price catalog and the same ceiling, so it fails closed in the
-same way. A subprocess that performs paid work must start its own guardrail (export the
-same `GUARDRAIL_RUN_ID` and `GUARDRAIL_APPROVAL` to it).
+same way. If `start()` was never called, Python's `track()` starts it rather than silently
+doing nothing (Node's `track()` already did); a missing approval then raises instead of
+letting the call through. A subprocess that performs paid work must start its own guardrail
+(export the same `GUARDRAIL_RUN_ID`, `GUARDRAIL_APPROVAL` and, when present, the ceiling
+variables to it; the runtimes fall back to the approval's budget and expiry).
 
 ### 5.4 Node — the runtime this skill ships
 
@@ -1219,7 +1250,15 @@ guardrail.init();
 
 The runtime resolves `@recost-dev/node` from the **project's** `node_modules` (not from its own
 folder), so the file can live anywhere in the repository. It flushes recost on `beforeExit`,
-`SIGINT` and `SIGTERM`, so a program that simply ends still leaves telemetry behind.
+`SIGINT` and `SIGTERM`, and writes `runtime.json` on an explicit `process.exit()` too, so a
+program that ends deliberately still reconciles with `report`/`status`/`log`.
+
+Like the Python runtime, `init()` reads a valid approval (the `GUARDRAIL_APPROVAL` file, or
+`<run_dir>/approval.json`) and refuses to start when `require_approval` is on and none exists —
+the same failure a Python entrypoint gets. Its `budget` is the fallback ceiling when
+`GUARDRAIL_MAX_USD`/`GUARDRAIL_MAX_CALLS` are not exported, so launching a subprocess with only
+`GUARDRAIL_RUN_ID` + `GUARDRAIL_APPROVAL` is still bounded. `GUARDRAIL_ALLOW_UNGATED=1` is the
+deliberate smoke-test opt-out; `GUARDRAIL_DISABLE=1` makes the whole runtime inert.
 
 **What it covers.** `fetch` (Node 18 global), `http.request` / `http.get`, `https.request` /
 `https.get` — which is also the path axios, node-fetch v2 and most SDKs take. A call it blocks
@@ -1376,9 +1415,10 @@ start at §1b and say what the repetition costs before you reach step 1.
 
 | Condition | Behaviour |
 |---|---|
-| No approval, `require_approval: true` | `ApprovalRequired` at `start()`; process never reaches the API |
-| Program does not reference the runtime | `run` refuses before executing, exit 5 (`--allow-uninstrumented` overrides) |
-| Program references the runtime but never calls `start()` | run marked `"protected": false`, prints `THIS RUN WAS NOT PROTECTED`, exit 5 |
+| No approval, `require_approval: true` | `ApprovalRequired` at `start()` (Python) or `init()` (Node); process never reaches the API |
+| Program does not import the runtime, or imports it but never calls `start()`/`init()` | `run` refuses before executing, exit 5 (`--allow-uninstrumented` overrides) |
+| A dynamic launcher hides the start call from the static check | the child runs, but without `runtime_started.json`; run is marked `"protected": false`, prints `THIS RUN WAS NOT PROTECTED`, exit 5 |
+| Approval has a malformed/missing budget or expiry | `run` refuses, exit 2; the runtime also fails closed when launched directly |
 | Approval present but plan edited | `run` refuses (`plan_sha256 mismatch`), exit code 2 |
 | Approval present but prices changed | `run` refuses (`prices_sha256 mismatch`), exit code 2 |
 | Approval expired | `run` refuses, exit code 2 |
@@ -1433,9 +1473,13 @@ cost starts it (or reuses the running one) and opens it in the user's browser.**
   state pointer is removed with it, so the next command simply starts a fresh panel.
 - **Count-only runs show counts and nothing else.** When the approval has
   `pricing_mode: "count-only"`, every money field disappears from the panel — the cost card,
-  the cost and share columns, the spend gauge and the `$` columns of the daily table — and a
+  the cost and share columns, the spend gauge and the cost columns of the daily table — and a
   banner says why. Cost is not measured for that run, so there is nothing to show: never
   claim a price the panel does not have.
+- **The cost unit is the user's unit.** The panel reads `currency` from the run's approval
+  scope (or `pricing.json` when no approval is selected) and prints that exact value before
+  every amount: `CNY 12.50`, `credits 12.50`, `$ 12.50`. It never relabels a non-USD price
+  as dollars; if no unit is configured it falls back to `USD`.
 - **Every endpoint row has a `code` button.** It opens the `file:line` of each call site the
   scan attributed to that endpoint, with the surrounding lines, the enclosing function, and
   the risk reasons. This is the panel half of §2b: the table is what fired, the button is

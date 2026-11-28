@@ -171,7 +171,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .card{padding:14px 15px}
   }
   @media(max-width:700px){
-    /* the $ caps are usually unset; drop them before the call cap and usage bar */
+    /* the cost caps are usually unset; drop them before the call cap and usage bar */
     #dailyPanel th:nth-child(6),#dailyPanel td:nth-child(6),
     #dailyPanel th:nth-child(7),#dailyPanel td:nth-child(7){display:none}
   }
@@ -271,8 +271,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <table>
       <thead><tr>
         <th>endpoint</th><th>calls today</th><th>cap</th><th>left</th>
-        <th class="cost-only">spent</th><th class="cost-only">cap $</th>
-        <th class="cost-only">left $</th><th>usage</th>
+        <th class="cost-only">spent</th><th class="cost-only">cap</th>
+        <th class="cost-only">left</th><th>usage</th>
       </tr></thead>
       <tbody id="dailyRows">
         <tr><td colspan="8" class="empty">no daily caps configured</td></tr>
@@ -306,9 +306,15 @@ const CFG = __CFG__;
 let currentRun = new URLSearchParams(location.search).get("run") || CFG.run_id || "";
 let timer = null;
 let lastState = {};
-
-const money = n => (n === null || n === undefined) ? "?" :
-  (n < 0.01 && n > 0 ? "$" + n.toFixed(6) : "$" + n.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2}));
+// The pricing file's currency is whatever the user wrote (USD, CNY, credits, ...).
+// Never relabel those amounts as dollars in the panel.
+let displayUnit = "USD";
+const money = n => {
+  if (n === null || n === undefined) return "?";
+  const amount = (n < 0.01 && n > 0) ? n.toFixed(6)
+    : n.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+  return `${esc(displayUnit)} ${amount}`;
+};
 const num = n => (n === null || n === undefined) ? "?" : Number(n).toLocaleString();
 
 // Closing or leaving the tab tells the server to stop, so no stray process is left behind.
@@ -319,7 +325,12 @@ async function loadRuns(){
     const r = await fetch("/api/runs"); const d = await r.json();
     const sel = document.getElementById("runsel");
     const opts = ['<option value="">all runs</option>'].concat(
-      d.runs.map(x => `<option value="${x.run_id}"${x.run_id===currentRun?" selected":""}>${x.run_id}${x.breached?" [BREACH]":""}</option>`));
+      // Run directories are filesystem names, not trusted HTML. A repository can
+      // contain a run folder created by another process; never interpolate it raw.
+      d.runs.map(x => {
+        const id = esc(x.run_id);
+        return `<option value="${id}"${x.run_id===currentRun?" selected":""}>${id}${x.breached?" [BREACH]":""}</option>`;
+      }));
     sel.innerHTML = opts.join("");
   }catch(e){}
 }
@@ -336,6 +347,7 @@ async function poll(){
   }
   document.getElementById("liveness").style.background = "var(--ok)";
   document.getElementById("mode").textContent = "live";
+  displayUnit = String(d.currency || "USD").trim() || "USD";
 
   if (d.error) {
     // A broken artifact must be visible, not a blank page with no explanation.
@@ -357,7 +369,7 @@ async function poll(){
   const start = a.started_at || d.generated_at || "";
   document.getElementById("subline").textContent =
     `project ${d.project_id || "(default)"} · run ${currentRun || "all"} · ${timeline.length} windows` +
-    (start ? " · since " + start.replace("T"," ").replace("Z","") : "");
+    (start ? " · since " + String(start).replace("T"," ").replace("Z","") : "");
 
   // banners
   const banners = [];
@@ -369,7 +381,7 @@ async function poll(){
     ${num(d.breach.attempts)} calls${countOnly ? "" : ` · ${money(d.breach.usd)} spent`}</span></div></div>`);
   if (d.unpriced_calls && d.pricing_mode !== "count-only") banners.push(`<div class="banner bad"><span>&#9888;</span><div>
     <b>${num(d.unpriced_calls)} calls hit endpoints with no known price.</b> They are excluded from the cost total.
-    Add them with <span class="mono">guardrail.py price --set provider::endpoint=&lt;USD&gt;</span>.</div></div>`);
+    Add them with <span class="mono">guardrail.py price --set provider::endpoint=&lt;amount&gt;</span>.</div></div>`);
   if (!a.calls) banners.push(`<div class="banner" style="background:rgba(210,153,34,.08);border-color:rgba(210,153,34,.3);color:#e3b341">
     <span>&#8226;</span><div>No telemetry for this selection yet. If the program already ran, check that it imported
     <span class="mono">guardrail_runtime</span> and called <span class="mono">start()</span>, and that it actually made outbound calls.</div></div>`);
@@ -411,28 +423,31 @@ async function poll(){
 
   // budget
   const maxUsd = b.max_usd, maxCalls = b.max_calls;
-  const pct = maxUsd > 0 ? Math.min(100, 100*usd/maxUsd) : 0;
-  const over = maxUsd > 0 && usd > maxUsd;
+  // A ceiling of 0 is a real ceiling (it blocks every call), not "not set".
+  const hasUsdCeiling = maxUsd !== null && maxUsd !== undefined;
+  const hasCallCeiling = maxCalls !== null && maxCalls !== undefined;
+  const pct = hasUsdCeiling ? Math.min(100, 100*usd/Math.max(maxUsd, 1e-9)) : 0;
+  const over = hasUsdCeiling && usd > maxUsd;
   document.getElementById("budget").innerHTML = `
     ${countOnly ? "" : `
     <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--fg2)">
       <span>spent <b style="color:var(--fg)">${money(usd)}</b></span>
-      <span>ceiling ${maxUsd ? money(maxUsd) : "not set"}</span>
+      <span>ceiling ${hasUsdCeiling ? money(maxUsd) : "not set"}</span>
     </div>
     <div class="gauge ${over?'over':''}"><i style="width:${pct}%"></i></div>`}
     <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--fg2);margin-top:${countOnly ? 0 : 9}px">
       <span>calls <b style="color:var(--fg)">${num(calls)}</b></span>
-      <span>ceiling ${maxCalls ? num(Math.round(maxCalls)) : "not set"}</span>
+      <span>ceiling ${hasCallCeiling ? num(Math.round(maxCalls)) : "not set"}</span>
     </div>
-    <div class="gauge ${maxCalls && calls>maxCalls?'over':''}">
-      <i style="width:${maxCalls ? Math.min(100,100*calls/maxCalls) : 0}%"></i></div>`;
+    <div class="gauge ${hasCallCeiling && calls>maxCalls?'over':''}">
+      <i style="width:${hasCallCeiling ? Math.min(100,100*calls/Math.max(maxCalls, 1e-9)) : 0}%"></i></div>`;
 
   // sparkline
   const tl = timeline.slice(-60);
   const peak = Math.max(1, ...tl.map(t=>t.calls));
   document.getElementById("spark").innerHTML = tl.length
     ? tl.map(t=>`<i style="height:${Math.max(3, 100*t.calls/peak)}%"
-        title="${t.window_start} · ${t.calls} calls${countOnly ? "" : " · " + money(t.usd)}"></i>`).join("")
+        title="${esc(t.window_start)} · ${num(t.calls)} calls${countOnly ? "" : " · " + money(t.usd)}"></i>`).join("")
     : "";
   document.getElementById("sparknote").textContent = tl.length
     ? `peak ${num(peak)} calls / window` : "waiting for the first telemetry flush";
@@ -450,17 +465,19 @@ async function poll(){
     const rowsD = daily.endpoints || [];
     dailyBody.innerHTML = rowsD.length ? rowsD.map(r => {
       const cap = r.max_calls, used = r.calls;
-      const pct = cap ? Math.min(100, 100*used/cap) : 0;
-      const cls = cap && used >= cap ? "pill bad" : (cap && used >= 0.8*cap ? "pill warn" : "pill ok");
+      const hasCap = cap !== null && cap !== undefined;
+      const hasUsdCap = r.max_usd !== null && r.max_usd !== undefined;
+      const pct = hasCap ? Math.min(100, 100*used/Math.max(cap, 1e-9)) : 0;
+      const cls = hasCap && used >= cap ? "pill bad" : (hasCap && used >= 0.8*cap ? "pill warn" : "pill ok");
       return `<tr>
         <td>${esc(r.key)}</td>
         <td>${num(used)}</td>
-        <td>${cap ? num(Math.round(cap)) : "-"}</td>
+        <td>${hasCap ? num(Math.round(cap)) : "-"}</td>
         <td>${r.remaining_calls === null ? "-" : num(Math.round(r.remaining_calls))}</td>
         <td class="cost-only">${money(r.usd)}</td>
-        <td class="cost-only">${r.max_usd ? money(r.max_usd) : "-"}</td>
+        <td class="cost-only">${hasUsdCap ? money(r.max_usd) : "-"}</td>
         <td class="cost-only">${r.remaining_usd === null ? "-" : money(r.remaining_usd)}</td>
-        <td>${cap ? `<div style="display:flex;align-items:center;gap:6px;justify-content:flex-end">
+        <td>${hasCap ? `<div style="display:flex;align-items:center;gap:6px;justify-content:flex-end">
             <div class="bar" style="flex:1;min-width:40px"><i style="width:${Math.max(2,pct)}%"></i></div>
             <span class="${cls}" style="min-width:34px;text-align:center">${pct.toFixed(0)}%</span></div>` : "-"}</td>
       </tr>`;
@@ -584,7 +601,7 @@ def _bind_server(paths: G.Paths, run_id: Optional[str],
     raise last if last is not None else OSError("no free port on 127.0.0.1")
 
 
-SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 
 
 def _clean_run_id(value: Optional[str]) -> Optional[str]:
@@ -593,7 +610,7 @@ def _clean_run_id(value: Optional[str]) -> Optional[str]:
     return text if SAFE_RUN_ID.match(text) else None
 
 
-_SITE_CACHE: Dict[str, Any] = {"stamp": None, "index": None}
+_SITE_CACHE: Dict[str, Any] = {"key": None, "index": None}
 
 
 def _rule_matches_site(rule: Dict[str, Any], hosts: List[str], text: str) -> bool:
@@ -618,7 +635,11 @@ def _site_index(paths: G.Paths, catalog: Any) -> Dict[str, Any]:
         stamp = paths.inventory.stat().st_mtime
     except OSError:
         return {"sites": {}, "generated_at": None, "total": 0, "unmapped": 0}
-    if _SITE_CACHE["stamp"] == stamp and _SITE_CACHE["index"] is not None:
+    # The cache is module-global (the dashboard is one project per process), but
+    # keying on the inventory path as well keeps tests and embedded servers honest
+    # if they query two roots in one interpreter.
+    cache_key = (str(paths.inventory), stamp)
+    if _SITE_CACHE["key"] == cache_key and _SITE_CACHE["index"] is not None:
         return _SITE_CACHE["index"]
 
     doc = G.read_json(paths.inventory, {}) or {}
@@ -672,7 +693,7 @@ def _site_index(paths: G.Paths, catalog: Any) -> Dict[str, Any]:
 
     index = {"sites": sites, "generated_at": doc.get("generated_at"),
              "total": len(raw_sites), "unmapped": unmapped}
-    _SITE_CACHE.update(stamp=stamp, index=index)
+    _SITE_CACHE.update(key=cache_key, index=index)
     return index
 
 
@@ -718,6 +739,27 @@ def _code_payload(paths: G.Paths, rel: str, line: int, ctx: int = 10) -> Dict[st
             "lines": [{"n": n, "text": rows[n - 1]} for n in range(start, end + 1)]}
 
 
+def _display_currency(catalog: Any, approval: Any) -> str:
+    """Return the unit the user put in pricing.json/approval, verbatim.
+
+    The SQL-style field names stay ``usd`` for compatibility, but the dashboard must
+    not relabel CNY/credits/etc. as dollars. The approval's scope wins for an already
+    approved run (that is the unit that was confirmed); otherwise use the live catalog.
+    """
+    scope = approval.get("scope") if isinstance(approval, dict) else None
+    candidates = []
+    if isinstance(scope, dict):
+        candidates.append(scope.get("currency"))
+    if catalog is not None:
+        candidates.append(getattr(catalog, "currency", None))
+    for value in candidates:
+        if isinstance(value, str):
+            text = " ".join(value.split())
+            if text:
+                return text[:40]
+    return "USD"
+
+
 def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
     config = G.read_json(paths.config, {}) or {}
     project_id = config.get("project_id") or None
@@ -761,18 +803,18 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
             buckets.append({
                 "provider": bucket.get("provider"),
                 "endpoint": bucket.get("endpoint"),
-                "calls": G._int_or_zero(bucket.get("attempts")),
+                "calls": max(0, G._int_or_zero(bucket.get("attempts"))),
                 "errors": 0,
-                "usd": None if count_only else G._num(bucket.get("usd")),
+                "usd": None if count_only else max(0.0, G._num(bucket.get("usd"))),
                 "share": 0.0,
                 "p95_max": 0.0,
                 "avg_latency": 0.0,
                 "usd_source": "runtime-guard",
             })
         actual = {
-            "calls": G._int_or_zero(runtime.get("attempts")),
+            "calls": max(0, G._int_or_zero(runtime.get("attempts"))),
             "errors": 0,
-            "usd": None if count_only else G._num(runtime.get("usd")),
+            "usd": None if count_only else max(0.0, G._num(runtime.get("usd"))),
             "started_at": runtime.get("started_at"),
             "ended_at": runtime.get("generated_at"),
             "by_endpoint": sorted(buckets, key=lambda x: (-(x.get("usd") or 0.0), -x["calls"])),
@@ -800,9 +842,9 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
             recorded["timeline"] = []
         if not isinstance(recorded.get("by_endpoint"), list):
             recorded["by_endpoint"] = []
-        recorded["calls"] = G._int_or_zero(recorded.get("calls"))
-        recorded["usd"] = None if count_only else G._num(recorded.get("usd"))
-        recorded["errors"] = G._int_or_zero(recorded.get("errors"))
+        recorded["calls"] = max(0, G._int_or_zero(recorded.get("calls")))
+        recorded["usd"] = None if count_only else max(0.0, G._num(recorded.get("usd")))
+        recorded["errors"] = max(0, G._int_or_zero(recorded.get("errors")))
         actual = recorded
         if count_only:
             actual["usd"] = None
@@ -851,6 +893,7 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
         "project_id": config.get("project_id"),
         "run_id": run_id,
         "pricing_mode": pricing_mode,
+        "currency": _display_currency(catalog, approval),
         "telemetry_dir": str(local_dir),
         "actual": actual,
         "predicted": approval.get("scope"),

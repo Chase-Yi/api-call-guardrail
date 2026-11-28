@@ -34,7 +34,7 @@ python tools/api-cost-guardrail/scripts/guardrail.py --root . scan --top 40
 
 # 2. Price ONE API call: ask the user, or ask for the URL of the vendor's own pricing page
 #    (recost built-in numbers are rough averages - never budget with them)
-python tools/api-cost-guardrail/scripts/guardrail.py --root . price --set "provider::endpoint=<USD>" --source "<URL, invoice, or user-provided>"
+python tools/api-cost-guardrail/scripts/guardrail.py --root . price --set "provider::endpoint=<price>" --currency <unit> --source "<URL, invoice, or user-provided>"
 
 # 3. What will this run cost?
 python tools/api-cost-guardrail/scripts/guardrail.py --root . estimate --plan .api-guardrail/plans/<plan>.json
@@ -87,8 +87,9 @@ before quoting a "typical" cost.
 
 ## Prices: always the cost of ONE API call
 
-- Every price is USD for a single call. If the vendor bills per record, page or token,
-  convert it and show the conversion.
+- Every price is for a single call, in the currency/unit the user states (USD, CNY, credits,
+  ...). Record it with `--currency`; never silently relabel it as USD. If the vendor bills per
+  record, page or token, convert it and show the conversion.
 - Get it from the user, an invoice line, or the vendor's own pricing page (the user sends
   the link, or approves one) — and put that in `--source`. Offer to read it when the user
   does not know the number.

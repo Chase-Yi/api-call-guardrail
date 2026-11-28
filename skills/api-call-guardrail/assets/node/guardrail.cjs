@@ -80,6 +80,37 @@ function envFlag(name) {
   return raw === '1' || raw === 'true' || raw === 'yes';
 }
 
+function configEnabled(value, fallback = true) {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    return !['false', '0', 'no', 'off', 'disabled'].includes(value.trim().toLowerCase());
+  }
+  return fallback;
+}
+
+function parseExpiry(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function ceilingValue(raw, name) {
+  // `undefined`/empty means "not set". Any other value must be a finite,
+  // non-negative number; silently treating a typo as null would remove a brake.
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === 'string' && !raw.trim()) return null;
+  if (typeof raw === 'boolean') {
+    throw new GuardrailError(`guardrail: ${name} must be a finite non-negative number`, 'BAD_CEILING');
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new GuardrailError(`guardrail: ${name} must be a finite non-negative number`, 'BAD_CEILING');
+  }
+  return value;
+}
+
 function findRoot(explicit) {
   let dir = explicit ? path.resolve(explicit) : process.cwd();
   for (let i = 0; i < 40; i += 1) {
@@ -109,12 +140,30 @@ function splitUrl(raw) {
   const text = String(raw || '');
   try {
     const url = new URL(text);
-    return { host: url.hostname, path: url.pathname + url.search, protocol: url.protocol };
+    // The query string is deliberately not part of the logical endpoint: it is
+    // where vendor keys live, it would fragment daily counters per request, and
+    // it would end up in runtime.json/breach.json. Full URLs stay in the
+    // redacted error label only.
+    return { host: url.hostname, path: url.pathname, protocol: url.protocol };
   } catch {
-    const m = /^([a-z]+):\/\/([^/?#]+)(.*)$/i.exec(text);
+    const m = /^([a-z]+):\/\/([^/?#]+)([^?#]*)/i.exec(text);
     if (m) return { host: m[2].split(':')[0], path: m[3] || '/', protocol: m[1] + ':' };
-    return { host: '', path: text, protocol: '' };
+    return { host: '', path: text.split(/[?#]/, 1)[0] || '/', protocol: '' };
   }
+}
+
+function redactUrlText(value) {
+  // Query strings commonly carry the vendor key. Error messages and breach.json
+  // are read by agents and dashboards; they must not become a second copy of it.
+  let text = String(value === undefined || value === null ? '' : value);
+  text = text.replace(/(:\/\/)[^/@\s]+@/g, '$1***@');
+  text = text.replace(/\b([A-Za-z0-9._%+-]+):([^@\s/]+)@([A-Za-z0-9.-]+)/g, '$1:***@$3');
+  text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/\-=]+/gi, '$1 ***');
+  text = text.replace(/([?&#;])([A-Za-z0-9_.-]+)=([^&#;\s]+)/g,
+    (match, sep, name, val) => (
+      /(key|token|secret|password|passwd|credential|auth|sig|session|cookie)/i.test(name)
+        ? `${sep}${name}=***` : match));
+  return text;
 }
 
 function hostMatches(pattern, host) {
@@ -129,23 +178,39 @@ function cleanRule(raw) {
   const out = { max_calls: null, max_usd: null };
   if (!raw || typeof raw !== 'object') return out;
   for (const key of ['max_calls', 'max_usd']) {
-    const value = Number(raw[key]);
-    if (raw[key] !== undefined && raw[key] !== null && Number.isFinite(value)) out[key] = value;
+    const rawValue = raw[key];
+    if (rawValue === undefined || rawValue === null) continue;
+    if (typeof rawValue === 'string' && !rawValue.trim()) continue;
+    if (typeof rawValue === 'boolean') {
+      throw new GuardrailError(
+        `guardrail: daily_limits.${key} must be a finite non-negative number`,
+        'BAD_DAILY_LIMIT',
+      );
+    }
+    const value = Number(rawValue);
+    if (!Number.isFinite(value) || value < 0) {
+      throw new GuardrailError(
+        `guardrail: daily_limits.${key} must be a finite non-negative number`,
+        'BAD_DAILY_LIMIT',
+      );
+    }
+    out[key] = value;
   }
   return out;
 }
 
 function overridePrice(override) {
   // `"provider::endpoint": 0.01` is a hand-written price, not a malformed entry.
+  // A negative value is not a discount: it is an unpriced endpoint, otherwise it
+  // would offset spend and let later calls through the ceiling.
+  const valid = (value) => (Number.isFinite(value) && value >= 0 ? value : null);
   if (override === null || override === undefined) return null;
-  if (typeof override === 'number') return Number.isFinite(override) ? override : null;
+  if (typeof override === 'number') return valid(override);
   if (typeof override === 'object') {
     if (override.usd_per_call === undefined || override.usd_per_call === null) return null;
-    const value = Number(override.usd_per_call);
-    return Number.isFinite(value) ? value : null;
+    return valid(Number(override.usd_per_call));
   }
-  const value = Number(override);
-  return Number.isFinite(value) ? value : null;
+  return valid(Number(override));
 }
 
 function normalizeLimits(raw) {
@@ -191,9 +256,10 @@ class DailyLedger {
         } catch {
           continue;
         }
+        if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
         const key = String(row.k || 'unknown/unknown');
         let cost = Number(row.u || 0) || 0;
-        if (!Number.isFinite(cost)) cost = 0;
+        if (!Number.isFinite(cost) || cost < 0) cost = 0;
         this.calls.set(key, (this.calls.get(key) || 0) + 1);
         this.usd.set(key, (this.usd.get(key) || 0) + cost);
         this.totalCalls += 1;
@@ -209,7 +275,8 @@ class DailyLedger {
     if (!this.enabled) return;
     try {
       fs.mkdirSync(path.dirname(this.journal), { recursive: true });
-      const row = { t: isoNow(), k: key, u: Math.round(cost * 1e6) / 1e6, r: this.runId };
+      const safeCost = Number.isFinite(cost) && cost >= 0 ? cost : 0;
+      const row = { t: isoNow(), k: key, u: Math.round(safeCost * 1e6) / 1e6, r: this.runId };
       fs.appendFileSync(this.journal, JSON.stringify(row) + '\n');
     } catch {
       // never break the host program because the ledger is unwritable
@@ -255,7 +322,7 @@ class DailyLedger {
   record(key, cost) {
     if (!this.enabled) return;
     let value = Number(cost || 0);
-    if (!Number.isFinite(value)) value = 0;
+    if (!Number.isFinite(value) || value < 0) value = 0;
     this.calls.set(key, (this.calls.get(key) || 0) + 1);
     this.usd.set(key, (this.usd.get(key) || 0) + value);
     this.totalCalls += 1;
@@ -309,6 +376,7 @@ class Guard {
     const { host, path: pathName } = splitUrl(rawUrl);
     const rules = [...(this.customRules || []), ...(this.builtinRules || [])];
     for (const rule of rules) {
+      if (!rule || typeof rule !== 'object') continue;
       if (!hostMatches(rule.host_pattern, host)) continue;
       const prefix = rule.path_prefix;
       if (prefix && !pathName.startsWith(String(prefix))) continue;
@@ -316,9 +384,10 @@ class Guard {
       const endpoint = rule.endpoint || pathName;
       let price = rule.usd_per_call === undefined || rule.usd_per_call === null
         ? null : Number(rule.usd_per_call);
+      if (!Number.isFinite(price) || price < 0) price = null;
       const override = overridePrice(this.overrides[`${provider}::${endpoint}`]);
       if (override !== null) price = override;
-      return { price: Number.isFinite(price) ? price : null, provider, endpoint };
+      return { price, provider, endpoint };
     }
     const provider = host || 'unknown';
     const endpoint = pathName || '/';
@@ -331,10 +400,11 @@ class Guard {
     if (override !== null) return override;
     const rules = [...(this.customRules || []), ...(this.builtinRules || [])];
     for (const rule of rules) {
+      if (!rule || typeof rule !== 'object') continue;
       if (rule.provider === provider && rule.endpoint === endpoint) {
         const value = Number(rule.usd_per_call);
-        return rule.usd_per_call === undefined || rule.usd_per_call === null || !Number.isFinite(value)
-          ? null : value;
+        return rule.usd_per_call === undefined || rule.usd_per_call === null
+          || !Number.isFinite(value) || value < 0 ? null : value;
       }
     }
     return null;
@@ -352,13 +422,15 @@ class Guard {
     const { host } = splitUrl(rawUrl);
     if (this.isExcluded(rawUrl, host)) return;
     const resolved = this.priceFor(rawUrl);
-    this.account(resolved.provider, resolved.endpoint, resolved.price, method || 'GET', rawUrl);
+    this.account(resolved.provider, resolved.endpoint, resolved.price, method || 'GET',
+      redactUrlText(rawUrl));
   }
 
   beforeKey(provider, endpoint, method) {
     if (!this.enabled) return;
     const price = this.priceForKey(provider, endpoint);
-    this.account(provider, endpoint, price, method || 'CALL', `${provider}::${endpoint}`);
+    this.account(provider, endpoint, price, method || 'CALL',
+      redactUrlText(`${provider}::${endpoint}`));
   }
 
   account(provider, endpoint, price, method, label) {
@@ -485,7 +557,8 @@ const SAFE_RUN_ID = /^[A-Za-z0-9._-]+$/;
 
 function safeRunId(value) {
   const text = String(value || '').trim();
-  if (!text || text === '.' || text === '..' || text.includes('..') || text.endsWith('.')) return '';
+  if (!text || text.length > 120 || text === '.' || text === '..'
+      || text.includes('..') || text.endsWith('.')) return '';
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(text)) return '';
   return SAFE_RUN_ID.test(text) ? text : '';
 }
@@ -507,10 +580,48 @@ function readBuiltinPrices(root) {
 
 let current = null;
 
+function makeDisabledHandle() {
+  const guard = new Guard({
+    enabled: false,
+    runId: 'disabled',
+    runDir: '',
+    maxUsd: null,
+    maxCalls: null,
+    onBreach: 'raise',
+    blockUnpriced: false,
+    pricingMode: MODE_COST,
+    excludeHosts: [],
+    excludePatterns: [],
+    overrides: {},
+    customRules: [],
+    builtinRules: [],
+    daily: null,
+  });
+  const handle = {
+    guard,
+    recostAvailable: false,
+    track() {},
+    snapshot() {
+      return {
+        attempts: 0, unpriced_attempts: 0, usd: 0,
+        tripped: false, by_endpoint: {},
+      };
+    },
+    async flush() {},
+    async stop() {
+      current = null;
+    },
+  };
+  current = handle;
+  return handle;
+}
+
 function init(options) {
   if (current) return current;
   const opts = options || {};
   const env = process.env;
+  if (envFlag('GUARDRAIL_DISABLE')) return makeDisabledHandle();
+
   const root = findRoot(env.GUARDRAIL_ROOT || opts.root);
   const cfgRaw = readJson(path.join(root, '.api-guardrail', 'config.json'), {});
   const cfg = cfgRaw && typeof cfgRaw === 'object' && !Array.isArray(cfgRaw) ? cfgRaw : {};
@@ -530,43 +641,141 @@ function init(options) {
     runDir = path.isAbsolute(env.GUARDRAIL_RUN_DIR)
       ? path.resolve(env.GUARDRAIL_RUN_DIR)
       : path.resolve(root, env.GUARDRAIL_RUN_DIR);
-  } else if (env.GUARDRAIL_RUN_ID) {
+  } else if (rawRunId) {
     const configured = typeof cfg.logs_dir === 'string' && cfg.logs_dir.trim()
       ? cfg.logs_dir.trim() : '.api-guardrail/runs';
     const logsRoot = path.isAbsolute(configured) ? configured : path.join(root, configured);
-    runDir = path.join(logsRoot, env.GUARDRAIL_RUN_ID);
+    runDir = path.join(logsRoot, runId);
   }
-  const pricingMode = env.GUARDRAIL_PRICING_MODE || MODE_COST;
+
+  // -- approval -------------------------------------------------------
+  // Node must enforce the same approval contract as the Python runtime.
+  // Without this, a child launched with only GUARDRAIL_RUN_ID +
+  // GUARDRAIL_APPROVAL (the documented subprocess recipe) had no run ceiling.
+  let approval = null;
+  const candidates = [];
+  if (approvalPath) candidates.push(path.resolve(approvalPath));
+  if (runDir) candidates.push(path.join(runDir, 'approval.json'));
+  for (const candidate of candidates) {
+    const doc = readJson(candidate, null);
+    if (doc && typeof doc === 'object' && !Array.isArray(doc) && Object.keys(doc).length) {
+      approval = doc;
+      break;
+    }
+  }
+
+  const needApproval = envFlag('GUARDRAIL_REQUIRE_APPROVAL')
+    || configEnabled(cfg.require_approval, true);
+  if (needApproval && !approval && !envFlag('GUARDRAIL_ALLOW_UNGATED')) {
+    throw new GuardrailError(
+      'guardrail: this project requires an approved cost estimate before it can run.\n'
+      + '  python scripts/guardrail.py estimate --plan .api-guardrail/plans/<plan>.json\n'
+      + '  python scripts/guardrail.py confirm  --plan .api-guardrail/plans/<plan>.json\n'
+      + '  python scripts/guardrail.py run --approval <approval.json> -- <your command>\n'
+      + 'Set GUARDRAIL_ALLOW_UNGATED=1 only for a deliberate, non-billable smoke run.',
+      'APPROVAL_REQUIRED',
+    );
+  }
+
+  let approvalBudget = {};
+  if (approval) {
+    const expiry = parseExpiry(approval.expires_at);
+    if (expiry === null) {
+      throw new GuardrailError(
+        'guardrail: approval has no valid expires_at timestamp; re-run confirm',
+        'APPROVAL_INVALID',
+      );
+    }
+    if (expiry < Date.now()) {
+      throw new GuardrailError(
+        `guardrail: approval expired at ${approval.expires_at}`,
+        'APPROVAL_EXPIRED',
+      );
+    }
+    if (!approval.budget || typeof approval.budget !== 'object'
+        || Array.isArray(approval.budget)) {
+      throw new GuardrailError('guardrail: approval has no budget object', 'APPROVAL_INVALID');
+    }
+    approvalBudget = approval.budget;
+    ceilingValue(approvalBudget.max_usd, 'approval budget.max_usd');
+    ceilingValue(approvalBudget.max_calls, 'approval budget.max_calls');
+    if (approvalBudget.max_usd === null || approvalBudget.max_usd === undefined) {
+      if (approvalBudget.max_calls === null || approvalBudget.max_calls === undefined) {
+        throw new GuardrailError('guardrail: approval has no ceiling', 'APPROVAL_INVALID');
+      }
+    }
+  }
+
+  const configBudget = cfg.budget && typeof cfg.budget === 'object' && !Array.isArray(cfg.budget)
+    ? cfg.budget : {};
+  const envUsd = env.GUARDRAIL_MAX_USD;
+  const envCalls = env.GUARDRAIL_MAX_CALLS;
+  const explicitUsd = envUsd !== undefined && String(envUsd).trim() !== ''
+    ? ceilingValue(envUsd, 'max_usd') : undefined;
+  const explicitCalls = envCalls !== undefined && String(envCalls).trim() !== ''
+    ? ceilingValue(envCalls, 'max_calls') : undefined;
+  const maxUsd = explicitUsd !== undefined
+    ? explicitUsd
+    : (approval ? ceilingValue(approvalBudget.max_usd, 'approval budget.max_usd')
+      : ceilingValue(configBudget.default_max_usd, 'max_usd'));
+  const maxCalls = explicitCalls !== undefined
+    ? explicitCalls
+    : (approval ? ceilingValue(approvalBudget.max_calls, 'approval budget.max_calls')
+      : ceilingValue(configBudget.default_max_calls, 'max_calls'));
+  if (approval && maxUsd === null && maxCalls === null) {
+    throw new GuardrailError('guardrail: approval has no active ceiling', 'APPROVAL_INVALID');
+  }
+
+  const pricingMode = String(env.GUARDRAIL_PRICING_MODE
+    || (approval && approval.pricing_mode) || MODE_COST);
+  if (pricingMode !== MODE_COST && pricingMode !== MODE_COUNT_ONLY) {
+    throw new GuardrailError(
+      `guardrail: unknown pricing_mode ${pricingMode}; expected cost or count-only`,
+      'BAD_PRICING_MODE',
+    );
+  }
+  const onBreach = String(env.GUARDRAIL_ON_BREACH
+    || approvalBudget.on_breach || configBudget.on_breach || 'raise').toLowerCase();
+  if (onBreach !== 'raise' && onBreach !== 'exit') {
+    throw new GuardrailError("guardrail: on_breach must be 'raise' or 'exit'", 'BAD_ON_BREACH');
+  }
   const blockUnpriced = pricingMode === MODE_COUNT_ONLY
     ? envFlag('GUARDRAIL_BLOCK_UNPRICED')
     : !envFlag('GUARDRAIL_ALLOW_UNPRICED');
-  const excludeHosts = Array.isArray(cfg.exclude_hosts) ? cfg.exclude_hosts.map(String) : ['localhost', '127.0.0.1'];
+  const excludeHosts = Array.isArray(cfg.exclude_hosts)
+    ? cfg.exclude_hosts.map(String) : ['localhost', '127.0.0.1'];
   const excludePatterns = Array.isArray(cfg.exclude_patterns) ? cfg.exclude_patterns.map(String) : [];
-  const dailyRaw = cfg.daily_limits && typeof cfg.daily_limits === 'object' ? cfg.daily_limits : {};
-  const daily = new DailyLedger(root, normalizeLimits(dailyRaw), runId, dailyRaw.enabled !== false).load();
+  const dailyRaw = cfg.daily_limits && typeof cfg.daily_limits === 'object'
+    ? cfg.daily_limits : {};
+  const daily = new DailyLedger(root, normalizeLimits(dailyRaw), runId,
+    configEnabled(dailyRaw.enabled, true)).load();
+  const customRules = Array.isArray(pricing.custom_rules)
+    ? pricing.custom_rules.filter((rule) => rule && typeof rule === 'object' && !Array.isArray(rule))
+    : [];
 
   const guard = new Guard({
     enabled: opts.enabled !== false,
     runId,
     runDir,
-    maxUsd: envNumber('GUARDRAIL_MAX_USD'),
-    maxCalls: envNumber('GUARDRAIL_MAX_CALLS'),
-    onBreach: env.GUARDRAIL_ON_BREACH || 'raise',
+    maxUsd,
+    maxCalls,
+    onBreach,
     blockUnpriced,
     pricingMode,
     excludeHosts,
     excludePatterns,
     overrides: pricing.overrides && typeof pricing.overrides === 'object' ? pricing.overrides : {},
-    customRules: Array.isArray(pricing.custom_rules) ? pricing.custom_rules : [],
+    customRules,
     builtinRules,
     daily,
   });
+  const approvalPresent = Boolean(approval);
 
   // recost first, so the brake wraps on top of it: a blocked request never reaches
   // the interceptor and therefore never appears in telemetry.
   let recostHandle = null;
   let recostAvailable = false;
-  if (cfg.recost && cfg.recost.enabled === false) {
+  if (cfg.recost && !configEnabled(cfg.recost.enabled, true)) {
     // explicitly disabled in config
   } else {
     try {
@@ -600,8 +809,8 @@ function init(options) {
   const originals = [];
   let runtimeWritten = false;
 
-  const writeRuntime = () => {
-    if (runtimeWritten || !runDir) return;
+  const writeRuntime = (final = false) => {
+    if ((runtimeWritten && !final) || !runDir) return;
     runtimeWritten = true;
     try {
       writeJson(path.join(runDir, 'runtime.json'), {
@@ -610,6 +819,8 @@ function init(options) {
         generated_at: isoNow(),
         started_at: guard.startedAt || isoNow(),
         pricing_mode: pricingMode,
+        recost_available: recostAvailable,
+        approval_present: approvalPresent,
         attempts: guard.attempts,
         unpriced_attempts: guard.unpricedAttempts,
         usd: pricingMode === MODE_COUNT_ONLY ? null : Math.round(guard.usd * 1e6) / 1e6,
@@ -638,6 +849,12 @@ function init(options) {
     }
   };
   process.once('beforeExit', flushTelemetry);
+  // beforeExit is not emitted for an explicit process.exit(). Write the
+  // synchronous runtime artifact on the exit event too, so `guardrail.py run`
+  // can reconcile a program that exits deliberately. Force the final write even
+  // if beforeExit already flushed: that event can fire and the loop can later
+  // resume, so the last write must carry the final counters.
+  process.once('exit', () => writeRuntime(true));
   process.once('SIGINT', () => { flushTelemetry(); process.exit(130); });
   process.once('SIGTERM', () => { flushTelemetry(); process.exit(143); });
 
@@ -685,7 +902,7 @@ function init(options) {
         started_at: isoNow(),
         runtime: 'node',
         recost_available: recostAvailable,
-        approval_present: Boolean(approvalPath),
+        approval_present: approvalPresent,
         budget: {
           max_usd: guard.maxUsd,
           max_calls: guard.maxCalls,
@@ -701,7 +918,17 @@ function init(options) {
     guard,
     recostAvailable,
     track(target, n, url) {
-      const total = Math.max(0, Math.trunc(Number(n) || 1));
+      // `n === 0` means zero calls. `Number(n) || 1` used to turn it into one,
+      // silently over-counting a dry run and consuming the daily ledger.
+      let total = 1;
+      if (n !== undefined && n !== null) {
+        const numeric = Number(n);
+        if (!Number.isFinite(numeric)) {
+          throw new GuardrailError(`guardrail.track(): n must be a finite number, got ${n}`,
+            'BAD_CALL_COUNT');
+        }
+        total = Math.max(0, Math.trunc(numeric));
+      }
       if (url) {
         for (let i = 0; i < total; i += 1) guard.before(url);
         return;
@@ -737,7 +964,7 @@ function init(options) {
         }
       }
       originals.length = 0;
-      writeRuntime();
+      writeRuntime(true);
       if (recostHandle && typeof recostHandle.dispose === 'function') {
         try {
           await recostHandle.dispose();
@@ -756,8 +983,12 @@ function track(target, n, url) {
   return current.track(target, n, url);
 }
 
+function snapshot() {
+  return current ? current.snapshot() : {};
+}
+
 async function stop() {
   if (current) await current.stop();
 }
 
-module.exports = { init, track, stop, GuardrailError };
+module.exports = { init, track, snapshot, stop, GuardrailError };

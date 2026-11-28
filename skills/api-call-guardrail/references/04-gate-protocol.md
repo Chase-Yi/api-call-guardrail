@@ -106,8 +106,9 @@ Design notes:
 
 - **The plan hash, not the plan path.** Reformatting the file is fine; changing a number
   is not.
-- **The price catalog is hashed too.** Discovering that the vendor raised its price
-  invalidates yesterday's approval — correctly, because the money changed.
+- **The price catalog is hashed too, including its currency/unit.** Discovering that the
+  vendor raised its price — or changing USD to CNY — invalidates yesterday's approval,
+  correctly, because the money or its unit changed.
 - **Expiry defaults to 7 days.** A week-old approval for a mutable plan is a liability.
 - **The nonce** makes two structurally identical approvals distinguishable in audit logs.
 
@@ -139,6 +140,10 @@ Design notes:
   ]
 }
 ```
+
+`currency` is the user's unit for every amount in this file (USD, CNY, credits, `¥`, ...).
+It is set with `price --currency <unit>` and the dashboard prints it verbatim; the legacy
+field name `usd_per_call` does not mean the amount was converted to USD.
 
 `custom_rules` are also forwarded to recost as `ProviderDef(…, cost_per_request_cents =
 usd_per_call × 100)`, so recost's telemetry and the guardrail agree on the provider name,
@@ -265,7 +270,7 @@ verifies that, and answers one question: *will this program actually be limited?
 | Check | Fails when |
 |---|---|
 | config | `.api-guardrail/config.json` is missing |
-| runtime wired | no application file imports `guardrail_runtime` |
+| runtime wired | no application file both imports `guardrail_runtime` and calls `start()`; for Node, no file references `guardrail.cjs`/`guardrail.mjs` and calls `init()` |
 | recost installed | `recost` is not importable in this interpreter |
 | http client | none of `requests`/`urllib3`/`httpx`/`aiohttp` is installed |
 | prices recorded | no endpoint has a real price |
@@ -273,10 +278,13 @@ verifies that, and answers one question: *will this program actually be limited?
 
 Exit codes that back it up:
 
-- `run` exits `5` **before executing** when the program never references the runtime.
+- `run` exits `5` **before executing** when the program never imports the runtime and calls
+  `start()`/`init()` (a comment or a telemetry-only SDK import does not count).
 - `run` exits `5` **afterwards** when the child never wrote `runtime_started.json`, and it
   marks the run `"protected": false` in `actual.json`. A zero-call run still writes that
   file, so its absence always means `start()` never ran.
+- `run` exits `2` before executing when the approval's budget or expiry is malformed; both
+  runtimes repeat that validation when they are launched from an exported environment.
 
 `--allow-uninstrumented` exists for a deliberate, non-billable check. It does not make the
 run protected; it only skips the refusal.
@@ -292,6 +300,11 @@ the ceiling before any single worker trips. For fan-out jobs either:
 
 - set each worker's `GUARDRAIL_MAX_USD` to `ceiling / workers`, or
 - route all workers through one gateway that enforces the shared ceiling.
+
+The daily journal is append-only and shared, but there is **no cross-process lock**: each
+worker reads the day's ledger when it starts, so workers launched together can each see the
+same remaining allowance and collectively overshoot a daily cap. Treat the daily cap as an
+upper bound for one process at a time; budget fan-out per worker, or use a gateway.
 
 **CI.** Commit `pricing.json` and the plan; run `estimate` as a required check with a hard
 budget for the repo; fail the job when the estimate exceeds the policy ceiling. Example:

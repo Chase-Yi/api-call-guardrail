@@ -179,7 +179,9 @@ Yes, and the skill is built so you can check it rather than trust it:
 - The limits live **inside the program**, installed by a two-line change at its entrypoint.
 - The agent can run a self-check that answers one question — *will this program actually be
   limited?* — and it fails until every part is in place.
-- The harness **refuses to start** a program that never references the runtime.
+- The harness **refuses to start** a program that never imports the runtime and calls
+  `start()` (or, for Node, references the brake and calls `init()`). A comment or a
+  telemetry-only SDK import does not count.
 - If the program exits without ever starting the runtime, the run is marked **unprotected**
   and reported as a failure, not as a success.
 - The program itself refuses to start when there is no approval, so bypassing the harness does

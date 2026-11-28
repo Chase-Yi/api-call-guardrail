@@ -16,6 +16,7 @@ behaviour.
 | One panel per project, reused, outliving the command that started it | a new tab per command is noise; a tab that dies with the CLI is worse |
 | Count-only runs hide **every** money field | a run without prices has no cost to show; showing `$0.00` would be a lie |
 | Shows **calls** and **cost**, per endpoint | the only two numbers that matter |
+| Prints the **user's price unit** before every cost | `CNY`, `credits`, or `$` must never be relabeled as USD |
 | Shows the approved ceiling next to actual spend | turns "how much" into "how much of what we allowed" |
 | Shows today's daily allowance per endpoint | turns "this run" into "this day", which is where re-runs accumulate |
 | Refreshes live during a run | a runaway loop is visible while it is running |
@@ -90,7 +91,9 @@ not intercepted). The dashboard prefers NDJSON and falls back to runtime counter
 
 ### 2.3 Price catalog
 
-`.api-guardrail/pricing.json` — overrides, custom rules, and the currency.
+`.api-guardrail/pricing.json` — overrides, custom rules, and the currency. The panel passes
+that currency through to the UI verbatim; an approval's `scope.currency` takes precedence
+for a selected run, so a historical run keeps the unit that was confirmed.
 
 ### 2.4 Daily ledger
 
@@ -126,6 +129,7 @@ not fail. `guardrail.py run` picks a free port automatically.
   "generated_at": "2026-11-28T10:20:03Z",
   "project_id": "api-call-guardrail",
   "run_id": "run-20261128101500",
+  "currency": "USD",
   "telemetry_dir": "C:/Users/x/.recost/local-telemetry",
   "actual": {
     "calls": 4500, "errors": 12, "usd": 540.00,
@@ -175,8 +179,8 @@ yet" rather than erroring.
    - The table is the *traffic* view and the modal is the *code* view of the same endpoint;
      that is the two-method rule made clickable. Keep them one click apart, never merged into
      one number.
-4. **Budget panel** — spent vs ceiling (USD), calls vs ceiling, both as gauges that turn
-   red when exceeded.
+4. **Budget panel** — spent vs ceiling in the user's configured unit (shown verbatim before
+   each amount), calls vs ceiling, both as gauges that turn red when exceeded.
 5. **Calls per window** — inline bar chart (a div per window, height ∝ calls), with a
    tooltip showing timestamp, calls, and cost. No charting library.
 6. **Daily allowance** — one row per endpoint from the ledger: calls today, cap, remaining,

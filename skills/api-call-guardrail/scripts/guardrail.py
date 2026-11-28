@@ -36,6 +36,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -47,7 +48,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.18.0"
+VERSION = "1.19.1"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -298,13 +299,24 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def parse_iso(value: str) -> Optional[datetime]:
-    if not value:
+def parse_iso(value: Any) -> Optional[datetime]:
+    """ISO-8601 -> aware UTC datetime, or None.
+
+    Approvals are hand-editable JSON. A value without a timezone (for example
+    ``2026-01-01T00:00:00``) must not make verification crash with a naive/aware
+    comparison, and a non-string must not raise AttributeError. Treat a missing
+    timezone as UTC: that is what ``now_iso`` writes, and it keeps old approvals
+    comparable.
+    """
+    if not isinstance(value, str) or not value.strip():
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except Exception:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError):
         return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def new_run_id(paths: Optional["Paths"] = None) -> str:
@@ -425,6 +437,15 @@ def warn(message: str) -> None:
 
 def info(message: str) -> None:
     print(f"[guardrail] {message}")
+
+
+def normalize_currency(value: Any, default: str = "USD") -> str:
+    """A display unit is user data: keep it verbatim, trim whitespace, cap length."""
+    if isinstance(value, str):
+        text = " ".join(value.split())[:40]
+        if text:
+            return text
+    return default
 
 
 def money(usd: Optional[float]) -> str:
@@ -564,6 +585,19 @@ def _num(value: Any, default: float = 0.0) -> float:
     return result if math.isfinite(result) else default
 
 
+def _python_file_starts_runtime(text: str) -> bool:
+    """Import *and* a start() call: a comment or an unused import is not a brake."""
+    if not re.search(r"(?m)^\s*(?:from\s+guardrail_runtime\b|import\s+guardrail_runtime\b)", text):
+        return False
+    # Prefer the documented `guardrail.start()` / `runtime.start()` shape. Also
+    # accept `from guardrail_runtime import start` followed by a bare call, but do
+    # not count a `def start(...)` declaration as evidence that it ever runs.
+    if re.search(r"\.\s*start\s*\(", text):
+        return True
+    return bool(re.search(r"from\s+guardrail_runtime\s+import\s+[^\n]*\bstart\b", text)
+                and re.search(r"(?m)^\s*start\s*\(", text))
+
+
 def python_runtime_is_wired(root: Path) -> Tuple[bool, str]:
     """True if some Python file in the project starts the guardrail runtime.
 
@@ -572,33 +606,52 @@ def python_runtime_is_wired(root: Path) -> Tuple[bool, str]:
     This is the static half of that check; ``run`` also verifies the runtime actually
     started (it writes ``runtime_started.json``).
     """
+    def check(path: Path) -> Optional[str]:
+        try:
+            if path.stat().st_size > 512 * 1024:
+                return None
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        if not _python_file_starts_runtime(text):
+            return None
+        try:
+            return str(path.relative_to(root)).replace("\\", "/")
+        except ValueError:
+            return str(path)
+
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames
                        if d not in SKIP_DIRS and not d.startswith(".venv")]
         for name in filenames:
             if not name.endswith(".py") or name in STANDALONE_SCRIPTS:
                 continue
-            path = Path(dirpath) / name
-            try:
-                if path.stat().st_size > 512 * 1024:
-                    continue
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if "guardrail_runtime" in text and "import" in text:
-                try:
-                    return True, str(path.relative_to(root)).replace("\\", "/")
-                except ValueError:
-                    return True, str(path)
+            where = check(Path(dirpath) / name)
+            if where:
+                return True, where
+    # The documented launcher may live at `.api-guardrail/boot.py`; the state
+    # folder is skipped by the scanner, so include that one file explicitly.
+    boot = root / STATE_DIRNAME / "boot.py"
+    where = check(boot) if boot.is_file() else None
+    if where:
+        return True, where
     return False, ""
 
 
-def node_runtime_is_wired(root: Path) -> Tuple[bool, str]:
-    """True if a TS/JS file starts the Node runtime *and* reads the approval's ceiling.
+def _strip_js_comments(text: str) -> str:
+    """Remove JS/TS comments before looking for wiring evidence."""
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    # Keep the `//` in `https://`; that is not a comment.
+    return re.sub(r"(?m)(^|[^:\\])//.*$", r"\1", text)
 
-    A telemetry-only ``init()`` is not a brake. The wrapper shipped in
-    ``assets/node/guardrail.cjs`` reads ``GUARDRAIL_MAX_CALLS`` from the approval, so
-    both markers together mean the entrypoint is actually guarded.
+
+def node_runtime_is_wired(root: Path) -> Tuple[bool, str]:
+    """True if a TS/JS file references the brake wrapper *and* calls init().
+
+    ``@recost-dev/node`` alone is telemetry, not a brake. Only the shipped
+    ``guardrail.cjs``/``guardrail.mjs`` wrapper can enforce the ceiling and the daily
+    allowance, so an SDK import is deliberately not accepted as wiring. Comments are
+    stripped first: a commented-out require + init() is not a brake either.
     """
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames
@@ -615,10 +668,10 @@ def node_runtime_is_wired(root: Path) -> Tuple[bool, str]:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            starts_wrapper = "guardrail.cjs" in text or "guardrail.mjs" in text
-            starts_sdk = ("@recost-dev/node" in text
-                          and ("init(" in text or "init (" in text))
-            if starts_wrapper or starts_sdk:
+            code = _strip_js_comments(text)
+            starts_wrapper = (re.search(r"guardrail\.(?:cjs|mjs)\b", code) is not None
+                              and re.search(r"\binit\s*\(", code) is not None)
+            if starts_wrapper:
                 try:
                     return True, str(path.relative_to(root)).replace("\\", "/") + " (node)"
                 except ValueError:
@@ -715,12 +768,14 @@ def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
             continue
         key = f"{bucket.get('provider')}::{bucket.get('endpoint')}"
         endpoints[key] = {
-            "calls": int(_num(bucket.get("calls"))),
-            "usd": None if count_only else round(_num(bucket.get("usd")), 6),
+            "calls": max(0, int(_num(bucket.get("calls")))),
+            "usd": None if count_only else round(max(0.0, _num(bucket.get("usd"))), 6),
         }
     command = manifest.get("command")
     if isinstance(command, (list, tuple)):
         command = " ".join(str(part) for part in command)
+    predicted_calls = predicted.get("calls")
+    predicted_usd = predicted.get("usd_expected")
     return {
         "version": SCHEMA_VERSION,
         "run_id": actual_doc.get("run_id") or run_dir.name,
@@ -730,10 +785,13 @@ def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
         "exit_code": actual_doc.get("child_exit_code"),
         "protected": bool(actual_doc.get("protected")),
         "breached": bool(actual_doc.get("breached")),
-        "predicted_calls": _whole(predicted.get("calls")),
-        "predicted_usd": None if count_only else predicted.get("usd_expected"),
-        "calls_total": int(_num(actual.get("calls"))),
-        "usd_total": None if count_only else round(_num(actual.get("usd")), 6),
+        "predicted_calls": (None if predicted_calls is None
+                            else _whole(max(0.0, _num(predicted_calls)))),
+        "predicted_usd": (None if count_only or predicted_usd is None
+                          else round(max(0.0, _num(predicted_usd)), 6)),
+        "calls_total": max(0, int(_num(actual.get("calls")))),
+        "usd_total": (None if count_only
+                      else round(max(0.0, _num(actual.get("usd"))), 6)),
         "pricing_mode": pricing_mode,
         "endpoints": endpoints,
         "command": command,
@@ -816,12 +874,13 @@ def _split_url(url: str) -> Tuple[str, str]:
 class PricingCatalog:
     """Unit prices, resolved in this order:
 
-    1. ``.api-guardrail/pricing.json`` -> ``overrides`` (``provider::endpoint`` -> USD/call)
-    2. ``.api-guardrail/pricing.json`` -> ``custom_rules`` (host/path -> provider::endpoint + USD/call)
+    1. ``.api-guardrail/pricing.json`` -> ``overrides`` (``provider::endpoint`` -> price/call)
+    2. ``.api-guardrail/pricing.json`` -> ``custom_rules`` (host/path -> provider::endpoint + price/call)
     3. recost built-in rules: live ``recost.BUILTIN_PROVIDERS`` if importable, else the
        bundled snapshot ``assets/recost_builtin_prices.json``
 
-    Anything unresolved is *unpriced*, which is a blocking condition, never a zero.
+    The amount is in ``pricing.json.currency`` (user's unit); anything unresolved is
+    *unpriced*, which is a blocking condition, never a zero.
     """
 
     def __init__(self, paths: Paths, override_path: Optional[Path] = None) -> None:
@@ -830,7 +889,9 @@ class PricingCatalog:
         self.doc: Dict[str, Any] = read_json(self.pricing_path, {}) or {}
         if not isinstance(self.doc, dict):
             self.doc = {}
-        self.currency = self.doc.get("currency", "USD")
+        # The unit is user-provided data, not a dollar sign by default. Accept any
+        # short label (USD, CNY, credits, ¥) and fall back only when it is empty.
+        self.currency = normalize_currency(self.doc.get("currency"))
         raw_overrides = self.doc.get("overrides", {})
         self.overrides: Dict[str, Dict[str, Any]] = {}
         if isinstance(raw_overrides, dict):
@@ -960,13 +1021,15 @@ class PricingCatalog:
         if entry is None:
             return None
         value = entry.get("usd_per_call")
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
             price = float(value)
         except (TypeError, ValueError):
             return None
-        return price if math.isfinite(price) else None
+        # A negative unit price is not a discount: it would reduce the run
+        # total and let later calls through the ceiling. Treat it as unpriced.
+        return price if math.isfinite(price) and price >= 0 else None
 
     # -- reporting --------------------------------------------------------
 
@@ -978,9 +1041,12 @@ class PricingCatalog:
         return missing
 
     def catalog_hash(self) -> str:
+        # The unit is part of the price contract: changing USD -> CNY must
+        # invalidate an approval just like changing a number, or a run could be
+        # approved in one unit and displayed/limited in another.
         return sha256_text(json.dumps(
-            {"overrides": self.overrides, "custom_rules": self.custom_rules,
-             "builtin": self.builtin_rules},
+            {"currency": self.currency, "overrides": self.overrides,
+             "custom_rules": self.custom_rules, "builtin": self.builtin_rules},
             sort_keys=True, ensure_ascii=False,
         ))
 
@@ -1016,8 +1082,18 @@ CONFIG_LINE_RE = re.compile(
 )
 JSON_PAIR_RE = re.compile(r"\"([A-Za-z_][A-Za-z0-9_.\-]*)\"\s*:\s*\"([^\"]{4,300})\"")
 URLISH_RE = re.compile(
-    r"^(?:https?://)?[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}(?::\d+)?(?:/\S*)?$")
+    # Userinfo is common in DATABASE_URL-style settings. It only counts when a
+    # scheme is present, so an ordinary email value is not mistaken for a host;
+    # the host after `@` is what the config->code map needs, and the preview is
+    # redacted later.
+    r"^(?:https?://(?:[^/@\s]+@)?)?[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}"
+    r"(?::\d+)?(?:/\S*)?$")
 SECRET_NAME_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|SALT)", re.I)
+# Query-string names that commonly carry a credential even when the config key
+# itself is innocuous (signed URLs, OAuth codes, session identifiers).
+SECRET_QUERY_RE = re.compile(
+    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|SALT|SIGNATURE|SIG|AUTH|SESSION|COOKIE|CODE)",
+    re.I)
 ENDER_NAME_RE = re.compile(r"(URL|URI|HOST|ENDPOINT|BASE|API|DSN|DOMAIN|GATEWAY)", re.I)
 ENV_READ_RES = [
     re.compile(r"(?:getenv|get_environment_variable|GetEnvironmentVariable)\s*\(\s*[\"']([A-Za-z_][A-Za-z0-9_]*)", re.I),
@@ -1032,6 +1108,90 @@ RISK_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 def _norm_key(name: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", name.upper())
+
+
+def _redact_text(value: str) -> str:
+    """Mask obvious secrets in a source line before it enters the inventory.
+
+    Call-site evidence is written to disk and shown in the dashboard. A line can
+    legitimately contain `Authorization: Bearer ...` or a hard-coded vendor key,
+    so the scanner stores a redacted preview rather than the secret itself.
+    """
+    text = str(value)
+    # Mask the common header form first; otherwise the assignment rule below
+    # would stop at the space and leave the actual token in plain sight.
+    text = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/\-=]+", r"\1 ***", text)
+    text = re.sub(
+        r"(?i)([A-Za-z0-9_]*(?:api[_-]?key|access[_-]?key|key|token|secret|"
+        r"password|passwd|credential|authorization|cookie|session)"
+        r"[\"']?\s*[:=]\s*)([\"']?)[^\"'\s,;}]+", r"\1\2***", text)
+    text = re.sub(r"\b(sk|pk|rk)-[A-Za-z0-9_-]{8,}", r"\1-***", text)
+    text = re.sub(r"\bsk_(?:live|test)_[A-Za-z0-9]{10,}", "sk_***", text)
+    text = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "AKIA***", text)
+    text = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}", "AIza***", text)
+    text = re.sub(r"\bgh[pousr]_[A-Za-z0-9]{10,}", "gh*_***", text)
+    text = re.sub(r"\bxox[baprs]-[A-Za-z0-9-]{10,}", "xox*-***", text)
+    return _redact_url_preview(text)
+
+
+_SECRET_FLAG_RE = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?key|key|token|secret|password|passwd|"
+    r"credential|authorization|auth|bearer|user|cookie|session)")
+
+
+def _redact_command(parts: Any) -> List[str]:
+    """Redact credentials from a child command before printing/storing it.
+
+    ``run -- python app.py --api-key sk-...`` is a normal way to launch a paid
+    program; the manifest and report must not turn that into a stored secret.
+    The unredacted list is still what subprocess executes.
+    """
+    if not isinstance(parts, (list, tuple)):
+        return []
+    out: List[str] = []
+    skip_value = False
+    for part in parts:
+        text = str(part)
+        if skip_value:
+            out.append("***")
+            skip_value = False
+            continue
+        if "=" in text:
+            name, _value = text.split("=", 1)
+            # Only NAME=value env/flag assignments; a URL or an HTTP header
+            # (`Cookie: SID=...`) is left to _redact_text so its shape survives.
+            if ":" not in name and not any(c.isspace() for c in name) \
+                    and _SECRET_FLAG_RE.search(name):
+                out.append(f"{name}=***")
+                continue
+        if text in {"-u", "-U"} or (text.startswith("-") and _SECRET_FLAG_RE.search(text)):
+            out.append(_redact_text(text))
+            skip_value = True
+            continue
+        out.append(_redact_text(text))
+    return out
+
+
+def _redact_url_preview(value: str) -> str:
+    """A URL preview must never carry userinfo or a key/token query value.
+
+    `DATABASE_URL=https://user:pass@host` is not named like a secret, so the
+    credential-name check does not catch it. The inventory and dashboard are
+    supposed to show where a host lives, never the secret that reaches it.
+    """
+    text = str(value)
+    text = re.sub(r"(://)[^/@\s]+@", r"\1***@", text)
+    # Also catch scheme-less userinfo (`user:pass@host`); an email has no colon
+    # before `@`, so it is left alone.
+    text = re.sub(r"\b([A-Za-z0-9._%+\-]+):([^@\s/]+)@([A-Za-z0-9.\-]+)",
+                  r"\1:***@\3", text)
+
+    def query(match: "re.Match[str]") -> str:
+        sep, name, val = match.group(1), match.group(2), match.group(3)
+        return f"{sep}{name}={'***' if SECRET_QUERY_RE.search(name) else val}"
+
+    text = re.sub(r"([?&#;])([A-Za-z0-9_.\-]+)=([^&#;\s]+)", query, text)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -1199,7 +1359,8 @@ class AstScanner:
             while parent is not None:
                 if isinstance(parent, (ast.For, ast.AsyncFor, ast.While)):
                     outer = int(getattr(parent, "lineno", 0) or 0)
-                    text_line = lines[outer - 1].strip()[:120] if 0 < outer <= len(lines) else ""
+                    text_line = (_redact_text(lines[outer - 1].strip())[:120]
+                                 if 0 < outer <= len(lines) else "")
                     loops.append({"line": outer, "text": text_line})
                 elif isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and not function:
                     function = parent.name
@@ -1217,14 +1378,14 @@ class AstScanner:
                 keys |= env.get(name, set())
 
             urls = _ast_urls(node)
-            evidence_line = lines[line_no - 1].strip()[:200]
+            evidence_line = _redact_text(lines[line_no - 1].strip())[:200]
             hits.append({
                 "id": "",
                 "file": rel,
                 "line": line_no,
                 "kind": kind,
                 "evidence": evidence_line,
-                "url_hints": urls,
+                "url_hints": [_redact_url_preview(u) for u in urls],
                 "hosts": sorted({_split_url(u)[0] for u in urls if _split_url(u)[0]}),
                 "enclosing_loops": loops[:4],
                 "enclosing_function": function,
@@ -1892,14 +2053,14 @@ class JsScanner:
             if callee:
                 for part in callee[0][:-1]:
                     keys |= clients.get(part, set())
-            evidence_line = lines[line_no - 1].strip()[:200]
+            evidence_line = _redact_text(lines[line_no - 1].strip())[:200]
             hits.append({
                 "id": "",
                 "file": rel,
                 "line": line_no,
                 "kind": kind,
                 "evidence": evidence_line,
-                "url_hints": urls[:4],
+                "url_hints": [_redact_url_preview(u) for u in urls[:4]],
                 "hosts": sorted({_split_url(u)[0] for u in urls if _split_url(u)[0]}),
                 "enclosing_loops": loops[:4],
                 "enclosing_function": function,
@@ -1970,17 +2131,17 @@ class JsScanner:
                 kind = blocks.get(oi, "")
                 if kind == "loop":
                     ln = block_lines.get(oi, tok[2])
-                    text = lines[ln - 1].strip()[:120] if 0 < ln <= len(lines) else ""
+                    text = _redact_text(lines[ln - 1].strip())[:120] if 0 < ln <= len(lines) else ""
                     loops.append({"line": ln, "text": text})
                 elif kind == "fn" and not function:
                     function = block_names.get(oi, "")
             elif tok[1] == "(" and parens.get(oi):
                 ln = tok[2]
-                text = lines[ln - 1].strip()[:120] if 0 < ln <= len(lines) else ""
+                text = _redact_text(lines[ln - 1].strip())[:120] if 0 < ln <= len(lines) else ""
                 loops.append({"line": ln, "text": text})
         for start, end, ln in bare_loops:
             if start <= i < end:
-                text = lines[ln - 1].strip()[:120] if 0 < ln <= len(lines) else ""
+                text = _redact_text(lines[ln - 1].strip())[:120] if 0 < ln <= len(lines) else ""
                 loops.append({"line": ln, "text": text})
         return loops, function
 
@@ -2209,7 +2370,7 @@ class Scanner:
                 })
                 cred["defined_in"].append({"file": rel, "line": line})
             elif looks_like_url:
-                entry["value_preview"] = raw_value[:120]
+                entry["value_preview"] = _redact_url_preview(raw_value)[:120]
 
     # -- pass 2: source ---------------------------------------------------
 
@@ -2231,10 +2392,15 @@ class Scanner:
         rel = str(path.relative_to(self.root)).replace("\\", "/")
         is_python = path.suffix.lower() == ".py"
 
-        # record "function called from inside a loop" for call-graph amplification
+        # record "function called from inside a loop" for call-graph amplification.
+        # Only lines that contain a call-like expression need the (up to 400-line)
+        # enclosing-loop walk. Running it for every source line made a 2 MB file
+        # quadratic in line count for no additional signal.
         for idx, line in enumerate(lines):
             stripped = line.strip()
             if not stripped or stripped.startswith(("#", "//", "*", "/*")):
+                continue
+            if not CALL_EXPR_RE.search(line):
                 continue
             loops = self._python_enclosing(lines, idx) if is_python \
                 else self._brace_enclosing(lines, idx)
@@ -2276,8 +2442,8 @@ class Scanner:
                     "file": rel,
                     "line": idx + 1,
                     "kind": kind,
-                    "evidence": stripped[:200],
-                    "url_hints": url_hints[:4],
+                    "evidence": _redact_text(stripped)[:200],
+                    "url_hints": [_redact_url_preview(u) for u in url_hints[:4]],
                     "hosts": hosts,
                     "enclosing_loops": loops,
                     "enclosing_function": self._python_function(lines, idx) if is_python else "",
@@ -2299,7 +2465,7 @@ class Scanner:
                     "file": rel,
                     "line": idx + 1,
                     "signal": m.group(0)[:60],
-                    "evidence": stripped[:160],
+                    "evidence": _redact_text(stripped)[:160],
                 })
 
         for i, f in enumerate(self.findings):
@@ -2466,7 +2632,7 @@ class Scanner:
             if indent >= target_indent:
                 continue
             if LOOP_PY_RE.match(line):
-                found.append({"line": j + 1, "text": line.strip()[:120]})
+                found.append({"line": j + 1, "text": _redact_text(line.strip())[:120]})
                 target_indent = indent
             elif line.lstrip().startswith(("def ", "class ", "async def ")):
                 if found:
@@ -2503,7 +2669,7 @@ class Scanner:
             if depth < 0:
                 depth = 0
                 if re.search(r"\b(for|while|forEach|\.map\(|\.each\()\b", line):
-                    found.append({"line": j + 1, "text": line.strip()[:120]})
+                    found.append({"line": j + 1, "text": _redact_text(line.strip())[:120]})
                     if len(found) >= 4:
                         break
         return found
@@ -2564,8 +2730,11 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
             die("every plan.endpoints entry must be an object", EXIT_USAGE)
         provider = e.get("provider", "unknown")
         endpoint = e.get("endpoint", "unknown")
+        raw_per_unit = e.get("calls_per_unit", 1)
+        if raw_per_unit is None:          # omitted means "one call per unit"
+            raw_per_unit = 1
         try:
-            per_unit = float(e.get("calls_per_unit", 1) or 1)
+            per_unit = float(raw_per_unit)
         except (TypeError, ValueError):
             die(f"endpoint {provider}::{endpoint} has a non-numeric calls_per_unit "
                 f"({e.get('calls_per_unit')!r})", EXIT_USAGE)
@@ -2802,12 +2971,37 @@ def verify_approval(path: Path, plan: Optional[Dict[str, Any]],
     budget = approval.get("budget")
     if not isinstance(budget, dict):
         problems.append("approval has no budget object")
-    elif budget.get("max_usd") is None and budget.get("max_calls") is None:
-        problems.append("approval has no ceiling (max_usd and max_calls are both empty)")
+    else:
+        # A budget is a machine-checked contract, not prose. A value such as
+        # "nan", "", true or -1 must never be accepted as a ceiling and then
+        # silently disappear in the runtime's float parsing (which would leave
+        # the run unbounded).
+        for field_name in ("max_usd", "max_calls"):
+            raw_ceiling = budget.get(field_name)
+            if raw_ceiling is None:
+                continue
+            if isinstance(raw_ceiling, bool):
+                problems.append(f"approval budget.{field_name} must be a finite non-negative number")
+                continue
+            try:
+                ceiling = float(raw_ceiling)
+            except (TypeError, ValueError):
+                problems.append(f"approval budget.{field_name} must be a finite non-negative number")
+                continue
+            if not math.isfinite(ceiling) or ceiling < 0:
+                problems.append(f"approval budget.{field_name} must be a finite non-negative number")
+        if budget.get("max_usd") is None and budget.get("max_calls") is None:
+            problems.append("approval has no ceiling (max_usd and max_calls are both empty)")
+        on_breach = budget.get("on_breach", "raise")
+        if on_breach not in ("raise", "exit"):
+            problems.append("approval budget.on_breach must be 'raise' or 'exit'")
 
-    expires = parse_iso(approval.get("expires_at", ""))
-    if expires and expires < datetime.now(timezone.utc):
-        problems.append(f"approval expired at {approval['expires_at']}")
+    expires_raw = approval.get("expires_at")
+    expires = parse_iso(expires_raw)
+    if expires is None:
+        problems.append("approval has no valid expires_at timestamp")
+    elif expires < datetime.now(timezone.utc):
+        problems.append(f"approval expired at {expires_raw}")
 
     if catalog is not None and approval.get("prices_sha256") != catalog.catalog_hash():
         problems.append("price catalog changed after approval (prices_sha256 mismatch) -- re-confirm")
@@ -2903,10 +3097,10 @@ def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
                 continue
             # recost writes this file, but a half-flushed line or a hand-edited NDJSON
             # must not take down the report right after a paid run.
-            c = int(_num(m.get("requestCount")))
-            errors_n = int(_num(m.get("errorCount")))
-            latency = _num(m.get("totalLatencyMs"))
-            p95 = _num(m.get("p95LatencyMs"))
+            c = max(0, int(_num(m.get("requestCount"))))
+            errors_n = max(0, int(_num(m.get("errorCount"))))
+            latency = max(0.0, _num(m.get("totalLatencyMs")))
+            p95 = max(0.0, _num(m.get("p95LatencyMs")))
             key = f"{m.get('provider')}/{m.get('endpoint')}"
             bucket = by_endpoint.setdefault(key, {
                 "provider": m.get("provider"),
@@ -2925,7 +3119,7 @@ def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
                 cost = c * catalog_price
                 bucket["usd_source"] = "pricing.json"
             else:
-                cost = _num(m.get("estimatedCostCents")) / 100.0
+                cost = max(0.0, _num(m.get("estimatedCostCents")) / 100.0)
             bucket["calls"] += c
             bucket["errors"] += errors_n
             bucket["usd"] += cost
@@ -2997,6 +3191,10 @@ def read_daily_usage(paths: Paths, day: Optional[str] = None) -> Dict[str, Any]:
                         cost = float(row.get("u", 0.0) or 0.0)
                     except (TypeError, ValueError):
                         cost = 0.0
+                    if not math.isfinite(cost) or cost < 0:
+                        # The ledger is append-only and trusted at runtime, but a
+                        # corrupted/edited negative row must not refund the day.
+                        cost = 0.0
                     calls[key] = calls.get(key, 0) + 1
                     usd[key] = usd.get(key, 0.0) + cost
                     total_calls += 1
@@ -3030,7 +3228,7 @@ def daily_config(paths: Paths) -> Dict[str, Any]:
     per = {str(k): v for k, v in per_raw.items() if isinstance(v, dict)} \
         if isinstance(per_raw, dict) else {}
     return {
-        "enabled": raw.get("enabled", True) is not False,
+        "enabled": _config_enabled(raw.get("enabled"), True),
         "default": default,
         "per_endpoint": per,
         "global": global_rule,
@@ -3042,6 +3240,49 @@ def daily_rule_for(limits: Dict[str, Any], key: str) -> Dict[str, Any]:
     if key in per:
         return per[key] or {}
     return limits.get("default") or {}
+
+
+def _daily_cap_error(rule: Any) -> Optional[str]:
+    """Return why a daily rule cannot be enforced, or None when it is usable.
+
+    The runtimes reject these values; `check` must report the same typo instead of
+    counting the rule and claiming a daily cap exists.
+    """
+    if not isinstance(rule, dict):
+        return None
+    for field_name in ("max_calls", "max_usd"):
+        raw = rule.get(field_name)
+        if raw is None:
+            continue
+        if isinstance(raw, str) and not raw.strip():
+            continue
+        if isinstance(raw, bool):
+            return f"{field_name} must be a finite non-negative number"
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return f"{field_name} must be a finite non-negative number"
+        if not math.isfinite(value) or value < 0:
+            return f"{field_name} must be a finite non-negative number"
+    return None
+
+
+def _config_enabled(value: Any, default: bool = True) -> bool:
+    """Read a boolean flag from hand-edited config.
+
+    JSON booleans are preferred, but users (and older docs) often write
+    ``"false"``/``"off"``/``0``. Treat those as false consistently in the CLI,
+    dashboard and both runtimes instead of silently keeping the brake off.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "off", "disabled"}
+    return default
 
 
 def _num_or_none(value: Any) -> Optional[float]:
@@ -3242,9 +3483,10 @@ def cmd_daily(args: argparse.Namespace) -> int:
             state = "EXHAUSTED"
         elif max_calls is not None and used >= 0.8 * max_calls:
             state = "near cap"
-        rows.append([key, count(used), count(max_calls) if max_calls else "-",
+        rows.append([key, count(used),
+                     count(max_calls) if max_calls is not None else "-",
                      left_calls or "-", money(spent),
-                     money(max_usd) if max_usd else "-", left_usd or "-", state])
+                     money(max_usd) if max_usd is not None else "-", left_usd or "-", state])
 
     if rows:
         table(["endpoint", "calls", "cap", "left", "spent", "cap $", "left $", ""],
@@ -3526,18 +3768,43 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _price_amount(value: Any, unit: str) -> str:
+    """Render a catalog amount without crashing on a hand-edited bad value."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return f"{unit} ?"
+    if not math.isfinite(number) or number < 0:
+        return f"{unit} ?"
+    return f"{unit} {number:g}"
+
+
 def cmd_price(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
+    requested_unit = None
+    if args.currency is not None:
+        requested_unit = " ".join(args.currency.split())[:40]
+        if not requested_unit:
+            die("--currency must be a non-empty unit such as USD, CNY or credits", EXIT_USAGE)
+        doc = read_json(paths.pricing, {}) or {}
+        if not isinstance(doc, dict):
+            doc = {}
+        doc["currency"] = requested_unit
+        doc.setdefault("unpriced_policy", "block")
+        write_json(paths.pricing, doc)
+
     catalog = PricingCatalog(paths)
 
     if args.set:
         if "=" not in args.set:
-            die("--set expects '<provider>::<endpoint>=<USD_PER_CALL>'", EXIT_USAGE)
+            die("--set expects '<provider>::<endpoint>=<PRICE_PER_CALL>'", EXIT_USAGE)
         key, raw = args.set.split("=", 1)
         if "::" not in key:
             die("--set key must be '<provider>::<endpoint>'", EXIT_USAGE)
         value = _float_arg(raw, "--set value")
         doc = read_json(paths.pricing, {}) or {}
+        if not isinstance(doc, dict):
+            doc = {}
         if not isinstance(doc.get("overrides"), dict):
             doc["overrides"] = {}
         doc["overrides"][key] = {
@@ -3546,10 +3813,11 @@ def cmd_price(args: argparse.Namespace) -> int:
             "note": args.note or "",
             "set_at": now_iso(),
         }
-        doc.setdefault("currency", "USD")
+        doc["currency"] = normalize_currency(doc.get("currency"))
         doc.setdefault("unpriced_policy", "block")
         write_json(paths.pricing, doc)
-        info(f"priced {key} = {money(value)} per call ({args.source or 'user-provided'})")
+        info(f"priced {key} = {doc['currency']} {value:g} per call "
+             f"({args.source or 'user-provided'})")
         return EXIT_OK
 
     if args.add_custom:
@@ -3558,6 +3826,8 @@ def cmd_price(args: argparse.Namespace) -> int:
         if not required.issubset(parts):
             die("--add-custom needs host= provider= endpoint= usd= [path=]", EXIT_USAGE)
         doc = read_json(paths.pricing, {}) or {}
+        if not isinstance(doc, dict):
+            doc = {}
         if not isinstance(doc.get("custom_rules"), list):
             doc["custom_rules"] = []
         usd = _float_arg(parts["usd"], "--add-custom usd=")
@@ -3571,13 +3841,21 @@ def cmd_price(args: argparse.Namespace) -> int:
             "set_at": now_iso(),
         }
         doc["custom_rules"].append(rule_doc)
+        doc["currency"] = normalize_currency(doc.get("currency"))
+        doc.setdefault("unpriced_policy", "block")
         write_json(paths.pricing, doc)
         info(f"added custom rule {rule_doc['host_pattern']}{rule_doc['path_prefix'] or ''} "
-             f"-> {rule_doc['provider']}::{rule_doc['endpoint']} @ {money(rule_doc['usd_per_call'])}")
+             f"-> {rule_doc['provider']}::{rule_doc['endpoint']} @ "
+             f"{doc['currency']} {rule_doc['usd_per_call']:g}")
+        return EXIT_OK
+
+    if requested_unit is not None and not args.list:
+        info(f"price unit set to {requested_unit}")
         return EXIT_OK
 
     print()
     rule("PRICE CATALOG")
+    print(f"currency     : {catalog.currency}")
     print(f"overrides    : {len(catalog.overrides)}")
     print(f"custom rules : {len(catalog.custom_rules)}")
     print(f"recost rules : {len(catalog.builtin_rules)} "
@@ -3588,18 +3866,21 @@ def cmd_price(args: argparse.Namespace) -> int:
         print()
         rows = []
         for key, entry in sorted(catalog.overrides.items()):
-            rows.append([key, money(entry.get("usd_per_call")), entry.get("source", "-")])
+            rows.append([key, _price_amount(entry.get("usd_per_call"), catalog.currency),
+                         entry.get("source", "-")])
         for entry in catalog.custom_rules:
             rows.append([f"{entry.get('provider')}::{entry.get('endpoint')}",
-                         money(entry.get("usd_per_call")), entry.get("source", "-")])
+                         _price_amount(entry.get("usd_per_call"), catalog.currency),
+                         entry.get("source", "-")])
         if rows:
-            table(["endpoint key", "USD/call", "source"], rows, ["l", "r", "l"])
+            table(["endpoint key", f"{catalog.currency}/call", "source"], rows, ["l", "r", "l"])
         else:
             print("(no overrides or custom rules yet)")
             print("Everything falls back to recost's built-in rough averages:")
-            rows = [[f"{r.get('provider')}::{r.get('endpoint')}", money(r.get('usd_per_call'))]
+            rows = [[f"{r.get('provider')}::{r.get('endpoint')}",
+                     _price_amount(r.get("usd_per_call"), catalog.currency)]
                     for r in catalog.builtin_rules if r.get("endpoint")][:40]
-            table(["provider::endpoint", "USD/call"], rows, ["l", "r"])
+            table(["provider::endpoint", f"{catalog.currency}/call"], rows, ["l", "r"])
     print()
     return EXIT_OK
 
@@ -3680,7 +3961,9 @@ def _auto_seed_daily_limits(paths: Paths, est: Dict[str, Any]) -> Tuple[List[str
 
     for e in est.get("endpoints", []):
         key = f"{e['provider']}::{e['endpoint']}"
-        if key in per:
+        # A null/string placeholder is not a usable cap; fill it instead of
+        # silently leaving this endpoint with no daily allowance.
+        if isinstance(per.get(key), dict):
             existing.append(key)
             continue
         calls = max(1.0, float(e.get("calls") or 0.0))
@@ -3878,6 +4161,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         budget = {}
     pricing_mode = approval.get("pricing_mode", MODE_COST)
     count_only = pricing_mode == MODE_COUNT_ONLY
+    cfg_doc = read_json(paths.config, {}) or {}
+    project_id = cfg_doc.get("project_id", "") if isinstance(cfg_doc, dict) else ""
+    if not isinstance(project_id, str):
+        # A hand-edited config must not make subprocess.run() raise TypeError
+        # while building the child environment.
+        project_id = str(project_id) if project_id is not None else ""
     env = os.environ.copy()
     env.update({
         "GUARDRAIL_RUN_ID": run_id,
@@ -3889,7 +4178,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         "GUARDRAIL_ON_BREACH": str(budget.get("on_breach", "raise")),
         "GUARDRAIL_REQUIRE_APPROVAL": "1",
         "GUARDRAIL_PRICING_MODE": pricing_mode,
-        "GUARDRAIL_PROJECT_ID": (read_json(paths.config, {}) or {}).get("project_id", ""),    })
+        "GUARDRAIL_PROJECT_ID": project_id,
+    })
     if budget.get("max_usd") is not None:
         env["GUARDRAIL_MAX_USD"] = str(budget["max_usd"])
     else:
@@ -3903,28 +4193,55 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.dry_run:
         env["GUARDRAIL_DRY_RUN"] = "1"
 
+    # A re-used run id must not inherit the previous attempt's evidence: a stale
+    # breach would mark a clean run as breached, a stale runtime_started file
+    # would mark an uninstrumented run as protected, and a stale actual.json would
+    # make `--export-env` + `report` describe the previous attempt. Clear before
+    # either mode, not only before a direct child run.
+    for stale in ("runtime_started.json", "breach.json", "actual.json", "report.md",
+                  "runtime.json", "manifest.json", "approval.json", "plan.json"):
+        try:
+            (run_dir / stale).unlink()
+        except OSError:
+            pass
+
+    # Keep the run directory self-describing even when --approval points outside
+    # it: the dashboard, report fallback and a later audit all read approval.json
+    # and plan.json from here.
+    try:
+        write_json(run_dir / "approval.json", approval)
+        if isinstance(plan, dict):
+            write_json(run_dir / "plan.json", plan)
+        # Point the child at the snapshot we just verified, not at the mutable
+        # external file. Otherwise an edit between verify_approval() and the child
+        # could silently raise the ceiling the runtime reads.
+        env["GUARDRAIL_APPROVAL"] = str(run_dir / "approval.json")
+    except OSError as exc:
+        if args.export_env:
+            # An exported environment can outlive this process and the external
+            # approval file is mutable; do not hand out a snapshot that was not written.
+            die(f"could not snapshot the approval/plan into {run_dir}: {exc}", EXIT_USAGE)
+        # The direct child still gets the verified original path in its environment,
+        # and the stale snapshot was removed above, so it cannot fall back to old terms.
+        warn(f"could not snapshot the approval/plan into {run_dir}: {exc}")
+
     if args.export_env:
         keys = [
             "GUARDRAIL_RUN_ID", "GUARDRAIL_RUN_DIR", "GUARDRAIL_APPROVAL", "GUARDRAIL_ROOT",
             "GUARDRAIL_MAX_USD", "GUARDRAIL_MAX_CALLS", "GUARDRAIL_ON_BREACH",
             "GUARDRAIL_REQUIRE_APPROVAL", "GUARDRAIL_PRICING_MODE",
             "GUARDRAIL_ALLOW_UNPRICED", "GUARDRAIL_PROJECT_ID",
+            "GUARDRAIL_DRY_RUN",
         ]
         for key in keys:
-            print(f"{key}={env.get(key, '')}")
+            # Values are paths and numbers, but a project path can contain spaces
+            # (common on Windows and macOS). Quote for `eval "$(...)"` in POSIX
+            # shells; the docs show the matching PowerShell unquoting step.
+            print(f"{key}={shlex.quote(str(env.get(key, '')))}")
         return EXIT_OK
 
-    # A re-used run id must not inherit the previous attempt's evidence: a stale
-    # breach would mark a clean run as breached, and a stale runtime_started file
-    # would mark an uninstrumented run as protected.
-    for stale in ("runtime_started.json", "breach.json", "actual.json", "report.md",
-                  "runtime.json"):
-        try:
-            (run_dir / stale).unlink()
-        except OSError:
-            pass
-
     started = now_iso()
+    shown_command = _redact_command(args.cmd)
     print()
     rule("RUN")
     print(f"run_id   : {run_id}")
@@ -3933,14 +4250,14 @@ def cmd_run(args: argparse.Namespace) -> int:
               f"(count-only: cost is not tracked)")
     else:
         print(f"budget   : {money(budget.get('max_usd'))} / {count(budget.get('max_calls'))} calls")
-    print(f"command  : {' '.join(args.cmd)}")
+    print(f"command  : {' '.join(shown_command)}")
     print()
 
     manifest = {
         "version": SCHEMA_VERSION,
         "run_id": run_id,
         "started_at": started,
-        "command": args.cmd,
+        "command": shown_command,
         "cwd": str(Path.cwd()),
         "approval_path": str(approval_path),
         "pricing_mode": pricing_mode,
@@ -3956,7 +4273,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         completed = subprocess.run(args.cmd, env=env, cwd=str(Path.cwd()))
         exit_code = completed.returncode
     except FileNotFoundError:
-        die(f"command not found: {args.cmd[0]}", EXIT_USAGE)
+        die(f"command not found: {(shown_command or ['?'])[0]}", EXIT_USAGE)
         return EXIT_USAGE
     except OSError as exc:
         die(f"cannot start the command: {exc}", EXIT_USAGE)
@@ -3993,17 +4310,17 @@ def cmd_run(args: argparse.Namespace) -> int:
             by_endpoint.append({
                 "provider": bucket.get("provider"),
                 "endpoint": bucket.get("endpoint"),
-                "calls": int(_num(bucket.get("attempts"))),
+                "calls": max(0, int(_num(bucket.get("attempts")))),
                 "errors": 0,
-                "usd": _num(bucket.get("usd")),
+                "usd": max(0.0, _num(bucket.get("usd"))),
                 "p95_max": 0.0,
                 "avg_latency": 0.0,
                 "usd_source": "runtime-guard",
             })
         actuals = {
-            "calls": int(_num(runtime_doc.get("attempts"))),
+            "calls": max(0, int(_num(runtime_doc.get("attempts")))),
             "errors": 0,
-            "usd": _num(runtime_doc.get("usd")),
+            "usd": max(0.0, _num(runtime_doc.get("usd"))),
             "started_at": runtime_doc.get("started_at"),
             "ended_at": runtime_doc.get("generated_at"),
             "by_endpoint": sorted(by_endpoint, key=lambda x: (-(x.get("usd") or 0.0), -x["calls"])),
@@ -4133,17 +4450,99 @@ def cmd_run(args: argparse.Namespace) -> int:
     return EXIT_BREACH if breached else exit_code
 
 
+def _actual_from_runtime(run_dir: Path, run_id: str, approval: Dict[str, Any],
+                         runtime: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Build the reconciled actual.json for a run launched via `--export-env`.
+
+    That workflow never runs a child through `guardrail.py run`, so no CLI
+    actual.json exists; the in-process runtime still wrote runtime.json (and
+    maybe breach.json). Reconcile both so `report`, `status`, `log` and the
+    dashboard can see the run instead of claiming it never happened.
+    """
+    if not isinstance(runtime, dict) or not runtime:
+        return None
+    mode = (runtime.get("pricing_mode") or approval.get("pricing_mode") or MODE_COST)
+    count_only = mode == MODE_COUNT_ONLY
+    raw_buckets = runtime.get("by_endpoint")
+    if not isinstance(raw_buckets, dict):
+        raw_buckets = {}
+    buckets: List[Dict[str, Any]] = []
+    for bucket in raw_buckets.values():
+        if not isinstance(bucket, dict):
+            continue
+        buckets.append({
+            "provider": bucket.get("provider"),
+            "endpoint": bucket.get("endpoint"),
+            "calls": max(0, int(_num(bucket.get("attempts")))),
+            "errors": 0,
+            "usd": None if count_only else max(0.0, _num(bucket.get("usd"))),
+            "p95_max": 0.0,
+            "avg_latency": 0.0,
+            "usd_source": "runtime-guard",
+        })
+    started = runtime.get("started_at")
+    finished = runtime.get("generated_at") or now_iso()
+    elapsed = None
+    start_epoch = _iso_epoch(started) if isinstance(started, str) else None
+    end_epoch = _iso_epoch(finished) if isinstance(finished, str) else None
+    if start_epoch is not None and end_epoch is not None and end_epoch >= start_epoch:
+        elapsed = round(end_epoch - start_epoch, 2)
+    breach = read_json(run_dir / "breach.json") if (run_dir / "breach.json").exists() else None
+    doc: Dict[str, Any] = {
+        "version": SCHEMA_VERSION,
+        "run_id": runtime.get("run_id") or run_id,
+        "started_at": started or finished,
+        "finished_at": finished,
+        "elapsed_s": elapsed,
+        "child_exit_code": None,
+        "breached": bool(breach),
+        "protected": True,
+        "actual": {
+            "calls": max(0, int(_num(runtime.get("attempts")))),
+            "errors": 0,
+            "usd": None if count_only else max(0.0, _num(runtime.get("usd"))),
+            "started_at": started,
+            "ended_at": finished,
+            "by_endpoint": sorted(
+                buckets, key=lambda x: (-(x.get("usd") or 0.0), -x["calls"])),
+            "timeline": [],
+        },
+        "budget": approval.get("budget") or {},
+        "predicted": approval.get("scope"),
+        "telemetry_dir": str(recost_local_dir()),
+        "telemetry_source": "runtime-guard",
+        "pricing_mode": mode,
+        "cost_tracked": not count_only,
+        "reconciled_from": "runtime.json",
+    }
+    if breach is not None:
+        doc["breach"] = breach
+    return doc
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
     run_id = safe_run_id(args.run_id)
     run_dir = paths.run_dir(run_id)
     actual_doc = read_json(run_dir / "actual.json")
-    if not isinstance(actual_doc, dict) or not actual_doc:
-        die(f"no actual.json for {args.run_id} -- was the run started via `guardrail.py run`?",
-            EXIT_USAGE)
-
     approval = read_json(run_dir / "approval.json", {}) or {}
+    if not isinstance(approval, dict):
+        approval = {}
+    if not isinstance(actual_doc, dict) or not actual_doc:
+        runtime = read_json(run_dir / "runtime.json", {}) or {}
+        actual_doc = _actual_from_runtime(run_dir, run_id, approval, runtime)
+        if not actual_doc:
+            die(f"no actual.json for {args.run_id} -- was the run started via "
+                f"`guardrail.py run` (or via its --export-env environment)?",
+                EXIT_USAGE)
+        try:
+            write_json(run_dir / "actual.json", actual_doc)
+        except OSError as exc:
+            warn(f"could not write {run_dir / 'actual.json'}: {exc}")
+
     manifest = read_json(run_dir / "manifest.json", {}) or {}
+    if not isinstance(manifest, dict):
+        manifest = {}
     scope = approval.get("scope")
     predicted = scope if isinstance(scope, dict) else {}
     raw_actual = actual_doc.get("actual")
@@ -4307,10 +4706,19 @@ def cmd_check(args: argparse.Namespace) -> int:
         + "   (or run count-only with a call ceiling the user sets)")
 
     limits = daily_config(paths)
-    default_set = bool(limits["default"].get("max_calls") or limits["default"].get("max_usd"))
+    default_set = (limits["default"].get("max_calls") is not None
+                   or limits["default"].get("max_usd") is not None)
     caps = len(limits["per_endpoint"]) + (1 if default_set else 0)
-    add("daily caps", limits["enabled"] and caps > 0,
-        f"{caps} rule(s), enabled={limits['enabled']}",
+    bad_caps = []
+    for label, rule_doc in [("default", limits["default"]),
+                            ("global", limits["global"])] + [
+                                (key, value) for key, value in limits["per_endpoint"].items()]:
+        problem = _daily_cap_error(rule_doc)
+        if problem:
+            bad_caps.append(f"{label}: {problem}")
+    add("daily caps", limits["enabled"] and caps > 0 and not bad_caps,
+        (f"{caps} rule(s), enabled={limits['enabled']}" if not bad_caps
+         else f"{len(bad_caps)} invalid: " + "; ".join(bad_caps)[:100]),
         self_cmd("limits", "--set", "'provider::endpoint=2000'") +
         "   (or let `confirm` seed them)")
 
@@ -4423,7 +4831,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         # never "?" for the prediction and "$0.00" for the actual.
         mode = actual.get("pricing_mode") or approval.get("pricing_mode") or MODE_COST
         tracked = mode != MODE_COUNT_ONLY
-        started = manifest.get("started_at") or predicted.get("started_at") or "-"
+        started = (manifest.get("started_at") or actuals.get("started_at")
+                   or actual.get("started_at") or predicted.get("started_at") or "-")
         started = str(started)[:19] if started is not None else "-"
         rows.append([
             run_dir.name,
@@ -4482,7 +4891,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("price", help="inspect or extend the unit price catalog")
     p.add_argument("--list", action="store_true")
-    p.add_argument("--set", help="'provider::endpoint=USD_PER_CALL'")
+    p.add_argument("--set", help="'provider::endpoint=PRICE_PER_CALL'")
+    p.add_argument("--currency", help="unit/currency for every price, e.g. USD, CNY, credits")
     p.add_argument("--source", help="where the price came from (user, invoice, price sheet URL)")
     p.add_argument("--note")
     p.add_argument("--add-custom", nargs="+",

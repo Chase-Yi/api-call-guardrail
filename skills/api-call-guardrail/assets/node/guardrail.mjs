@@ -7,6 +7,7 @@ const guardrail = require('./guardrail.cjs');
 
 export const init = guardrail.init;
 export const track = guardrail.track;
+export const snapshot = guardrail.snapshot;
 export const stop = guardrail.stop;
 export const GuardrailError = guardrail.GuardrailError;
 export default guardrail;
