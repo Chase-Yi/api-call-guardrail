@@ -44,7 +44,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
@@ -157,7 +157,7 @@ def ensure_dashboard(paths: Paths, run_id: Optional[str] = None, port: Optional[
         return None
     run_id = run_id or _latest_run_id(paths)
     state = read_json(state_path, {}) or {}
-    existing = int(state.get("port") or 0)
+    existing = _int_or_zero(state.get("port"))
     if _dashboard_answers(existing, paths.root):
         url = str(state.get("url") or f"http://127.0.0.1:{existing}/")
         if run_id:
@@ -209,7 +209,7 @@ def ensure_dashboard(paths: Paths, run_id: Optional[str] = None, port: Optional[
     url = ""
     while time.time() < deadline:
         state = read_json(state_path, {}) or {}
-        candidate = int(state.get("port") or 0)
+        candidate = _int_or_zero(state.get("port"))
         if candidate and _dashboard_answers(candidate, paths.root):
             url = str(state.get("url") or f"http://127.0.0.1:{candidate}/")
             break
@@ -434,6 +434,33 @@ def _whole(value: Any) -> Any:
     return int(num) if num.is_integer() else num
 
 
+def _float_arg(raw: Any, flag: str) -> float:
+    """Parse a numeric CLI value, or stop with a usage error instead of a traceback."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        die(f"{flag} expects a number, got {raw!r}", EXIT_USAGE)
+    if value < 0:
+        die(f"{flag} cannot be negative (got {value:g})", EXIT_USAGE)
+    return value
+
+
+def _int_or_zero(value: Any) -> int:
+    """A hand-edited state file must not crash a command: 0 when it is not a number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _num(value: Any, default: float = 0.0) -> float:
+    """Same idea for artifacts people edit by hand: a bad number is 0, not a traceback."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def runtime_is_wired(root: Path) -> Tuple[bool, str]:
     """True if some application file in the project starts the guardrail runtime.
 
@@ -489,6 +516,8 @@ class Paths:
     def runs_root(self) -> Path:
         cfg = read_json(self.config, {}) or {}
         rel = cfg.get("logs_dir") or DEFAULT_RUNS_DIR
+        if not isinstance(rel, str) or not rel.strip():
+            rel = DEFAULT_RUNS_DIR        # a hand-edited config must not crash every command
         p = Path(rel)
         return p if p.is_absolute() else self.root / p
 
@@ -518,8 +547,8 @@ def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
     for bucket in actual.get("by_endpoint", []) or []:
         key = f"{bucket.get('provider')}::{bucket.get('endpoint')}"
         endpoints[key] = {
-            "calls": int(bucket.get("calls", 0) or 0),
-            "usd": None if count_only else round(float(bucket.get("usd", 0.0) or 0.0), 6),
+            "calls": int(_num(bucket.get("calls"))),
+            "usd": None if count_only else round(_num(bucket.get("usd")), 6),
         }
     command = manifest.get("command")
     if isinstance(command, (list, tuple)):
@@ -535,8 +564,8 @@ def build_run_log_entry(run_dir: Path) -> Optional[Dict[str, Any]]:
         "breached": bool(actual_doc.get("breached")),
         "predicted_calls": _whole(predicted.get("calls")),
         "predicted_usd": None if count_only else predicted.get("usd_expected"),
-        "calls_total": int(actual.get("calls", 0) or 0),
-        "usd_total": None if count_only else round(float(actual.get("usd", 0.0) or 0.0), 6),
+        "calls_total": int(_num(actual.get("calls"))),
+        "usd_total": None if count_only else round(_num(actual.get("usd")), 6),
         "pricing_mode": pricing_mode,
         "endpoints": endpoints,
         "command": command,
@@ -623,9 +652,14 @@ class PricingCatalog:
         self.paths = paths
         self.pricing_path = override_path or paths.pricing
         self.doc: Dict[str, Any] = read_json(self.pricing_path, {}) or {}
+        if not isinstance(self.doc, dict):
+            self.doc = {}
         self.currency = self.doc.get("currency", "USD")
-        self.overrides: Dict[str, Dict[str, Any]] = self.doc.get("overrides", {}) or {}
-        self.custom_rules: List[Dict[str, Any]] = self.doc.get("custom_rules", []) or []
+        overrides = self.doc.get("overrides", {})
+        self.overrides: Dict[str, Dict[str, Any]] = overrides if isinstance(overrides, dict) else {}
+        custom = self.doc.get("custom_rules", [])
+        self.custom_rules: List[Dict[str, Any]] = (
+            [r for r in custom if isinstance(r, dict)] if isinstance(custom, list) else [])
         self.builtin_rules: List[Dict[str, Any]] = self._load_builtin()
         self.unpriced_policy = self.doc.get("unpriced_policy", "block")
 
@@ -1241,9 +1275,14 @@ def compute_estimate(plan: Dict[str, Any], catalog: PricingCatalog) -> Dict[str,
         })
 
     bands_cfg = plan.get("bands") or {}
-    low_factor = float(bands_cfg.get("low", 0.8))
-    high_factor = float(bands_cfg.get("high", 1.5))
-    contingency_pct = float(plan.get("contingency_pct", 20.0))
+    if not isinstance(bands_cfg, dict):
+        bands_cfg = {}
+    try:
+        low_factor = float(bands_cfg.get("low", 0.8))
+        high_factor = float(bands_cfg.get("high", 1.5))
+        contingency_pct = float(plan.get("contingency_pct", 20.0))
+    except (TypeError, ValueError):
+        die("plan.bands and plan.contingency_pct must be numbers", EXIT_USAGE)
     high_with_contingency = total_usd * (1.0 + contingency_pct / 100.0)
     effective_high = max(total_usd * high_factor, high_with_contingency)
 
@@ -1353,7 +1392,10 @@ def build_approval(paths: Paths, plan_path: Path, plan: Dict[str, Any],
         max_calls = float(budget_calls) if budget_calls is not None else None
     else:
         max_usd = float(budget_usd) if budget_usd is not None else est["usd_high"]
-        max_calls = float(budget_calls) if budget_calls is not None else est["calls_total"] * 1.1
+        # Floor at 1: a plan that rounds to zero calls must not produce a ceiling that
+        # blocks the very first request.
+        max_calls = (float(budget_calls) if budget_calls is not None
+                     else max(1.0, est["calls_total"] * 1.1))
     return {
         "version": SCHEMA_VERSION,
         "run_id": run_id,
@@ -1471,6 +1513,14 @@ def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
         w_calls = 0
         w_usd = 0.0
         for m in w.get("metrics", []) or []:
+            if not isinstance(m, dict):
+                continue
+            # recost writes this file, but a half-flushed line or a hand-edited NDJSON
+            # must not take down the report right after a paid run.
+            c = int(_num(m.get("requestCount")))
+            errors_n = int(_num(m.get("errorCount")))
+            latency = _num(m.get("totalLatencyMs"))
+            p95 = _num(m.get("p95LatencyMs"))
             key = f"{m.get('provider')}/{m.get('endpoint')}"
             bucket = by_endpoint.setdefault(key, {
                 "provider": m.get("provider"),
@@ -1482,7 +1532,6 @@ def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
                 "p95_max": 0.0,
                 "usd_source": "recost:estimatedCostCents",
             })
-            c = int(m.get("requestCount", 0) or 0)
             catalog_price = None
             if catalog is not None:
                 catalog_price = catalog.usd_per_call(str(m.get("provider")), str(m.get("endpoint")))
@@ -1490,12 +1539,12 @@ def aggregate(windows: Iterable[Dict[str, Any]], run_id: Optional[str] = None,
                 cost = c * catalog_price
                 bucket["usd_source"] = "pricing.json"
             else:
-                cost = float(m.get("estimatedCostCents", 0.0) or 0.0) / 100.0
+                cost = _num(m.get("estimatedCostCents")) / 100.0
             bucket["calls"] += c
-            bucket["errors"] += int(m.get("errorCount", 0) or 0)
+            bucket["errors"] += errors_n
             bucket["usd"] += cost
-            bucket["latency_total"] += float(m.get("totalLatencyMs", 0.0) or 0.0)
-            bucket["p95_max"] = max(bucket["p95_max"], float(m.get("p95LatencyMs", 0.0) or 0.0))
+            bucket["latency_total"] += latency
+            bucket["p95_max"] = max(bucket["p95_max"], p95)
             w_calls += c
             w_usd += cost
 
@@ -1553,7 +1602,10 @@ def read_daily_usage(paths: Paths, day: Optional[str] = None) -> Dict[str, Any]:
                     except json.JSONDecodeError:
                         continue
                     key = str(row.get("k", "unknown/unknown"))
-                    cost = float(row.get("u", 0.0) or 0.0)
+                    try:
+                        cost = float(row.get("u", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        cost = 0.0
                     calls[key] = calls.get(key, 0) + 1
                     usd[key] = usd.get(key, 0.0) + cost
                     total_calls += 1
@@ -1699,19 +1751,21 @@ def cmd_limits(args: argparse.Namespace) -> int:
         if "=" not in spec:
             die("--set expects 'provider::endpoint=MAX_CALLS'", EXIT_USAGE)
         key, value = spec.split("=", 1)
+        limit = _float_arg(value, "--set")
         entry = raw["per_endpoint"].setdefault(key, {"max_calls": None, "max_usd": None})
-        entry["max_calls"] = float(value)
+        entry["max_calls"] = limit
         changed = True
-        info(f"daily cap for {key}: {count(float(value))} calls/day")
+        info(f"daily cap for {key}: {count(limit)} calls/day")
 
     for spec in (args.set_usd or []):
         if "=" not in spec:
             die("--set-usd expects 'provider::endpoint=USD'", EXIT_USAGE)
         key, value = spec.split("=", 1)
+        limit = _float_arg(value, "--set-usd")
         entry = raw["per_endpoint"].setdefault(key, {"max_calls": None, "max_usd": None})
-        entry["max_usd"] = float(value)
+        entry["max_usd"] = limit
         changed = True
-        info(f"daily cap for {key}: {money(float(value))}/day")
+        info(f"daily cap for {key}: {money(limit)}/day")
 
     for spec in (args.clear or []):
         if raw["per_endpoint"].pop(spec, None) is not None:
@@ -1747,8 +1801,8 @@ def cmd_limits(args: argparse.Namespace) -> int:
     else:
         print()
         print("No per-endpoint caps yet. Examples:")
-        print('  ' + self_cmd("limits", "--set", '"vendor::drug_detail=2000"'))
-        print('  ' + self_cmd("limits", "--set-usd", '"vendor::drug_detail=240"'))
+        print('  ' + self_cmd("limits", "--set", '"vendor::order_detail=2000"'))
+        print('  ' + self_cmd("limits", "--set-usd", '"vendor::order_detail=240"'))
         print('  ' + self_cmd("limits", "--default-calls", "5000", "--global-usd", "250"))
     print()
     return EXIT_OK
@@ -2050,12 +2104,13 @@ def cmd_price(args: argparse.Namespace) -> int:
         if not required.issubset(parts):
             die("--add-custom needs host= provider= endpoint= usd= [path=]", EXIT_USAGE)
         doc = read_json(paths.pricing, {}) or {}
+        usd = _float_arg(parts["usd"], "--add-custom usd=")
         rule_doc = {
             "host_pattern": parts["host"],
             "path_prefix": parts.get("path") or None,
             "provider": parts["provider"],
             "endpoint": parts["endpoint"],
-            "usd_per_call": float(parts["usd"]),
+            "usd_per_call": usd,
             "source": parts.get("source", "user-provided"),
             "set_at": now_iso(),
         }
@@ -2446,9 +2501,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "usd_source": "runtime-guard",
             })
         actuals = {
-            "calls": int(runtime_doc.get("attempts", 0) or 0),
+            "calls": int(_num(runtime_doc.get("attempts"))),
             "errors": 0,
-            "usd": float(runtime_doc.get("usd", 0.0) or 0.0),
+            "usd": _num(runtime_doc.get("usd")),
             "started_at": runtime_doc.get("started_at"),
             "ended_at": runtime_doc.get("generated_at"),
             "by_endpoint": sorted(by_endpoint, key=lambda x: (-(x.get("usd") or 0.0), -x["calls"])),
@@ -2546,7 +2601,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"All endpoints today: {count(usage['total_calls'])} calls, "
                   f"{money(usage['total_usd'])}")
     print()
-    print(f"run log   : {run_log}  (one line per run: window, calls, cost per endpoint)")
+    try:
+        shown_log: Any = run_log.relative_to(paths.root)
+    except ValueError:
+        shown_log = run_log
+    print(f"run log   : {shown_log}  (one line per run: window, calls, cost per endpoint)")
 
     if not args.no_dashboard:
         ensure_dashboard(paths, run_id, args.port, open_browser=not args.no_open)
@@ -2741,7 +2800,7 @@ def cmd_log(args: argparse.Namespace) -> int:
         return EXIT_OK
     rows = []
     for e in selected:
-        duration = float(e.get("duration_s") or 0.0)
+        duration = _num(e.get("duration_s"))
         tracked = e.get("usd_total") is not None
         rows.append([
             str(e.get("run_id") or "-")[:26],
@@ -2756,15 +2815,19 @@ def cmd_log(args: argparse.Namespace) -> int:
     rule("API CALL LOG  one line per run window")
     table(["run_id", "started", "ended", "dur", "calls", "cost", ""], rows,
           ["l", "l", "l", "r", "r", "r", "l"])
-    total_calls = sum(int(e.get("calls_total") or 0) for e in entries)
+    total_calls = sum(int(_num(e.get("calls_total"))) for e in entries)
     tracked_entries = [e for e in entries if e.get("usd_total") is not None]
-    total_usd = sum(float(e.get("usd_total") or 0.0) for e in tracked_entries)
+    total_usd = sum(_num(e.get("usd_total")) for e in tracked_entries)
     cost_part = money(total_usd) if tracked_entries else "cost not tracked"
     print()
     print(f"{len(entries)} run(s) on record: {count(total_calls)} calls, {cost_part}"
           + (f" across {len(tracked_entries)} priced run(s)"
              if 0 < len(tracked_entries) < len(entries) else ""))
-    print(f"log file : {paths.api_call_log()}")
+    try:
+        shown_log: Any = paths.api_call_log().relative_to(paths.root)
+    except ValueError:
+        shown_log = paths.api_call_log()
+    print(f"log file : {shown_log}")
     print()
     ensure_dashboard(paths, open_browser=not getattr(args, "no_open", False))
     return EXIT_OK
@@ -2912,9 +2975,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable", action="store_true")
     p.add_argument("--disable", action="store_true")
     p.add_argument("--set", action="append", metavar="KEY=MAX_CALLS",
-                   help="per-endpoint daily call cap, e.g. 'vendor::drug_detail=2000'")
+                   help="per-endpoint daily call cap, e.g. 'vendor::order_detail=2000'")
     p.add_argument("--set-usd", action="append", metavar="KEY=MAX_USD",
-                   help="per-endpoint daily USD cap, e.g. 'vendor::drug_detail=240'")
+                   help="per-endpoint daily USD cap, e.g. 'vendor::order_detail=240'")
     p.add_argument("--clear", action="append", metavar="KEY", help="remove a per-endpoint rule")
     p.add_argument("--default-calls", type=float, help="cap applied to endpoints with no rule")
     p.add_argument("--default-usd", type=float)
@@ -2964,7 +3027,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return EXIT_USAGE
 
     if args.command == "run":
-        args.cmd = [c for c in (child_cmd or getattr(args, "cmd", []) or []) if c != "--"]
+        # Only the separator we added is dropped. A `--` that belongs to the child
+        # (`python tool.py -- --flag`) must survive untouched.
+        cmd = list(child_cmd or getattr(args, "cmd", []) or [])
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        args.cmd = cmd
 
     return int(args.func(args) or 0)
 

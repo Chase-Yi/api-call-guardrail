@@ -65,7 +65,7 @@ __all__ = [
     "get_runtime",
 ]
 
-VERSION = "1.8.3"
+VERSION = "1.8.4"
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +141,14 @@ def _float_env(name: str, default: Optional[float]) -> Optional[float]:
         return default
 
 
+def _int_env(value: Any, default: int) -> int:
+    """config.json is hand-edited: a string where an int belongs must not raise."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _find_root() -> Path:
     env = os.environ.get("GUARDRAIL_ROOT")
     if env:
@@ -178,9 +186,14 @@ def _host_matches(pattern: str, host: str) -> bool:
 class _Prices:
     def __init__(self, pricing_path: Path) -> None:
         doc = _read_json(pricing_path, {}) or {}
+        if not isinstance(doc, dict):
+            doc = {}
         self.currency = doc.get("currency", "USD")
-        self.overrides: Dict[str, Dict[str, Any]] = doc.get("overrides", {}) or {}
-        self.custom_rules: List[Dict[str, Any]] = doc.get("custom_rules", []) or []
+        overrides = doc.get("overrides", {})
+        self.overrides: Dict[str, Dict[str, Any]] = overrides if isinstance(overrides, dict) else {}
+        custom = doc.get("custom_rules", [])
+        self.custom_rules: List[Dict[str, Any]] = (
+            [r for r in custom if isinstance(r, dict)] if isinstance(custom, list) else [])
         self.builtin: List[Dict[str, Any]] = self._load_builtin()
 
     @staticmethod
@@ -257,7 +270,7 @@ class _Prices:
 # Storage is an append-only journal per calendar day:
 #
 #     .api-guardrail/ledger/daily-2026-11-28.jsonl
-#     {"t":"2026-11-28T11:02:03Z","k":"vendor/drug_detail","u":0.12,"r":"run-..."}
+#     {"t":"2026-11-28T11:02:03Z","k":"vendor/order_detail","u":0.12,"r":"run-..."}
 #
 # Append-only means no locking, crash-safe, and shared by every process on the
 # machine that uses the same repository. The file is replayed on start to
@@ -306,8 +319,10 @@ class DailyLedger:
 
     @staticmethod
     def normalize_limits(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        raw = raw or {}
+        raw = raw if isinstance(raw, dict) else {}
         per = raw.get("per_endpoint") or raw.get("per_api") or {}
+        if not isinstance(per, dict):
+            per = {}
         clean: Dict[str, Any] = {
             "default": _clean_rule(raw.get("default")),
             "per_endpoint": {str(k): _clean_rule(v) for k, v in per.items()},
@@ -343,7 +358,10 @@ class DailyLedger:
                     except Exception:
                         continue
                     key = str(row.get("k", "unknown/unknown"))
-                    cost = float(row.get("u", 0.0) or 0.0)
+                    try:
+                        cost = float(row.get("u", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        cost = 0.0
                     self.calls[key] = self.calls.get(key, 0) + 1
                     self.usd[key] = self.usd.get(key, 0.0) + cost
                     self.total_calls += 1
@@ -1044,7 +1062,8 @@ def start(
                     or config.get("project_id") or "default",
                     environment=f"run:{run_id}",                    # <- run attribution
                     local_transport="file",
-                    flush_interval_ms=int(config.get("recost", {}).get("flush_interval_ms", 1000)),
+                    flush_interval_ms=_int_env(
+                        config.get("recost", {}).get("flush_interval_ms", 1000), 1000),
                     exclude_hosts=list(config.get("exclude_hosts", ["localhost", "127.0.0.1"])),
                     exclude_patterns=list(config.get("exclude_patterns", [])),
                     custom_providers=custom,
@@ -1118,7 +1137,7 @@ def daily() -> Dict[str, Any]:
 def track(target: str, n: int = 1, url: Optional[str] = None) -> None:
     """Meter calls the interceptors cannot see (custom transports, gRPC gateways, CLIs).
 
-    ``guardrail.track("vendorx::drug_detail", n=3)``
+    ``guardrail.track("vendorx::order_detail", n=3)``
     ``guardrail.track(url="https://api.vendor.com/v1/x", n=1)``
     """
     if _runtime is not None:

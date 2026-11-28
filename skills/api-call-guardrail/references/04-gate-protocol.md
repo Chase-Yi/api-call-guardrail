@@ -69,7 +69,7 @@ stateDiagram-v2
     "usd_expected": 540.00,
     "usd_high": 810.00,
     "currency": "USD",
-    "endpoints": [{"provider": "vendor", "endpoint": "drug_detail", "calls": 4500}]
+    "endpoints": [{"provider": "vendor", "endpoint": "order_detail", "calls": 4500}]
   },
   "budget": {"max_calls": 4950, "max_usd": 810.00, "on_breach": "raise"},
   "nonce": "c0ffee…",
@@ -122,9 +122,9 @@ Design notes:
   "custom_rules": [
     {
       "host_pattern": "api.example-vendor.com",
-      "path_prefix": "/v2/drugs/detail",
+      "path_prefix": "/v2/orders/detail",
       "provider": "vendor",
-      "endpoint": "drug_detail",
+      "endpoint": "order_detail",
       "usd_per_call": 0.12,
       "source": "user-provided: invoice 2026-11",
       "set_at": "2026-11-28T09:00:00Z"
@@ -204,7 +204,7 @@ ceiling.
   "enabled": true,
   "default":  {"max_calls": 5000, "max_usd": 50.0},
   "per_endpoint": {
-    "vendor::drug_detail": {"max_calls": 2000, "max_usd": 240.0}
+    "vendor::order_detail": {"max_calls": 2000, "max_usd": 240.0}
   },
   "global":   {"max_calls": 8000, "max_usd": 200.0}
 }
@@ -233,10 +233,10 @@ Semantics:
 CLI:
 
 ```bash
-python scripts/guardrail.py limits --set "vendor::drug_detail=2000"
-python scripts/guardrail.py limits --set-usd "vendor::drug_detail=240"
+python scripts/guardrail.py limits --set "vendor::order_detail=2000"
+python scripts/guardrail.py limits --set-usd "vendor::order_detail=240"
 python scripts/guardrail.py limits --default-calls 5000 --global-usd 250
-python scripts/guardrail.py limits --clear "vendor::drug_detail"
+python scripts/guardrail.py limits --clear "vendor::order_detail"
 python scripts/guardrail.py limits --disable      # emergency only, user decision
 python scripts/guardrail.py daily                 # today's usage vs caps
 ```

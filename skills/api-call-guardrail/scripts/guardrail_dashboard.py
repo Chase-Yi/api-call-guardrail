@@ -509,9 +509,9 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
                 "usd_source": "runtime-guard",
             })
         actual = {
-            "calls": int(runtime.get("attempts", 0) or 0),
+            "calls": G._int_or_zero(runtime.get("attempts")),
             "errors": 0,
-            "usd": None if count_only else float(runtime.get("usd") or 0.0),
+            "usd": None if count_only else G._num(runtime.get("usd")),
             "started_at": runtime.get("started_at"),
             "ended_at": runtime.get("generated_at"),
             "by_endpoint": sorted(buckets, key=lambda x: (-(x.get("usd") or 0.0), -x["calls"])),
@@ -536,7 +536,7 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
 
     unpriced_calls = 0
     if runtime:
-        unpriced_calls = int(runtime.get("unpriced_attempts", 0) or 0)
+        unpriced_calls = G._int_or_zero(runtime.get("unpriced_attempts"))
 
     daily = None
     try:
@@ -730,7 +730,7 @@ def _write_state(paths: G.Paths, port: int, url: str, run_id: Optional[str]) -> 
 
 def _clear_state(paths: G.Paths, port: int) -> None:
     state = G.read_json(_state_path(paths), {}) or {}
-    if int(state.get("port") or 0) == int(port or 0):
+    if G._int_or_zero(state.get("port")) == G._int_or_zero(port):
         try:
             _state_path(paths).unlink()
         except OSError:
@@ -758,7 +758,7 @@ def _panel_serves_root(port: int, root: Path) -> bool:
 
 def _already_running(paths: G.Paths) -> Optional[int]:
     state = G.read_json(_state_path(paths), {}) or {}
-    port = int(state.get("port") or 0)
+    port = G._int_or_zero(state.get("port"))
     return port if _panel_serves_root(port, paths.root) else None
 
 

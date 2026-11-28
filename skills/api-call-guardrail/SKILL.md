@@ -14,7 +14,7 @@ description: >
   human confirmation gate, a runtime circuit breaker, and a local dashboard that opens after
   every run.
 license: MIT
-version: 1.8.3
+version: 1.8.4
 ---
 
 # API Cost Guardrail
@@ -578,9 +578,9 @@ The code review passes, the tests pass, and the vendor bills for identical bytes
 **Recognise it.** Any one of these is a hit:
 
 - a call inside a loop whose arguments do not depend on the loop variable
-  (`for account in accounts: client.get("/reference/drugs")`);
+  (`for account in accounts: client.get("/reference/catalog")`);
 - the same URL fetched in several places, or re-fetched per page, per retry, per validation;
-- reference data fetched live on every run: country lists, drug or product dictionaries,
+- reference data fetched live on every run: country lists, product or currency tables,
   category trees, exchange rates, model catalogues, schema/ID lookups;
 - a "warm-up", "connectivity check" or "token refresh" call that every command repeats;
 - a cache lookup placed *after* the request instead of before it;
@@ -589,7 +589,7 @@ The code review passes, the tests pass, and the vendor bills for identical bytes
 **Say it before the numbers, with the line.** One row per site, in the danger report:
 
 ```
-REPEATED FETCH  src/batch.py:138  GET /v2/drugs/detail
+REPEATED FETCH  src/batch.py:138  GET /v2/orders/detail
                 inside `for row in rows` (4,400 rows, 12 distinct ids)
                 4,400 calls/run = $44.00/run for 12 distinct payloads, identical every run
                 -> recommended: record one real response, replay it from a fixture
@@ -609,14 +609,14 @@ memo, or a fixture** — that changes behaviour, and behaviour changes are their
 
 ```python
 # record once (paid), replay forever (free)
-CACHE = Path("tests/fixtures/vendor/drug_detail.json")
+CACHE = Path("tests/fixtures/vendor/order_detail.json")
 
-def fetch_detail(client, drug_id):
+def fetch_detail(client, order_id):
     if CACHE.exists():
-        return json.loads(CACHE.read_text())[drug_id]   # no request, no bill
-    data = client.get(f"/v2/drugs/detail/{drug_id}").json()
+        return json.loads(CACHE.read_text())[order_id]   # no request, no bill
+    data = client.get(f"/v2/orders/detail/{order_id}").json()
     CACHE.parent.mkdir(parents=True, exist_ok=True)
-    CACHE.write_text(json.dumps({drug_id: data}))
+    CACHE.write_text(json.dumps({order_id: data}))
     return data
 ```
 
@@ -648,8 +648,8 @@ should take:
 ```
 I need the real cost of one API call for these endpoints:
 
-  vendor::drug_detail        POST https://api.example-vendor.com/v2/drugs/detail
-  vendor::clinical_trials    GET  https://api.example-vendor.com/v2/trials
+  vendor::order_detail       POST https://api.example-vendor.com/v2/orders/detail
+  vendor::shipment_status    GET  https://api.example-vendor.com/v2/shipments
 
 Per single call, in USD. If the vendor bills per record, page or token, give me the unit
 and the average units per call; I will convert it.
@@ -668,7 +668,7 @@ put the URL and the date in `--source`. If the price only appears after signing 
 downloading, or executing something, stop and ask the user.
 
 ```bash
-python scripts/guardrail.py price --set "vendor::drug_detail=0.12" \
+python scripts/guardrail.py price --set "vendor::order_detail=0.12" \
     --source "vendor pricing page https://example-vendor.com/pricing (read 2026-11-28)" \
     --note "per record; 1 record = 1 call"
 ```
@@ -729,8 +729,8 @@ set it explicitly:
 
 ```bash
 python scripts/guardrail.py limits \
-    --set "vendor::drug_detail=2000" \
-    --set-usd "vendor::drug_detail=240" \
+    --set "vendor::order_detail=2000" \
+    --set-usd "vendor::order_detail=240" \
     --default-calls 5000 \
     --global-usd 250
 ```
@@ -785,7 +785,7 @@ is bound into the approval.
     {"name": "dimensions", "count": 1,   "source": "src/graph.py: DIMS loop (1 item today)"}
   ],
   "endpoints": [
-    {"provider": "vendor", "endpoint": "drug_detail", "calls_per_unit": 1}
+    {"provider": "vendor", "endpoint": "order_detail", "calls_per_unit": 1}
   ],
   "contingency_pct": 20
 }
@@ -844,13 +844,13 @@ Present this to the user, verbatim (it is what `estimate` prints, plus the ceili
 | | |
 |---|---|
 | what will run | `src/run_batch.py --input payloads.json` |
-| endpoints | `vendor/drug_detail` @ $0.12/call |
+| endpoints | `vendor/order_detail` @ $0.12/call |
 | multiplier chain | accounts 3 × payloads 500 × retries 3 = 4,500 units |
 | **expected calls** | **4,500** |
 | **expected cost** | **$540.00** |
 | band | $432.00 – $810.00 |
 | hard ceiling | $810.00 / 4,500 calls |
-| daily cap | vendor::drug_detail 9,000 calls / $1,080.00 (seeded, resets at midnight) |
+| daily cap | vendor::order_detail 9,000 calls / $1,080.00 (seeded, resets at midnight) |
 | prices from | user-provided invoice 2026-11 |
 | dangerous code (from scan) | `src/client.py:10` — helper called from loop depth 3 |
 
@@ -1014,9 +1014,9 @@ For these, meter explicitly at the boundary:
 ```python
 import guardrail_runtime as guardrail
 
-for drug in drugs:
-    guardrail.track("vendor::drug_detail", n=1)     # priced + ceiling-enforced
-    result = legacy_vendor_client(drug)             # opaque transport
+for order in orders:
+    guardrail.track("vendor::order_detail", n=1)    # priced + ceiling-enforced
+    result = legacy_vendor_client(order)            # opaque transport
 ```
 
 `track()` uses the same price catalog and the same ceiling, so it fails closed in the
@@ -1069,7 +1069,7 @@ estimate_api_cost({
   "usd_expected": 540.00,
   "usd_high": 810.00,
   "unpriced": [{"provider": "...", "endpoint": "..."}],
-  "daily_warnings": ["vendor::drug_detail: today's allowance has 120 of 2000 calls left"],
+  "daily_warnings": ["vendor::order_detail: today's allowance has 120 of 2000 calls left"],
   "table_markdown": "| ... |"        // show verbatim
 }
 
@@ -1079,14 +1079,14 @@ confirm_api_cost({
   "plan": "<same plan>",
   "user_reply": "<the user's exact words, for the audit trail>"
 }) -> { "approval_path": ".api-guardrail/approvals/run-….json", "run_id": "run-…",
-        "max_usd": 810.00, "max_calls": 4950, "seeded_daily_caps": ["vendor::drug_detail"] }
+        "max_usd": 810.00, "max_calls": 4950, "seeded_daily_caps": ["vendor::order_detail"] }
 
 // 4. Execute once under the approval, then surface the dashboard.
 run_under_guardrail({
   "approval_path": ".api-guardrail/approvals/run-….json",
   "command": ["python", "src/run_batch.py", "--input", "payloads.json"]
 }) -> { "exit_code": 0, "calls": 4500, "usd": 540.00, "breached": false,
-        "daily": {"vendor::drug_detail": {"calls": 4500, "cap": 9000}},
+        "daily": {"vendor::order_detail": {"calls": 4500, "cap": 9000}},
         "dashboard_url": "http://127.0.0.1:8787/" }
 ```
 
@@ -1349,8 +1349,8 @@ cost inside it.
  "duration_s": 162.4, "exit_code": 0, "protected": true, "breached": false,
  "predicted_calls": 4500, "predicted_usd": 540.0,
  "calls_total": 4498, "usd_total": 539.76,
- "endpoints": {"vendor::drug_detail": {"calls": 4400, "usd": 528.0},
-               "vendor::drug_synonyms": {"calls": 98, "usd": 11.76}},
+ "endpoints": {"vendor::order_detail": {"calls": 4400, "usd": 528.0},
+               "vendor::order_lines": {"calls": 98, "usd": 11.76}},
  "command": "python src/run_batch.py --input payloads.json"}
 ```
 

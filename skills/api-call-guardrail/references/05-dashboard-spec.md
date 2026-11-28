@@ -125,7 +125,7 @@ not fail. `guardrail.py run` picks a free port automatically.
     "calls": 4500, "errors": 12, "usd": 540.00,
     "started_at": "...", "ended_at": "...",
     "by_endpoint": [
-      {"provider":"vendor","endpoint":"drug_detail","calls":4500,"errors":12,
+      {"provider":"vendor","endpoint":"order_detail","calls":4500,"errors":12,
        "usd":540.00,"p95_max":812.9,"avg_latency":301.4,"usd_source":"pricing.json"}
     ]
   },

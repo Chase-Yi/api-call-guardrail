@@ -13,9 +13,9 @@
   "custom_rules": [
     {
       "host_pattern": "api.example-vendor.com",
-      "path_prefix": "/v2/drugs/detail",
+      "path_prefix": "/v2/orders/detail",
       "provider": "vendor",
-      "endpoint": "drug_detail",
+      "endpoint": "order_detail",
       "usd_per_call": 0.12,
       "source": "user-provided: replace with the real invoice line item",
       "set_at": "2026-01-01T00:00:00Z"

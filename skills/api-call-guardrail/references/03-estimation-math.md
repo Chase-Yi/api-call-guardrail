@@ -76,7 +76,7 @@ Variable-length outputs (summaries, generations) are the dangerous case: a long 
 
 ```
 accounts 3 × payloads 500 × retries 3 × dimensions 1 = 4,500 units
-endpoint vendor/drug_detail, calls_per_unit 1, $0.12  ->  4,500 calls, $540.00
+endpoint vendor/order_detail, calls_per_unit 1, $0.12  ->  4,500 calls, $540.00
 ceiling = 1.50 × $540.00 = $810.00, 4,950 calls
 ```
 

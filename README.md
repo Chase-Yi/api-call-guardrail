@@ -76,7 +76,7 @@ total that hides where the money went.
 ### The repetition worth catching first
 
 The most expensive shape is not a nested loop. It is a correct-looking call that fetches data
-which never changes — a country list, a drug dictionary, one detail record per row — bought
+which never changes — a country list, a product dictionary, one detail record per row — bought
 again on every execution. The agent is told to name those sites with their `file:line`, put
 the cost of the repetition beside them (`4,400 calls, $44 per run, 12 distinct payloads`), and
 recommend the cheap version: keep exactly one real response on disk, replay it in development

@@ -24,7 +24,7 @@
   "endpoints": [
     {
       "provider": "vendor",
-      "endpoint": "drug_detail",
+      "endpoint": "order_detail",
       "calls_per_unit": 1
     }
   ],

@@ -202,9 +202,9 @@ A call is a repeat fetch when the response cannot have changed since the last ca
 
 | Shape | Example |
 |---|---|
-| Loop variable unused | `for account in accounts: client.get("/v2/reference/drugs")` |
-| One record per row | `for row in rows: client.get(f"/v2/drugs/{row['id']}")` where the table repeats ids |
-| Reference data fetched live | country lists, category trees, dictionaries, exchange rates, model catalogues |
+| Loop variable unused | `for account in accounts: client.get("/v2/reference/catalog")` |
+| One record per row | `for row in rows: client.get(f"/v2/orders/{row['id']}")` where the table repeats ids |
+| Reference data fetched live | country lists, category trees, currency tables, exchange rates, model catalogues |
 | Startup call repeated by every command | warm-up, token refresh, "ping", schema probe |
 | Re-fetch per page / per retry / per validation | pagination that refetches the first page, a retry that re-buys a success |
 | Cache lookup after the request | `data = get(); if data in cache: ...` — the order is wrong |
@@ -212,7 +212,7 @@ A call is a repeat fetch when the response cannot have changed since the last ca
 How to report one:
 
 ```
-REPEATED FETCH  src/batch.py:138  GET /v2/drugs/detail
+REPEATED FETCH  src/batch.py:138  GET /v2/orders/detail
                 inside `for row in rows` (4,400 rows, 12 distinct ids)
                 4,400 calls/run = $44.00/run for 12 distinct payloads, identical every run
                 -> recommended: record one real response, replay it from a fixture
