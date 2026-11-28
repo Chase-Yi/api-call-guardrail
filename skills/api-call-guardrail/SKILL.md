@@ -15,7 +15,7 @@ description: >
   mandatory human confirmation gate, a runtime circuit breaker, and a local dashboard that
   opens after every run. Built for Python and TypeScript/JavaScript on Node.
 license: MIT
-version: 1.15.1
+version: 1.15.2
 ---
 
 # API Cost Guardrail
@@ -56,11 +56,10 @@ team ends up with a ceiling nobody enforces.
 
 ## Memory and instruction files — the user's call, never yours
 
-**Do not create, edit, or append to any agent instruction file, rule file, memory entry, or
-settings file.** Not `AGENTS.md`, not `CLAUDE.md`, not `.github/copilot-instructions.md`, not
-`.cursor/rules/*`, not a user-scoped memory, not even when it would obviously help. The rules
-below are yours to follow for this conversation. Making them permanent is the user's decision
-and the user's edit.
+**Your agent configuration is not yours to change.** That includes `AGENTS.md`, `CLAUDE.md`,
+`.github/copilot-instructions.md`, `.cursor/rules/*`, user-scoped memory, and settings files —
+not even when it would obviously help. The rules below are yours to follow for this
+conversation. Permanence is the user's decision and the user's edit.
 
 This is not politeness. A skill is read for one task; an instruction file is read by every
 later task, in every later session, on code you have never seen. Writing one on your own
@@ -1539,7 +1538,7 @@ If the telemetry is empty after a run, in this order:
 | `assets/config.template.json` | scaffolding `.api-guardrail/config.json` |
 | `assets/pricing.template.json` | scaffolding `.api-guardrail/pricing.json` |
 | `assets/plan.template.json` | starting a run plan |
-| `assets/agents-snippet.md` | text a **human** can paste into their own `AGENTS.md` / `copilot-instructions.md` — you never write it for them |
+| `assets/agents-snippet.md` | text a **human** can paste into their own `AGENTS.md` / `copilot-instructions.md` — it is not yours to add |
 
 ---
 
@@ -1562,8 +1561,8 @@ If the telemetry is empty after a run, in this order:
 You have reached the end of this file. If you keep nothing else, keep these six steps, and
 keep in mind that none of them is optional because the run "looks small".
 
-1. **Write nothing into the user's configuration.** No `AGENTS.md`, no `CLAUDE.md`, no
-   `copilot-instructions.md`, no `.cursor/rules`, no memory entry, no startup hook. The
+1. **The user's configuration is off-limits.** Not `AGENTS.md`, not `CLAUDE.md`, not
+   `copilot-instructions.md`, not `.cursor/rules`, not a memory entry, not a startup hook. The
    discipline holds for this conversation; permanence is the user's own edit. If they ask how
    to make it stick, point at `assets/agents-snippet.md` and leave the decision there.
 2. **A repeat is a new decision.** If the instruction means executing a billable program
@@ -1617,9 +1616,9 @@ the actual cost, or the words "cost not tracked" for a count-only run), the dash
 the message, and the run-log line exists. Anything less is not a report.
 
 And one prohibition, repeated at the end because it is the easiest thing to get wrong:
-**nothing is written into the user's configuration.** No `AGENTS.md`, no `CLAUDE.md`, no
-`.github/copilot-instructions.md`, no `.cursor/rules`, no user-scoped memory, no
-no startup hook — not silently, not after asking, not with a "may I?"
+**the user's configuration is off-limits.** Not `AGENTS.md`, not `CLAUDE.md`, not
+`.github/copilot-instructions.md`, not `.cursor/rules`, not a user-scoped memory, not a
+startup hook — not silently, not after asking, not with a "may I?"
 first. If the user wants the discipline to outlive this session, show them
 `assets/agents-snippet.md` and let them paste it themselves; then say which file you pointed at
 and nothing else.

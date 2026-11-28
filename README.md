@@ -307,12 +307,12 @@ your agent. Nothing is executed and no dependency is installed by the copy.
 | Codex, Cursor, and other agents that read `AGENTS.md` | `~/.agents/skills/` |
 
 For an agent that reads `AGENTS.md` but has no skills directory, point it at `SKILL.md` and
-paste `assets/agents-snippet.md` into `AGENTS.md` yourself — the skill forbids an agent from
-writing that file, so it will show you the text and stop there.
+paste `assets/agents-snippet.md` into `AGENTS.md` yourself — the skill will not add it for
+you, and will show you the text instead.
 
 ## What it does not do
 
-The skill never writes your agent configuration. No `AGENTS.md`, no `CLAUDE.md`, no
+The skill leaves your agent configuration alone: no `AGENTS.md`, no `CLAUDE.md`, no
 `copilot-instructions.md`, no Cursor rules, no memory entry, no process-wide startup hook —
 not on its own, and not after asking. Persistence is your edit, not the agent's.
 
