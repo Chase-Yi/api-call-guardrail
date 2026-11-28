@@ -11,7 +11,7 @@ description: >
   interception, then enforces a mandatory human confirmation gate, a runtime circuit
   breaker, and a local dashboard that opens after every run.
 license: MIT
-version: 1.4.0
+version: 1.5.0
 ---
 
 # API Cost Guardrail
@@ -822,7 +822,7 @@ budget into the child environment, executes it, then:
 2. appends one line per run to `logs/paid_api_runs/api_call_log.jsonl` — the window it
    occupied, the calls and the cost of each endpoint inside that window,
 3. prints predicted vs actual per endpoint,
-4. **opens the local dashboard in the browser.**
+4. **opens the local dashboard in the browser** — give the user that URL in your summary.
 
 Report to the user with the actual numbers, not a stack trace. Use
 `guardrail.py report --run-id …` to produce the markdown artifact. A count-only run reports
@@ -1085,9 +1085,29 @@ Exit codes:
 
 ---
 
-## 8. Dashboard
+## 8. Dashboard — it opens itself, and you show it
 
-`guardrail.py run` opens it; `guardrail.py dashboard --run-id …` re-opens it later.
+The panel is not optional and it is not a screenshot: **every command that reports calls or
+cost starts it (or reuses the running one) and opens it in the user's browser.**
+
+| Command | What happens |
+|---|---|
+| `run` | opens when the run ends, focused on that run |
+| `report --run-id …` | opens, focused on that run |
+| `daily` | opens, focused on the most recent run |
+| `log` / `status` | opens, focused on the most recent run |
+
+- **One panel per project.** The process is recorded in `<logs_dir>/dashboard.json` and
+  reused, so a second command does not open a second tab.
+- **It outlives the command that started it** (detached, and on Windows detached from the
+  parent's process tree too), so the user can keep watching while the next step runs.
+- `--no-open` keeps the panel running but does not touch the browser — for headless
+  sessions. `GUARDRAIL_NO_DASHBOARD=1` or `run --no-dashboard` skips it entirely: CI only.
+- If the panel is not running and cannot be started, say so and quote the numbers in text;
+  never imply the user saw a panel that never opened.
+
+**In every report, give the dashboard URL** and say what it shows. A table of numbers with
+no way for the user to see them live is a weaker answer than the same table plus the link.
 
 It reads three things and nothing else:
 
@@ -1209,7 +1229,8 @@ keep in mind that none of them is optional because the run "looks small".
    the ceiling, the run stops there. Report it — do not retry, do not top up, do not raise a
    cap to make the result green.
 6. **Report, then record.** Actual calls, actual cost, the delta, and what the daily allowance
-   has left. Then confirm one new line exists in the run log.
+   has left. Give the user the dashboard URL — the panel opens itself on `run`, `report`,
+   `daily`, `log` and `status` — then confirm one new line exists in the run log.
 
 ### The run log the skill keeps
 

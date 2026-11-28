@@ -12,6 +12,8 @@ behaviour.
 | No CDN, no external fonts, no analytics | must work on an air-gapped laptop |
 | No dependency outside the standard library | `pip install` is not always possible |
 | Auto-opens after a run | law 6: no dashboard, no "done" |
+| Opens on **every** command that reports counts or cost (`run`, `report`, `daily`, `log`, `status`) | the user should never read numbers the agent alone can see |
+| One panel per project, reused, outliving the command that started it | a new tab per command is noise; a tab that dies with the CLI is worse |
 | Shows **calls** and **cost**, per endpoint | the only two numbers that matter |
 | Shows the approved ceiling next to actual spend | turns "how much" into "how much of what we allowed" |
 | Shows today's daily allowance per endpoint | turns "this run" into "this day", which is where re-runs accumulate |
@@ -20,7 +22,24 @@ behaviour.
 
 ## 2. Data sources
 
-Exactly three, all local:
+### 2.0 How the panel gets launched and kept alive
+
+`guardrail.py` starts the panel through `ensure_dashboard()`:
+
+1. read `<logs_dir>/dashboard.json` → `{pid, port, url, run_id, started_at}`;
+2. if `GET /api/state` on that port answers, **reuse it** and just open the browser;
+3. otherwise spawn a detached child (`--port <free> --no-open`), which on Windows also breaks
+   away from the parent's job object so it is not killed when the command's process tree is
+   torn down, then poll `/api/state` until it answers, record it in `dashboard.json`, and open
+   the browser.
+
+Opt-outs: `--no-open` (panel keeps running, no browser), `GUARDRAIL_NO_DASHBOARD=1` and
+`run --no-dashboard` (no panel at all).
+
+When no `--run-id` is given, the panel focuses the **most recent run** so it shows real
+numbers instead of an empty aggregate.
+
+Exactly three data sources, all local:
 
 ### 2.1 recost local telemetry
 
@@ -50,6 +69,12 @@ logs/paid_api_runs/<run_id>/manifest.json   -> command, start time
 logs/paid_api_runs/<run_id>/runtime.json    -> per-endpoint attempts from the breaker
 logs/paid_api_runs/<run_id>/breach.json     -> present only on a breach
 ```
+
+`runtime.json` is also a **fallback**: a program that meters calls itself
+(`guardrail.track`) leaves no recost windows behind, and the panel would otherwise show 0
+calls while the CLI reports some. When the aggregated call count is 0 and `runtime.json`
+exists, the panel builds `actual` from `attempts` / `usd` / `by_endpoint` exactly as
+`guardrail.py run` does, tagged `telemetry_source: "runtime-guard"`.
 
 `runtime.json` is the fallback when recost produced no telemetry (SDK missing, transport
 not intercepted). The dashboard prefers NDJSON and falls back to runtime counters.

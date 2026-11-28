@@ -40,18 +40,21 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.request
 import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 SCHEMA_VERSION = 1
 
 STATE_DIRNAME = ".api-guardrail"
 DEFAULT_RUNS_DIR = "logs/paid_api_runs"
 ASSET_PRICES = "recost_builtin_prices.json"
 RUN_LOG_NAME = "api_call_log.jsonl"
+DASHBOARD_PORT = 8787
+DASHBOARD_STATE = "dashboard.json"
 MODE_COST = "cost"
 MODE_COUNT_ONLY = "count-only"
 
@@ -80,6 +83,113 @@ def self_hint(fix: str, width: int = 74) -> str:
     prefix = self_cmd("").rstrip()
     text = Path(__file__).name + fix[len(prefix):] if fix.startswith(prefix) else fix
     return text if len(text) <= width else text[:width - 3] + "..."
+
+
+_DASHBOARD_OPENED: set = set()
+
+
+def _dashboard_answers(port: int) -> bool:
+    """True if a guardrail dashboard is serving on that port right now."""
+    if not port:
+        return False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=0.8) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _free_dashboard_port(preferred: int) -> int:
+    for candidate in range(preferred, preferred + 40):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", candidate))
+                return candidate
+            except OSError:
+                continue
+    return preferred
+
+
+def _show_dashboard(url: str, open_browser: bool) -> None:
+    print(f"dashboard : {url}   (open it to watch calls and cost live)")
+    if open_browser and url not in _DASHBOARD_OPENED:
+        _DASHBOARD_OPENED.add(url)
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+
+def _latest_run_id(paths: Paths) -> Optional[str]:
+    root = paths.runs_root()
+    if not root.is_dir():
+        return None
+    names = sorted(p.name for p in root.iterdir()
+                   if p.is_dir() and (p / "actual.json").exists())
+    return names[-1] if names else None
+
+
+def ensure_dashboard(paths: Paths, run_id: Optional[str] = None, port: Optional[int] = None,
+                     open_browser: bool = True) -> Optional[str]:
+    """Make sure the local panel is running, then show it to the user.
+
+    The panel must outlive the command that opened it — an in-process server dies the
+    moment the CLI exits, leaving a dead tab. So it is started as a detached process and
+    recorded in ``<logs_dir>/dashboard.json``; the next `run`, `report`, `daily`, `log` or
+    `status` reuses that process instead of opening a second panel.
+    """
+    state_path = paths.runs_root() / DASHBOARD_STATE
+    if os.environ.get("GUARDRAIL_NO_DASHBOARD"):
+        return None
+    run_id = run_id or _latest_run_id(paths)
+    state = read_json(state_path, {}) or {}
+    existing = int(state.get("port") or 0)
+    if _dashboard_answers(existing):
+        url = f"http://127.0.0.1:{existing}/" + (f"?run={run_id}" if run_id else "")
+        _show_dashboard(url, open_browser)
+        return url
+
+    chosen = _free_dashboard_port(port or DASHBOARD_PORT)
+    script = Path(__file__).resolve().parent / "guardrail_dashboard.py"
+    cmd = [sys.executable, str(script), "--root", str(paths.root),
+           "--port", str(chosen), "--no-open"]
+    if run_id:
+        cmd += ["--run-id", run_id]
+    # The panel must not die with the command that started it. On Windows that means
+    # escaping the parent's job object as well as detaching from its console; some shells
+    # and agent terminals kill their whole process tree when a command ends.
+    if os.name == "nt":
+        attempts: List[Optional[int]] = [0x00000008 | 0x00000200 | 0x01000000,  # + BREAKAWAY_FROM_JOB
+                                         0x00000008 | 0x00000200]                # DETACHED | NEW_GROUP
+    else:
+        attempts = [None]
+    proc = None
+    for flags in attempts:
+        spawn: Dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                                 "stdin": subprocess.DEVNULL, "close_fds": True}
+        if flags is not None:
+            spawn["creationflags"] = flags
+        else:
+            spawn["start_new_session"] = True
+        try:
+            proc = subprocess.Popen(cmd, **spawn)
+            break
+        except OSError:
+            continue
+    if proc is None:  # pragma: no cover - depends on the host
+        warn("could not start the dashboard process")
+        return None
+
+    url = f"http://127.0.0.1:{chosen}/" + (f"?run={run_id}" if run_id else "")
+    for _ in range(40):
+        if _dashboard_answers(chosen):
+            break
+        time.sleep(0.15)
+    write_json(state_path, {"pid": proc.pid, "port": chosen, "url": url,
+                            "run_id": run_id, "started_at": now_iso()})
+    _show_dashboard(url, open_browser)
+    return url
 
 
 
@@ -1620,6 +1730,7 @@ def cmd_daily(args: argparse.Namespace) -> int:
     print(f"total today: {count(usage['total_calls'])} calls, {money(usage['total_usd'])}"
           + (f"  across {len(usage['runs'])} run(s)" if usage["runs"] else ""))
     print()
+    ensure_dashboard(paths, open_browser=not getattr(args, "no_open", False))
     return EXIT_OK
 
 
@@ -2368,7 +2479,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"run log   : {run_log}  (one line per run: window, calls, cost per endpoint)")
 
     if not args.no_dashboard:
-        _open_dashboard(paths, run_id, args.port, open_browser=not args.no_open)
+        ensure_dashboard(paths, run_id, args.port, open_browser=not args.no_open)
 
     if not runtime_started:
         print()
@@ -2384,17 +2495,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         return EXIT_UNINSTRUMENTED
 
     return EXIT_BREACH if breached else exit_code
-
-
-def _open_dashboard(paths: Paths, run_id: Optional[str], port: Optional[int],
-                    open_browser: bool = True) -> None:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    try:
-        import guardrail_dashboard as dash  # type: ignore
-    except Exception as exc:  # pragma: no cover
-        warn(f"dashboard unavailable: {exc}")
-        return
-    dash.serve(paths, run_id=run_id, port=port, open_browser=open_browser, block=False)
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -2465,12 +2565,12 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     print("\n".join(lines))
     info(f"written to {report_path}")
+    ensure_dashboard(paths, args.run_id, open_browser=not getattr(args, "no_open", False))
     return EXIT_OK
 
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     paths = Paths(args.root)
-    _open_dashboard(paths, args.run_id, args.port, open_browser=not args.no_open)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import guardrail_dashboard as dash  # type: ignore
     dash.serve(paths, run_id=args.run_id, port=args.port,
@@ -2596,6 +2696,7 @@ def cmd_log(args: argparse.Namespace) -> int:
              if 0 < len(tracked_entries) < len(entries) else ""))
     print(f"log file : {paths.api_call_log()}")
     print()
+    ensure_dashboard(paths, open_browser=not getattr(args, "no_open", False))
     return EXIT_OK
 
 
@@ -2630,6 +2731,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     table(["run_id", "started", "pred calls", "actual calls", "pred cost", "actual cost",
            "exit", ""], rows, ["l", "l", "r", "r", "r", "r", "r", "l"])
     print()
+    ensure_dashboard(paths, open_browser=not getattr(args, "no_open", False))
     return EXIT_OK
 
 
@@ -2718,6 +2820,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("report", help="reconcile a finished run")
     p.add_argument("--run-id", required=True)
+    p.add_argument("--no-open", action="store_true", help="do not open the local dashboard")
     p.set_defaults(func=cmd_report)
 
     p = sub.add_parser("dashboard", help="local monitoring dashboard")
@@ -2728,6 +2831,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("daily", help="today's usage per endpoint vs daily caps")
     p.add_argument("--date", help="ISO date, default today")
+    p.add_argument("--no-open", action="store_true", help="do not open the local dashboard")
     p.set_defaults(func=cmd_daily)
 
     p = sub.add_parser("limits", help="show or set per-endpoint daily allowances")
@@ -2749,11 +2853,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="list runs")
     p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--no-open", action="store_true", help="do not open the local dashboard")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("log", help="one row per run window: calls and cost per endpoint")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--no-open", action="store_true", help="do not open the local dashboard")
     p.set_defaults(func=cmd_log)
 
     return parser

@@ -372,6 +372,34 @@ def _state_payload(paths: G.Paths, run_id: Optional[str]) -> Dict[str, Any]:
     runtime = G.read_json(run_dir / "runtime.json", {}) or {} if run_dir else {}
     actual_doc = G.read_json(run_dir / "actual.json", {}) or {} if run_dir else {}
 
+    # A program that meters calls itself (guardrail.track) leaves no recost windows behind,
+    # but guardrail_runtime.stop() still writes runtime.json. Fall back to it, exactly like
+    # `guardrail.py run` does, so the panel never shows 0 calls while the CLI reports some.
+    if not actual["calls"] and runtime:
+        buckets = []
+        for bucket_key, bucket in (runtime.get("by_endpoint") or {}).items():
+            buckets.append({
+                "provider": bucket.get("provider"),
+                "endpoint": bucket.get("endpoint"),
+                "calls": bucket.get("attempts", 0),
+                "errors": 0,
+                "usd": bucket.get("usd", 0.0),
+                "share": 0.0,
+                "p95_max": 0.0,
+                "avg_latency": 0.0,
+                "usd_source": "runtime-guard",
+            })
+        actual = {
+            "calls": int(runtime.get("attempts", 0) or 0),
+            "errors": 0,
+            "usd": float(runtime.get("usd") or 0.0),
+            "started_at": runtime.get("started_at"),
+            "ended_at": runtime.get("generated_at"),
+            "by_endpoint": sorted(buckets, key=lambda x: -x["usd"]),
+            "timeline": [],
+            "telemetry_source": "runtime-guard",
+        }
+
     unpriced_calls = 0
     if runtime:
         unpriced_calls = int(runtime.get("unpriced_attempts", 0) or 0)
