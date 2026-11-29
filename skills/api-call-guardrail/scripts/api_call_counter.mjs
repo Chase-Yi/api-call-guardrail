@@ -1,12 +1,18 @@
-// Daily API-call counter template for the api-call-guardrail skill.
+// Daily API-call counter and hard-cap template for the api-call-guardrail skill.
 //
 // Use this module only in the disposable instrumented copy, never in the
 // user's original source tree. Import and call
 // `recordApiCall("<provider>::<operation>")` immediately before every outbound
 // API attempt, including retries and failed attempts. The dashboard sums the
 // daily ledger; this module never reports per-run totals. It writes only inside
-// <project>/.api-guardrail/daily/ and does not inspect request payloads or
-// secrets.
+// <project>/.api-guardrail/ (the daily ledger, or the isolated self-test ledger
+// under temp/selfcheck/) and does not inspect request payloads or secrets.
+//
+// Every instrumented process has an unconditional 100-call execution budget.
+// The 101st attempt is refused before the ledger is written and the process
+// exits with CALL_BUDGET_EXIT_CODE. User approval, configuration, or a larger
+// estimate cannot raise it. The cap is shared across all API types in the
+// process and includes retries and failed attempts.
 //
 // Usage:
 //   import { recordApiCall, totalCalls } from "./scripts/api_call_counter.mjs";
@@ -25,6 +31,39 @@ const MAX_BATCH = 1_000_000;
 const MAX_TOKENS = 1_000_000_000;
 const TOKEN_SOURCES = new Set(["actual", "estimated"]);
 const DEFAULT_ROOT = process.env.API_GUARDRAIL_ROOT || ".";
+
+// Absolute execution ceiling. This is deliberately a constant, not a setting.
+export const MAX_CALLS_PER_EXECUTION = 100;
+export const CALL_BUDGET_EXIT_CODE = 101;
+let executionCalls = 0;
+
+export function executionCallCount() {
+  return executionCalls;
+}
+
+export function remainingCallBudget() {
+  return Math.max(0, MAX_CALLS_PER_EXECUTION - executionCalls);
+}
+
+function hardStopForBudget(attempted) {
+  const message =
+    `API-GUARDRAIL HARD STOP: ${MAX_CALLS_PER_EXECUTION}-call execution budget reached; ` +
+    `refusing attempt ${attempted}. The cap is fixed and cannot be raised by user ` +
+    "approval or configuration. Split the work into separately reviewed executions.\n";
+  try {
+    process.stderr.write(message);
+  } finally {
+    // process.exit is intentional: a broad catch block in generated code must not
+    // be able to continue past the paid-call ceiling.
+    process.exit(CALL_BUDGET_EXIT_CODE);
+  }
+}
+
+function reserveExecutionBudget(count) {
+  const nextTotal = executionCalls + count;
+  if (nextTotal > MAX_CALLS_PER_EXECUTION) hardStopForBudget(nextTotal);
+  executionCalls = nextTotal;
+}
 
 export function projectRoot(root) {
   return path.resolve(root ?? DEFAULT_ROOT);
@@ -99,6 +138,10 @@ export function recordApiCall(
   if (tokenSource && (prompt === null || completion === null)) {
     throw new Error("tokenSource requires both promptTokens and completionTokens");
   }
+
+  // Reserve before touching the ledger: the request must be stopped here, before
+  // any caller can send the 101st outbound attempt.
+  reserveExecutionBudget(count);
 
   const day = localDay();
   const directory = ledgerDirectory(root);

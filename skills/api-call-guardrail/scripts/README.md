@@ -5,6 +5,28 @@ executable example for this skill lives in this folder. The agent should copy or
 adapt these templates for the project under guardrail; it should not inline a
 second implementation in `SKILL.md`.
 
+## Mandatory 100-call execution ceiling
+
+Before every run, estimate calls from the **actual invocation parameters** (CLI
+arguments, env/config values, rows, pages, workers, retries) and show the
+formula. Then instrument the disposable copy so it can make **at most 100
+outbound API attempts in one process**:
+
+- `api_call_counter.py` and `api_call_counter.mjs` reserve the attempt before
+  writing the ledger.
+- The 101st reservation writes `API-GUARDRAIL HARD STOP` to stderr and exits
+  with `CALL_BUDGET_EXIT_CODE = 101`. Python uses `os._exit`; Node uses
+  `process.exit`. Generated code cannot catch and continue.
+- The budget covers every API type in the process and includes retries and
+  failed attempts.
+- User approval, a test key, a larger estimate, or a configuration change
+  cannot raise it. Work above 100 calls must be split into separately reviewed
+  executions; a stopped run is reported as partial/truncated.
+- Call the counter immediately **before** the request. Recording after the
+  request is too late to prevent the spend. The `record` CLI is a one-shot
+  diagnostic and does not maintain a cross-process budget; guarded programs
+  must import `record_api_call` / `recordApiCall`.
+
 ## Mandatory scan toolchain
 
 Run once per project, from the project root, before the first guarded scan:
@@ -122,15 +144,16 @@ input_per_million = to_per_million(0.0005, "1K")
 Never call `per_call_cost` for an LLM token price, and never call
 `llm_cost_from_tokens` for an ordinary per-request API.
 
-## Python counter
+## Python counter and hard guard
 
 Copy `api_call_counter.py` into the instrumented copy under
 `.api-guardrail/temp/<project>-<time>/`, never into the user's original source tree.
 Call the recorder in the one wrapper that actually sends the request:
 
 ```python
-from api_call_counter import record_api_call
+from api_call_counter import MAX_CALLS_PER_EXECUTION, record_api_call
 
+# The wrapper calls this immediately before every outbound attempt.
 record_api_call("vendor::order_detail")
 
 response = llm_client.chat.completions.create(...)
@@ -143,13 +166,19 @@ record_api_call(
 )
 ```
 
-Read the daily total for reconciliation:
+`MAX_CALLS_PER_EXECUTION` is `100`. The 101st call is refused and the process
+exits with `CALL_BUDGET_EXIT_CODE` (`101`); no caller can catch the exit and
+continue to the vendor. Do not edit the constant or wrap it in a retry helper.
+
+Read the daily total and budget state for reconciliation:
 
 ```python
-from api_call_counter import read_day, total_calls
+from api_call_counter import read_day, total_calls, execution_call_count, remaining_call_budget
 
-counts = read_day()          # {api_type: actual_calls} for local today
-total = total_calls()        # integer total across all types
+counts = read_day()                 # {api_type: actual_calls} for local today
+total = total_calls()               # integer total across all types
+used = execution_call_count()       # attempts reserved by this process
+left = remaining_call_budget()      # 0..100
 ```
 
 For local mock/replay/self-check runs, set `API_GUARDRAIL_SELF_TEST=1` (or pass
@@ -157,24 +186,34 @@ For local mock/replay/self-check runs, set `API_GUARDRAIL_SELF_TEST=1` (or pass
 `.api-guardrail/temp/selfcheck/daily/` instead of the real billable daily ledger; the dashboard
 with `--self-test` reads the same sandbox. Never put mock rows into the real ledger.
 
-Command line:
-
-```bash
-python scripts/api_call_counter.py record --type vendor::order_detail
-python scripts/api_call_counter.py total --json
-```
-
-## Node.js counter
+Command line: and hard guard
 
 Use the ESM template directly:
 
 ```js
-import { recordApiCall, totalCalls } from "./scripts/api_call_counter.mjs";
+import {
+  MAX_CALLS_PER_EXECUTION,
+  CALL_BUDGET_EXIT_CODE,
+  recordApiCall,
+  totalCalls,
+  executionCallCount,
+  remainingCallBudget,
+} from "./scripts/api_call_counter.mjs";
 
 recordApiCall("vendor::order_detail");
 recordApiCall("llm::chat_completion", {
   promptTokens: 1200,
   completionTokens: 300,
+  tokenSource: "actual",
+});
+const total = totalCalls();
+```
+
+`MAX_CALLS_PER_EXECUTION` is `100`; attempt 101 exits with
+`CALL_BUDGET_EXIT_CODE` (`101`) before the ledger write. `readDay()` returns the
+per-type object and `totalCalls()` returns the daily total. `executionCallCount()`
+and `remainingCallBudget()` expose the per-process guard state. Both counters use
+the same ledger and hard-cap
   tokenSource: "actual",
 });
 const total = totalCalls();
@@ -196,13 +235,17 @@ Content-Type: application/json
 ```
 
 The file ledger remains the primary method. The dashboard request itself is not
-an API call and must not be counted.
+an API call and must not be counted. HTTP accounting does **not** enforce the
+100-call process ceiling; a program using it must still run a local guard that
+stops before attempt 101, or it must not start.
 
 ## Ledger contract
 
 Each line is one JSON object in `.api-guardrail/daily/YYYY-MM-DD.jsonl`:
 
-```json
+``One instrumented process may write at most 100 attempt rows; attempt 101 is
+  refused and the process exits with code `101`.
+- `n` is normally `1`; it exists only for a
 {"ts":"2026-11-29T10:15:02.123Z","type":"vendor::order_detail","n":1}
 {"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
 ```

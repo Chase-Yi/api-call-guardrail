@@ -660,6 +660,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="card"><div class="k" id="callsLabel">calls · selected day</div><div class="v" id="calls">—</div><div class="m" id="callsNote">actual attempts in the daily ledger</div></div>
   <div class="card" id="costCard"><div class="k" id="costLabel">estimated cost · selected day</div><div class="v" id="cost">—</div><div class="m" id="costNote">Unknown until a price is supplied</div></div>
   <div class="card"><div class="k">API types in view</div><div class="v" id="types">—</div><div class="m">registered types plus any ledger type</div></div>
+  <div class="card"><div class="k">execution hard cap</div><div class="v">100</div><div class="m">calls per process · exit 101 · cannot be raised</div></div>
   <div class="card"><div class="k">last code scan</div><div class="v" id="scanTime">—</div><div class="m" id="scanNote">scan status unavailable</div></div>
   <div class="card"><div class="k">dashboard</div><div class="v" id="clock">—</div><div class="m">127.0.0.1 only · no external requests</div></div>
 </div>
@@ -672,7 +673,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </table>
   </div>
 </div>
-<footer>Daily cumulative counts, not per-run totals. The dashboard reads only the local ledger; it does not call vendors or send data anywhere.</footer>
+<footer>Daily cumulative counts, not per-run totals. Every instrumented execution is hard-stopped at 100 API attempts (exit 101), even when more calls were approved. The dashboard reads only the local ledger; it does not call vendors or send data anywhere.</footer>
 <script>
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const params = new URLSearchParams(location.search);
@@ -773,7 +774,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.7.0"
+    server_version = "api-call-guardrail/2.8.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

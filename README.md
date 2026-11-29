@@ -12,13 +12,34 @@ A coding-agent skill for Python and TypeScript/JavaScript projects that makes bi
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
 candidates with Python AST + regex, TypeScript/JavaScript AST + regex, and Semgrep, records
 dependency-cruiser module relationships as context, re-runs an incremental scan before every
-execution, and requires an explicit call-count confirmation. It then counts every outbound attempt in a daily ledger and reports
-daily totals from a local dashboard. Other languages are out of scope for now.
+execution, estimates calls from the actual invocation parameters, enforces a fixed 100-call
+hard stop in every instrumented run, and requires an explicit call-count confirmation. It then
+counts every outbound attempt in a daily ledger and reports daily totals from a local
+dashboard. Other languages are out of scope for now.
 
 The skill is **one instruction file plus runnable code in `scripts/`**. Its only install step is
 the mandatory, project-local scan toolchain setup under `.api-guardrail/tools/`; discovery and
 reporting do not call vendors or external services. Semgrep, dependency-cruiser, and the
 TypeScript parser are pinned because a single parser miss must not silently hide a paid call.
+
+## Hard execution ceiling — 100 API calls per run
+
+Every guarded execution has an **unconditional 100-call ceiling**, even when the user approves
+hundreds of calls or the per-call price is unknown:
+
+- Before execution, the coding agent must estimate the actual call count from the **real
+  invocation parameters** (CLI arguments, environment values, config, row/page counts,
+  concurrency, retries) and show the formula, not just a static code bound.
+- The disposable working copy must include a hard stop that allows **at most 100 outbound API
+  attempts per process** and terminates the program with **exit code 101 before attempt 101**.
+- The cap covers every API type in the process, including retries and failed attempts. It is a
+  fixed constant, not a setting: user approval, a test key, a larger estimate, or a request to
+  bypass it cannot raise or remove it.
+- If more than 100 calls are needed, split the work into separately reviewed executions; each
+  execution is capped independently. A run stopped at the ceiling is reported as **partial and
+  truncated**, never as completed.
+- The ledger records at most the 100 attempts that actually executed, so an unknown per-call
+  price cannot silently turn a large run into a large bill.
 
 ## Scan toolchain — every tool and what it does
 
@@ -71,12 +92,19 @@ candidates are never discarded just because one channel missed them.
 7. **Scan before every run**: write a full scan at onboarding and an incremental changed-file
    scan immediately before each estimate; update `last_scan_at`, `last_pre_run_scan_at`, and
    the scan report, and stop on a partial scan.
-8. **Estimate before every run**: show API type, risk, key environment, and estimated calls,
-   plus optional estimated cost if a price is known. Token-priced LLM calls use input/output
-   token counts and a separate LLM cost function; ordinary calls use a per-call function. Wait
-   for an explicit **Run**. A missing price never blocks the run.
-9. **Count actual attempts** into a daily ledger, start the local dashboard, run once, and
-   report **daily cumulative** totals by API type. There are no per-run call totals.
+8. **Estimate from the actual parameters**: read the real CLI arguments, environment values,
+   config, and input dimensions; show the multiplication formula and the calls contributed by
+   each parameter. Then show API type, risk, key environment, estimated calls, the fixed
+   **100-call execution ceiling**, and optional estimated cost. Token-priced LLM calls use
+   input/output token counts and a separate LLM cost function; ordinary calls use a per-call
+   function. Wait for an explicit **Run**. A missing price never blocks the run, but the
+   hard ceiling always applies.
+9. **Hard-cap the instrumented copy**: add a guard at the central outbound wrapper that allows
+   at most **100 calls per execution** and terminates the process with exit code `101` before
+   attempt 101. User approval for more calls must not remove or raise this guard.
+10. **Count actual attempts** into a daily ledger, start the local dashboard, run once, and
+    report **daily cumulative** totals by API type. There are no per-run call totals. A run
+    stopped by the 100-call guard is reported as truncated and partial.
 
 ## Contents
 
@@ -92,8 +120,8 @@ skills/api-call-guardrail/
     scan_api_calls.py            four-channel orchestrator and cross-validator
     semgrep_api_rules.yml        local Semgrep rules for Python/TS/JS call and env shapes
     api_price.py                 separate per-call and LLM token price functions
-    api_call_counter.py          Python counter and daily-total template
-    api_call_counter.mjs         Node.js counter and daily-total template
+    api_call_counter.py          Python counter, daily totals, and fixed 100-call hard guard
+    api_call_counter.mjs         Node.js counter with the same 100-call hard guard
     dashboard_template.py        EPAM-style liquid-glass daily dashboard with scan freshness
 ```
 
@@ -169,6 +197,11 @@ registry fields should remain.
 ## Core guarantees
 
 - No run without an explicit confirmation.
+- The pre-run estimate is derived from the actual invocation parameters and shows the
+  parameter → multiplier → call-count formula.
+- Every instrumented execution is hard-capped at **100 API attempts** and exits with code
+  `101` before attempt 101. Approval for hundreds of calls cannot raise the cap; split work
+  into separately reviewed executions instead. A truncated run is reported as partial.
 - Confirmation is based on estimated call counts; a missing price never blocks a run.
 - Price and cost are always visible; a missing price is shown as `Unknown`, never omitted or
   treated as zero.
@@ -176,7 +209,8 @@ registry fields should remain.
   refreshed after the run, including the scan gate and scan times.
 - A full four-channel scan runs at onboarding; a fresh incremental scan runs before every
   execution. Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence is
-  cross-validated; dependency-cruiser module relationships are recorded separately; missing
+  cross-validated; dependency-cruiser module relationshi The 100-call ceiling spans all API
+  types and includes retries and failed attempts.ps are recorded separately; missing
   engines and partial scans are hard stops.
 - Production keys are called out; unknown key environment is treated as production.
 - Risk and scan freshness are revalidated on every run; source changed after either shows a

@@ -19,8 +19,16 @@ memory document, as required by the skill.
   Scan snippets redact token-like strings, but they still contain source text; the scan report
   is local and git-ignored. Do not share it without reviewing it.
 - No credentials are requested by the skill.
-- No counter injection or source edits in the original project. Counting happens only in a
-  copy retained under `.api-guardrail/temp/`; the original source remains unchanged.
+- No counter injection or source edits in the original project. Counting and the hard guard
+  happen only in a copy retained under `.api-guardrail/temp/`; the original source remains
+  unchanged.
+- No execution can exceed **100 outbound API attempts** through the provided counter/guard.
+  Attempt 101 exits the instrumented process with code `101` before the ledger write and before
+  the request. The ceiling is fixed; user approval, a test key, or a larger estimate cannot
+  raise it. Work above 100 calls must be split into separately reviewed executions.
+- The hard cap is enforced in the instrumented process. HTTP ledger accounting alone does not
+  enforce it, so a program using the HTTP fallback must still run a local guard or must not
+  start.
 - No changes to project files, settings, or the host outside `.api-guardrail/`. The scan
   toolchain is project-local under `.api-guardrail/tools/` and git-ignored.
 - Outside writes are limited to the agent's own long-term memory document. The instrumented
@@ -61,7 +69,7 @@ under `.api-guardrail/temp/selfcheck/`, never the real daily ledger.
 |---|---|
 | `.api-guardrail/registry.json` | API types, key names, test/production classification, risk, optional prices, and standing policy. |
 | `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, and `daily/` out of the project's Git history; `registry.json` stays reviewable. |
-| `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count. No payloads or secrets. |
+| `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count. A guarded execution writes at most 100 attempt rows. No payloads or secrets. |
 | `.api-guardrail/temp/selfcheck/daily/YYYY-MM-DD.jsonl` | Isolated mock/self-test ledger; ignored and never part of billable totals. |
 | `.api-guardrail/scan/latest.json` | Four-channel scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
 | `.api-guardrail/tools/` | Pinned Semgrep, dependency-cruiser, and TypeScript installation; local and git-ignored. |

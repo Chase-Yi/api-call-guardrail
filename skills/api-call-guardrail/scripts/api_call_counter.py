@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily API-call counter template for the api-call-guardrail skill.
+"""Daily API-call counter and hard-cap template for the api-call-guardrail skill.
 
 Use this module only in the disposable instrumented copy, never in the user's
 original source tree. Call ``record_api_call("<provider>::<operation>")``
@@ -7,8 +7,18 @@ immediately before every outbound API attempt, including retries and failed
 attempts. The dashboard sums the resulting daily ledger and never reports
 per-run totals.
 
+Every instrumented process also gets an **unconditional 100-call execution
+budget**. The 101st attempt is refused before the ledger is written and the
+process is terminated with ``CALL_BUDGET_EXIT_CODE``. This ceiling is a safety
+floor for unknown prices: user approval, configuration, or a larger estimate
+cannot raise it. A program that needs more than 100 calls must be split into
+separately reviewed executions; the instrumented execution still stops at 100.
+The cap is shared by every API type in the process and includes retries and
+failed attempts.
+
 The module uses only the Python standard library and writes only inside
-``<project>/.api-guardrail/daily/``. Never pass a request payload or a secret
+``<project>/.api-guardrail/`` (the daily ledger, or the isolated self-test
+ledger under ``temp/selfcheck/``). Never pass a request payload or a secret
 value to this module.
 
 CLI examples:
@@ -17,6 +27,9 @@ CLI examples:
         --prompt-tokens 1200 --completion-tokens 300 --token-source actual
     python scripts/api_call_counter.py total
     python scripts/api_call_counter.py total --day 2026-11-29 --json
+
+The ``record`` CLI is a diagnostic one-shot; a guarded program must import
+``record_api_call`` so the in-process 100-call budget stays active.
 """
 
 from __future__ import annotations
@@ -26,6 +39,7 @@ import json
 import math
 import os
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -34,6 +48,53 @@ MAX_TYPE_LENGTH = 200
 MAX_BATCH = 1_000_000
 MAX_TOKENS = 1_000_000_000
 TOKEN_SOURCES = {"actual", "estimated"}
+
+# Absolute execution ceiling. This is deliberately a constant, not a setting:
+# approval for "a few hundred calls" must never lift the cap for an execution
+# whose per-call price is unknown.
+MAX_CALLS_PER_EXECUTION = 100
+CALL_BUDGET_EXIT_CODE = 101
+
+_BUDGET_LOCK = threading.Lock()
+_EXECUTION_CALLS = 0
+
+
+def execution_call_count() -> int:
+    """Return the number of API attempts reserved by this process."""
+    with _BUDGET_LOCK:
+        return _EXECUTION_CALLS
+
+
+def remaining_call_budget() -> int:
+    """Return how many more attempts this process may make before the hard stop."""
+    with _BUDGET_LOCK:
+        return max(0, MAX_CALLS_PER_EXECUTION - _EXECUTION_CALLS)
+
+
+def _hard_stop_for_budget(attempted: int) -> None:
+    """Terminate the process before the request that would exceed the cap."""
+    message = (
+        f"API-GUARDRAIL HARD STOP: {MAX_CALLS_PER_EXECUTION}-call execution budget reached; "
+        f"refusing attempt {attempted}. The cap is fixed and cannot be raised by user "
+        "approval or configuration. Split the work into separately reviewed executions.\n"
+    )
+    try:
+        sys.stderr.write(message)
+        sys.stderr.flush()
+    finally:
+        # os._exit is intentional: a broad ``except Exception`` or ``except BaseException``
+        # in generated code must not be able to continue past the paid-call ceiling.
+        os._exit(CALL_BUDGET_EXIT_CODE)
+
+
+def _reserve_execution_budget(count: int) -> None:
+    """Reserve attempts or terminate before the request that breaks the ceiling."""
+    global _EXECUTION_CALLS
+    with _BUDGET_LOCK:
+        next_total = _EXECUTION_CALLS + count
+        if next_total > MAX_CALLS_PER_EXECUTION:
+            _hard_stop_for_budget(next_total)
+        _EXECUTION_CALLS = next_total
 
 
 def project_root(root: Optional[os.PathLike[str] | str] = None) -> Path:
@@ -129,10 +190,14 @@ def record_api_call(
 ) -> Path:
     """Append one daily-ledger line and return the ledger path.
 
-    ``n`` is normally 1. Use a larger value only when one already-performed
-    batch is recorded as a single write; every attempt still counts once.
-    For LLM calls, pass prompt/completion token counts and mark whether they
-    are provider ``actual`` values or a text-based ``estimated`` value.
+    ``n`` is normally 1. Use a larger value only when one batch is recorded as
+    a single write; every attempt still counts once. For LLM calls, pass
+    prompt/completion token counts and mark whether they are provider
+    ``actual`` values or a text-based ``estimated`` value.
+
+    The call is refused and the process exits with ``CALL_BUDGET_EXIT_CODE``
+    when it would exceed ``MAX_CALLS_PER_EXECUTION`` (100) attempts in this
+    process. Call this function before sending the request, never after.
     """
     clean_type = _valid_type(api_type)
     if clean_type is None:
@@ -150,6 +215,10 @@ def record_api_call(
         raise ValueError("token_source must be actual or estimated")
     if token_source is not None and (prompt is None or completion is None):
         raise ValueError("token_source requires both prompt_tokens and completion_tokens")
+
+    # Reserve before touching the ledger: the request must be stopped here, before
+    # any caller can send the 101st outbound attempt.
+    _reserve_execution_budget(count)
 
     day = local_day()
     path = ledger_path(day, root)

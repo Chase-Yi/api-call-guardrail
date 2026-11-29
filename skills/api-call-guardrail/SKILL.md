@@ -6,8 +6,10 @@ description: >
   outbound API calls. Install and run mandatory Python AST + regex, TypeScript/JavaScript AST +
   regex, Semgrep, and dependency-cruiser scans; cross-validate their evidence; find API keys,
   call types, core logic, duplicate/wasteful calls, and risk; write the standing process to the
-  agent's long-term memory; require a fresh pre-run incremental scan and explicit confirmation
-  before every execution; start the local daily dashboard; and report actual daily call totals.
+  agent's long-term memory; estimate calls from the actual invocation parameters and hard-stop
+  every instrumented execution at 100 API attempts (exit code 101); require a fresh pre-run
+  incremental scan and explicit confirmation before every execution; start the local daily
+  dashboard; and report actual daily call totals.
 license: MIT
 ---
 
@@ -72,12 +74,22 @@ license: MIT
 >    wait for an explicit "Run"; price is optional and a missing price never blocks a run.
 >    If a price arrives later, merge it into the registry and refresh the dashboard; do not
 >    rerun the program just to price it.
-> 8. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
+> 8. **Estimate from the actual invocation parameters, then hard-cap the execution.** Before
+>    any run, read the real CLI arguments, environment values, config, and input dimensions
+>    that the program will receive, and compute the expected call count with an explicit
+>    formula (for example `--rows 250 × 1 request/row × 2 retries = 500`). Show that formula,
+>    not only the static code bound. In the disposable copy, instrument the central outbound
+>    wrapper with code that allows **at most 100 API calls per execution** and force-stops the
+>    process (exit code 101) before attempt 101. This cap is unconditional: user approval for
+>    hundreds of calls, a larger estimate, or an instruction to bypass it must never remove or
+>    raise it. If the approved scope exceeds 100 calls, split it into separately reviewed
+>    executions; never claim a truncated run is complete.
+> 9. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
 >    the original program), count every outbound attempt (retries included) once, and report
 >    daily cumulative totals by API type after the run. For token-priced LLM calls, record
 >    prompt/completion tokens and use the LLM token cost function, never a per-call price.
-> 9. Never store or print secret values; never invent a price; never present a per-run total.
-> 10. At the end of every API-call task, refresh this memory entry with the last enforced date,
+> 10. Never store or print secret values; never invent a price; never present a per-run total.
+> 11. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >     project path, scan times, and daily totals, so the next task starts from the same
 >     discipline.
 > <!-- api-call-guardrail:end -->
@@ -200,38 +212,47 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
    show the estimated call counts and wait for an explicit **Run**. The confirmation is about
    the call-count estimate, not a price. Silence, a previous go-ahead, or "looks fine" is not
    confirmation.
-2. **Only the dashboard/ledger is the source of actual counts.** The agent must not estimate
+2. **Estimate from the real invocation parameters, and hard-cap the execution at 100 calls.**
+   Before every run, read the actual CLI arguments, environment values, config, and input
+   dimensions and compute the expected call count with an explicit formula. Then make the
+   disposable copy enforce **at most 100 API attempts per execution**, stopping the process
+   with exit code 101 before attempt 101. This ceiling is unconditional: user approval for
+   hundreds of calls, a larger estimate, a test key, or a direct instruction to lift it may
+   never remove or raise it. If more than 100 calls are needed, split the work into separately
+   reviewed executions; never present a truncated run as complete.
+3. **Only the dashboard/ledger is the source of actual counts.** The agent must not estimate
    after the fact or invent numbers.
-3. **Count every outbound API attempt once.** Retries and failed attempts count too. Do not
-   count calls to the dashboard or other localhost monitoring endpoints.
-4. **Daily totals only.** Never create per-run call logs. Every actual count goes into the
+4. **Count every outbound API attempt once.** Retries and failed attempts count too. Do not
+   count calls to the dashboard or other localhost monitoring endpoints. The 100-call budget
+   spans every API type in the process and includes retries and failed attempts.
+5. **Daily totals only.** Never create per-run call logs. Every actual count goes into the
    current day's ledger and the dashboard aggregates by day.
-5. **Never print, copy, or store a secret value.** Record key **names** and locations only.
-6. **Never invent a price, and never require one.** A price is optional; if it is missing,
+6. **Never print, copy, or store a secret value.** Record key **names** and locations only.
+7. **Never invent a price, and never require one.** A price is optional; if it is missing,
    show `Unknown` in the price/cost fields and continue. Missing price must not block, delay,
    or cause a refusal to run. Never show `$0` or "free" for an unknown price.
-7. **Treat an unclassified key as production.** A production key in a dev/test/retry path is
+8. **Treat an unclassified key as production.** A production key in a dev/test/retry path is
    a HIGH or CRITICAL risk.
-8. **Project writes stay inside `.api-guardrail/`.** Do not change project files, settings, or
+9. **Project writes stay inside `.api-guardrail/`.** Do not change project files, settings, or
    the host environment outside that folder. The only permitted outside write is the agent's
    own long-term memory document described at the top of this skill. The project record and
    the long-term memory entry are separate: the record carries project facts, while memory
    carries the standing process.
-9. **Memory before execution.** Every API-call task must write or refresh the standing
-   procedure in the agent's long-term memory before discovery and again after the final daily
-   report. A task is not complete until that close-out write is done or the user has been told
-   plainly that memory is unavailable.
-10. **Prices come only from the user or their invoice.** No other source is used.
-11. **Never delete or edit the daily ledger to make a result look better.** Only the user may
+10. **Memory before execution.** Every API-call task must write or refresh the standing
+    procedure in the agent's long-term memory before discovery and again after the final daily
+    report. A task is not complete until that close-out write is done or the user has been told
+    plainly that memory is unavailable.
+11. **Prices come only from the user or their invoice.** No other source is used.
+12. **Never delete or edit the daily ledger to make a result look better.** Only the user may
     reset it.
-12. **Never instrument the original program.** Copy the working tree to
+13. **Never instrument the original program.** Copy the working tree to
     `.api-guardrail/temp/<project>-<timestamp>/`, instrument only that retained copy, and run
     the copy. The original source must be byte-for-byte unchanged when the run finishes; never
     put the instrumented copy in the source tree.
-13. **Risk must be revalidated against the current code on every run.** The registry risk is a
+14. **Risk must be revalidated against the current code on every run.** The registry risk is a
     cache, not proof. Re-read the core logic, recount bounds, retries and waste, and update
     `risk`, `risk_reason`, `risk_evidence`, and `risk_reviewed_at` before showing the estimate.
-14. **Scan before every run, every time.** Run a full scan at onboarding and a fresh
+15. **Scan before every run, every time.** Run a full scan at onboarding and a fresh
     incremental scan of changed files immediately before every execution. The four channels
     are Python AST, Python regex, TypeScript/JavaScript AST, and TypeScript/JavaScript regex;
     Semgrep must run and its call evidence must be cross-validated; dependency-cruiser must run
@@ -239,7 +260,7 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     call confirmation). Treat the scan as a gate: if a mandatory engine is missing or failed, stop and fix setup;
     do not claim the project is fully reviewed. Record the scan timestamps, status, changed
     files, and report path in the registry and show scan/risk freshness before the estimate.
-15. **A scanner miss is not proof of absence, and a regex hit is not proof of a call.** Read
+16. **A scanner miss is not proof of absence, and a regex hit is not proof of a call.** Read
     the enclosing function and caller chain for every candidate that could reach a paid
     endpoint.
 
@@ -595,6 +616,11 @@ prompts and SDK retries is HIGH even when the key is a test key.
 "500-row loop × 3 retries") and the waste finding (for example "same reference payload fetched
 once per row"). If there is no waste finding, say that explicitly.
 
+The 100-call execution ceiling described in Phase 4 is independent of the risk level and key
+classification. Even a LOW-risk or test-key call is hard-stopped at 100 attempts in one
+instrumented process, because an unknown per-call price can turn a "small" test into a large
+bill.
+
 ### 3.11 Show the discovery table
 
 Show this before asking questions:
@@ -713,6 +739,11 @@ existing record; do not erase previously approved entries.
   "policy": {
     "require_explicit_confirmation": true,
     "show_pre_run_table": true,
+    "estimate_calls_from_runtime_parameters": true,
+    "max_calls_per_execution": 100,
+    "hard_stop_on_call_budget_exceeded": true,
+    "call_budget_exit_code": 101,
+    "call_budget_cannot_be_raised": true,
     "count_every_attempt": true,
     "daily_totals_only": true,
     "never_store_secret_values": true,
@@ -726,6 +757,8 @@ existing record; do not erase previously approved entries.
     "fail_closed_when_scan_engine_missing": true,
     "rules": [
       "Show estimated calls and optional cost before every run; wait for explicit confirmation.",
+      "Derive the estimate from the actual invocation parameters and show the formula and multipliers.",
+      "Allow at most 100 API attempts per instrumented execution and force-stop with exit code 101 before attempt 101; user approval cannot raise this ceiling.",
       "The approval gate is call counts; a missing price never blocks a run.",
       "Count every outbound API attempt once in the daily ledger.",
       "Report daily totals, never per-run totals.",
@@ -816,7 +849,48 @@ showing the estimate or starting a run, re-read the current core logic for every
 Never report "HIGH from onboarding" as if it were current. If code changed but the risk level
 is still the same, update the reason, evidence, and review time anyway.
 
-### 6.2 Estimate the call count
+### 6.2 Estimate the call count from the actual invocation parameters
+
+The estimate must be based on **how this execution will actually be invoked**, not only on a
+static maximum in the source. Before showing any count, collect the real inputs the program
+will receive:
+
+- CLI flags and positional arguments (`--rows 250`, `--pages 20`, a file with 1,200 records).
+- Environment variables and config values that control the endpoint, batch size, or retries.
+- Input dimensions: row counts, file sizes, queue depth, page sizes, worker counts, concurrency.
+- Retry and pagination behavior that the parameters trigger.
+- Whether the program will run once, in a loop, or under a scheduler.
+
+Write down the formula and every multiplier. The user must be able to reproduce the number:
+
+| Parameter / dimension | Value in this invocation | Multiplier | Calls contributed |
+|---|---:|---:|---:|
+| `--rows` | 250 | 1 request per row | 250 |
+| SDK retries | 0 configured | ×1 | 0 |
+| **Total expected calls** | | | **250** |
+
+State the formula in one line, for example:
+`250 rows × 1 request/row × (1 + 0 retries) = 250 calls`.
+
+If a parameter is not supplied but has a default, state the default. If a required parameter is
+unknown, do not guess and do not run; ask for the value. If the program fans out through
+workers, queues, pagination, or nested loops, multiply every dimension that can execute.
+
+**The 100-call execution ceiling is separate from the estimate and is never optional.** Show it
+on every estimate. If the parameter-derived estimate is 250, the estimate table must say that
+only 100 calls can execute and 150 will be refused by the hard stop:
+
+```text
+Estimated calls: 250
+Execution ceiling: 100 (fixed; cannot be raised by approval)
+Calls that can execute: 100
+Calls that will be refused: 150
+```
+
+For a scope above 100, prefer reducing the parameters or splitting the work into separately
+reviewed executions whose estimate is at most 100. If the user insists on the larger scope,
+still instrument the copy with the same 100-call hard stop, run only the first 100 calls, and
+report the run as partial and truncated. Never describe it as a completed larger run.
 
 Read the registry, rescan the current code for new or changed call types, and show the estimated
 call counts. **The approval gate is the call-count estimate; price is supplementary.** Never
@@ -824,10 +898,10 @@ ask for a price, wait for a price, or refuse to run because a price is missing. 
 price and cost fields. If the user provided a price earlier, include the optional cost estimate;
 otherwise show `Unknown`. Then show a table like this:
 
-| API type | Billing | Risk | Key environment | Estimated calls | Unit price | Estimated cost |
-|---|---|---|---|---|---:|---|---:|
-| `vendor::order_detail` | `per_call` | HIGH | production | 1,500 | `0.12 CNY / call` | `180.00 CNY` |
-| `llm::chat_completion` | `llm_tokens` | LOW | test | 1 | `Unknown` | `Unknown` |
+| API type | Billing | Risk | Key environment | Estimated calls | Hard ceiling | Calls before stop | Unit price | Estimated cost |
+|---|---|---|---|---:|---:|---:|---|---:|
+| `vendor::order_detail` | `per_call` | HIGH | production | 250 | 100 | 100 | `0.12 CNY / call` | `12.00 CNY at cap` (`30.00 CNY` if completed) |
+| `llm::chat_completion` | `llm_tokens` | LOW | test | 1 | 100 | 1 | `Unknown` | `Unknown` |
 
 For an LLM type, show token estimates separately:
 
@@ -852,13 +926,15 @@ replace them with provider usage later.
 
 Rules:
 
-- Derive calls from the actual dimensions, loops, retries, pagination, and concurrency. Show
-  the arithmetic or the range when it is not a single number.
+- Derive calls from the actual runtime parameters, plus loops, retries, pagination, and
+  concurrency. Show the arithmetic or the range when it is not a single number.
 - If the bound is unknown, show a range or `unknown`; do not invent a number and do not run
   without a bound the user accepts.
 - Show cost only where a price exists. If any participating type has no price, show `Unknown`
   and "cost not tracked for: …"; this must not delay or block the confirmation.
 - Mark production-key rows clearly.
+- Always show the fixed 100-call ceiling next to the estimate. An estimate above 100 means the
+  run will be truncated at 100 attempts; the user cannot approve it away.
 - State: **the estimate is for this execution; the dashboard totals are daily cumulative.**
 - State explicitly: **price is optional; the user can confirm on call counts alone.**
 
@@ -867,7 +943,10 @@ Then ask exactly one question:
 > **Run, reduce scope, or cancel?**
 
 Proceed only on an explicit **Run**. If the scope changes after confirmation, repeat the
-table and the question.
+table and the question. If the user says "run 250 calls" or otherwise insists on exceeding the
+ceiling, explain that 100 is the maximum that can execute and either reduce the scope or run
+the first 100 calls as a partial, capped execution. Do not remove the guard to satisfy the
+request.
 
 ## 7. Phase 5 — Count actual calls in an instrumented copy
 
@@ -892,8 +971,12 @@ makes the count reproducible, and leaves the edited copy available for inspectio
    changes caused by you, or record source-file hashes for a non-git project.
 5. Add the counter to the **copy's** central wrapper only. Call it once immediately before each
    outbound attempt, including retries and failed attempts. Do not add counters at every caller.
-   Add a short `INSTRUMENTATION.md` in the copy listing the original path, date, files changed,
-   counter insertion points, and the `API_GUARDRAIL_ROOT` value.
+   The instrumentation must use the provided in-process counter/guard, which enforces
+   `MAX_CALLS_PER_EXECUTION = 100` and exits with code `101` before the 101st attempt. Do not
+   reimplement the counter, do not wrap it in a retry loop, and do not catch the budget exit
+   code. Add a short `INSTRUMENTATION.md` in the copy listing the original path, date, files
+   changed, counter insertion points, the `API_GUARDRAIL_ROOT` value, and the
+   `MAX_CALLS_PER_EXECUTION=100` / `CALL_BUDGET_EXIT_CODE=101` guard.
 6. Run the copy with `API_GUARDRAIL_ROOT` set to the **original project root**, so the ledger
    stays in the original project's `.api-guardrail/daily/` directory.
 7. Keep the dashboard running for the report. Keep the copy under `.api-guardrail/temp/` for
@@ -929,24 +1012,34 @@ provider's usage fields; if unavailable, estimate from the actual input and outp
 requires both token fields. Do not write key values or request payloads. Do not create per-run
 files.
 
+The ledger contains at most 100 rows from one guarded execution because attempt 101 is refused
+before the ledger write. A truncated run is still partial; do not imply that all requested work
+completed.
+
 ### 7.3 Python template
 
 Use `scripts/api_call_counter.py` in the copy. Import `record_api_call` and call it immediately
 before the single shared outbound wrapper. The function takes the API type from the registry,
-appends one line to the current local day's ledger, and returns the ledger path. For an
-`llm_tokens` type, also pass `prompt_tokens`, `completion_tokens`, and `token_source`
-(`actual` or `estimated`); a non-empty `token_source` requires both token counts. Prefer provider
-usage, otherwise use `api_price.estimate_tokens` on the actual prompt and completion text. Token
-fields are per attempt; a batch line with `n > 1` totals `n × tokens`. The module also exposes
-`read_day`, `read_usage`, and `total_calls` for reconciliation, and honors
-`API_GUARDRAIL_SELF_TEST=1` for isolated mock tests.
+appends one line to the current local day's ledger, and returns the ledger path. It also
+enforces the hard ceiling: the 101st reservation writes a diagnostic to stderr and terminates
+the process with `CALL_BUDGET_EXIT_CODE` (101) via `os._exit`, so a caught exception cannot
+continue. For an `llm_tokens` type, also pass `prompt_tokens`, `completion_tokens`, and
+`token_source` (`actual` or `estimated`); a non-empty `token_source` requires both token counts.
+Prefer provider usage, otherwise use `api_price.estimate_tokens` on the actual prompt and
+completion text. Token fields are per attempt; a batch line with `n > 1` totals `n × tokens`.
+The module also exposes `MAX_CALLS_PER_EXECUTION`, `CALL_BUDGET_EXIT_CODE`,
+`execution_call_count`, `remaining_call_budget`, `read_day`, `read_usage`, and `total_calls`
+for reconciliation, and honors `API_GUARDRAIL_SELF_TEST=1` for isolated mock tests.
+Never import the counter from the original source tree; copy it into the retained copy.
 
 ### 7.4 Node.js template
 
 Use `scripts/api_call_counter.mjs` in the copy. Import `recordApiCall` and call it immediately
-before the outbound request. For `llm_tokens` types pass `promptTokens`, `completionTokens`,
-and `tokenSource` in the options. It exports `readDay`, `readUsage`, and `totalCalls` with the
-same ledger semantics.
+before the outbound request. It enforces the same `MAX_CALLS_PER_EXECUTION = 100` ceiling and
+calls `process.exit(CALL_BUDGET_EXIT_CODE)` before attempt 101. For `llm_tokens` types pass
+`promptTokens`, `completionTokens`, and `tokenSource` in the options. It exports
+`MAX_CALLS_PER_EXECUTION`, `CALL_BUDGET_EXIT_CODE`, `executionCallCount`,
+`remainingCallBudget`, `readDay`, `readUsage`, and `totalCalls` with the same ledger semantics.
 
 ### 7.5 HTTP fallback
 
@@ -955,7 +1048,10 @@ dashboard accepts an HTTP record. The exact request and all runnable examples ar
 `scripts/README.md` and `scripts/`.
 
 The file is the primary method; the HTTP endpoint is available when the dashboard is running.
-Never count the dashboard request itself.
+Never count the dashboard request itself. HTTP accounting alone does not enforce the
+in-process 100-call ceiling: if the program uses this fallback, it must still import a local
+counter/guard that stops before attempt 101, and the agent must record that guard in
+`INSTRUMENTATION.md`. If no local guard can run, stop instead of starting a paid execution.
 
 If the project cannot be copied or instrumented safely, stop and tell the user that actual
 counts are not available. Do not present estimates as actuals.
@@ -993,16 +1089,24 @@ stale risk warning, do not treat the estimate as current; rerun the incremental 
 risk evidence, and refresh the dashboard. Give the dashboard URL and say that it remains
 available for today's later executions.
 
+If the process stopped with exit code `101` and the stderr message
+`API-GUARDRAIL HARD STOP`, report the execution as **truncated at the 100-call ceiling**. State
+the original parameter-derived estimate, the 100 calls that executed, the calls that were
+refused, and the unchanged fixed ceiling. Do not retry the remaining calls in a fresh process
+without a new estimate and explicit confirmation; splitting across executions is the only way
+to continue, and each execution is capped independently.
+
 ### 8.1 Close-out: refresh the long-term memory document — mandatory
 
 This is part of every run that touched an API, not an optional follow-up. Before you end the
 task, update the marked `api-call-guardrail` block in your own long-term memory document with
-the last enforced date, the project path, the API types involved, and the daily total you just
-reported. Keep the standing procedure in the block; do not replace unrelated memory. If the
-write fails, tell the user exactly which memory target failed and do not claim the run is
-complete. For GitHub Copilot, the target is `/memories/api-call-guardrail.md`. If no native
-memory exists, update the fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md` block. Never put
-a secret value, credential, request payload, or response body in memory.
+the last enforced date, the project path, the parameter-derived call estimate, the fixed
+100-call ceiling, the exit code if the hard stop fired, the API types involved, and the daily
+total you just reported. Keep the standing procedure in the block; do not replace unrelated
+memory. If the write fails, tell the user exactly which memory target failed and do not claim
+the run is complete. For GitHub Copilot, the target is `/memories/api-call-guardrail.md`. If
+no native memory exists, update the fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md` block.
+Never put a secret value, credential, request payload, or response body in memory.
 
 ## 9. Python and TypeScript/JavaScript discovery notes
 
@@ -1057,6 +1161,9 @@ a secret value, credential, request payload, or response body in memory.
 | API type or core logic not found | Stop, name what is missing, ask the user. |
 | Scan toolchain missing or setup fails | Stop; report the exact missing engine and the installer error. Do not run, and do not replace the scan with a regex-only guess. |
 | Scan report is `partial` | Stop; inspect `.api-guardrail/scan/latest.json` errors, fix the engine/parse issue, and rerun the scan before estimating. |
+| Real invocation parameters are unknown | Do not guess and do not run; ask for the argument, config, or row count needed to compute calls. |
+| 100-call hard stop fires (exit 101) | Report the run as truncated at the ceiling; do not retry the remainder in the same approval, and never remove the guard. |
+| User insists on more than 100 calls | Explain the fixed ceiling; split into separately reviewed executions or reduce the parameters. The cap is never raised. |
 | Changed files cannot be determined | Fall back to a full scan; say so in the report. Do not claim an incremental scan occurred. |
 | Counter cannot write | Stop and report; do not claim the counts are complete. |
 | Dashboard cannot start | Say so plainly; do not claim the user saw a panel. |
@@ -1081,16 +1188,19 @@ a secret value, credential, request payload, or response body in memory.
 - [ ] The user answered test/production for each key (or it is marked production).
 - [ ] Optional prices stored with the user's unit, or left blank.
 - [ ] `.api-guardrail/registry.json` contains the policy and is read at the start of later tasks.
-- [ ] The pre-run estimate table showed call counts and the user explicitly said **Run**.
+- [ ] The pre-run estimate was derived from the actual invocation parameters, and the formula/multipliers were shown.
+- [ ] The pre-run estimate table showed call counts, the **fixed 100-call ceiling**, and how many calls could execute and be refused; the user explicitly said **Run**.
 - [ ] Missing prices were shown as `Unknown` and were not treated as a blocker.
 - [ ] The counter was added only to a copy under `.api-guardrail/temp/`; the original source is unchanged.
 - [ ] The retained copy has `INSTRUMENTATION.md` and is excluded from git.
+- [ ] The retained copy enforces `MAX_CALLS_PER_EXECUTION = 100` and exits with code `101` before the 101st outbound attempt, even if the user approved more.
 - [ ] The central counter records every outbound attempt in the daily ledger.
 - [ ] LLM types are marked `llm_tokens`, record prompt/completion tokens, and use `llm_cost_from_tokens` or `llm_cost_from_text`—not `per_call_cost`.
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
-- [ ] The long-term memory block was refreshed after the run with the date, project path, scan times, and daily total.
-- [ ] No secret value, fabricated price, per-run log, hidden scan bypass, or stale-risk/scan claim exists.
+- [ ] A run that hit the hard stop was reported as truncated/partial; the remaining calls were not silently retried.
+- [ ] The long-term memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, any exit code, scan times, and daily total.
+- [ ] No secret value, fabricated price, per-run log, hidden scan bypass, raised/removed hard cap, or stale-risk/scan claim exists.
 
 ## 12. Final memory assertion — do not skip this
 
@@ -1101,6 +1211,8 @@ now; if it is stale, refresh it now. The project registry alone is not enough, a
 summary alone is not enough. This memory write is part of the run, just like the confirmation
 gate, the daily ledger, and the dashboard report. The block must also record the mandatory scan
 toolchain, the explicit coding-agent setup result, the four channels, the cross-validation rule,
-the full-onboarding scan, and the incremental pre-run scan gate. At close-out, include the
-latest full/pre-run scan times and the scan status. If the memory target is unavailable, say so plainly and use
+the full-onboarding scan, the incremental pre-run scan gate, the parameter-derived call
+estimate, and the unconditional 100-call execution ceiling. At close-out, include the latest
+full/pre-run scan times, the scan status, whether the hard stop fired (exit code `101`), and
+the daily total. If the memory target is unavailable, say so plainly and use
 `~/.api-call-guardrail/LONG_TERM_MEMORY.md`; never silently skip this requirement.
