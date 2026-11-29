@@ -186,7 +186,14 @@ For local mock/replay/self-check runs, set `API_GUARDRAIL_SELF_TEST=1` (or pass
 `.api-guardrail/temp/selfcheck/daily/` instead of the real billable daily ledger; the dashboard
 with `--self-test` reads the same sandbox. Never put mock rows into the real ledger.
 
-Command line: and hard guard
+Command line:
+
+```bash
+python scripts/api_call_counter.py record --type vendor::order_detail
+python scripts/api_call_counter.py total --json
+```
+
+## Node.js counter and hard guard
 
 Use the ESM template directly:
 
@@ -213,14 +220,7 @@ const total = totalCalls();
 `CALL_BUDGET_EXIT_CODE` (`101`) before the ledger write. `readDay()` returns the
 per-type object and `totalCalls()` returns the daily total. `executionCallCount()`
 and `remainingCallBudget()` expose the per-process guard state. Both counters use
-the same ledger and hard-cap
-  tokenSource: "actual",
-});
-const total = totalCalls();
-```
-
-`readDay()` returns the per-type object and `totalCalls()` returns the daily
-total. Both use the same ledger rules as the Python template.
+the same ledger and hard-cap rules as the Python template.
 
 ## HTTP fallback
 
@@ -243,9 +243,7 @@ stops before attempt 101, or it must not start.
 
 Each line is one JSON object in `.api-guardrail/daily/YYYY-MM-DD.jsonl`:
 
-``One instrumented process may write at most 100 attempt rows; attempt 101 is
-  refused and the process exits with code `101`.
-- `n` is normally `1`; it exists only for a
+```json
 {"ts":"2026-11-29T10:15:02.123Z","type":"vendor::order_detail","n":1}
 {"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
 ```
@@ -255,8 +253,10 @@ Each line is one JSON object in `.api-guardrail/daily/YYYY-MM-DD.jsonl`:
   otherwise estimate from the actual text and mark the source `estimated`.
 - Call the recorder immediately before each outbound attempt.
 - Retries and failed attempts count once each.
-- `n` is normally `1`; it exists only for an already-performed batch write. Token fields are
-  per attempt, so a batch line with `n > 1` represents `n × tokens`.
+- One instrumented process may write at most 100 attempt rows; attempt 101 is refused and the
+  process exits with code `101`.
+- `n` is normally `1`; it exists only for a batch write. Token fields are per attempt, so a
+  batch line with `n > 1` represents `n × tokens`.
 - A non-empty `token_source` requires both prompt and completion token fields.
 - Never write a secret value, request payload, or response body.
 - Daily files accumulate; do not create per-run files.

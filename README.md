@@ -209,13 +209,13 @@ registry fields should remain.
   refreshed after the run, including the scan gate and scan times.
 - A full four-channel scan runs at onboarding; a fresh incremental scan runs before every
   execution. Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence is
-  cross-validated; dependency-cruiser module relationshi The 100-call ceiling spans all API
-  types and includes retries and failed attempts.ps are recorded separately; missing
+  cross-validated; dependency-cruiser module relationships are recorded separately; missing
   engines and partial scans are hard stops.
 - Production keys are called out; unknown key environment is treated as production.
 - Risk and scan freshness are revalidated on every run; source changed after either shows a
   stale warning in the dashboard.
-- Every outbound attempt is counted once; retries count.
+- Every outbound attempt is counted once; retries count. The 100-call ceiling spans all API
+  types and includes retries and failed attempts.
 - Actual reporting is daily, never per-run.
 - The original source is never instrumented: a copy is created under `.api-guardrail/temp/`,
   run, and retained for inspection. It is ignored by git and can be deleted by the user.

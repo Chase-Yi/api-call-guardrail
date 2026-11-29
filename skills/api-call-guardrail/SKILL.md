@@ -4,8 +4,9 @@ description: >
   API call cost and call-count discipline for Python and TypeScript/JavaScript coding projects.
   Use this skill whenever a task will run, test, debug, or retry code that can make billable
   outbound API calls. Install and run mandatory Python AST + regex, TypeScript/JavaScript AST +
-  regex, Semgrep, and dependency-cruiser scans; cross-validate their evidence; find API keys,
-  call types, core logic, duplicate/wasteful calls, and risk; write the standing process to the
+  regex, Semgrep, and dependency-cruiser scans; cross-validate call evidence and record
+  dependency-cruiser module relationships separately; find API keys, call types, core logic,
+  duplicate/wasteful calls, and risk; write the standing process to the
   agent's long-term memory; estimate calls from the actual invocation parameters and hard-stop
   every instrumented execution at 100 API attempts (exit code 101); require a fresh pre-run
   incremental scan and explicit confirmation before every execution; start the local daily
@@ -115,7 +116,7 @@ generated inside the project under `.api-guardrail/`:
 | `scripts/scan_policy.py` | Shared generated/skill-directory exclusion policy for all scan channels. |
 | `scripts/api_call_scanner.py` | Python AST + Python regex candidate scanner and `.env` name mapper. |
 | `scripts/api_call_scanner.mjs` | TypeScript/JavaScript AST + regex candidate scanner. |
-| `scripts/scan_api_calls.py` | Four-channel orchestrator: runs both scanners, Semgrep, and dependency-cruiser; cross-validates and writes the scan report. |
+| `scripts/scan_api_calls.py` | Four-channel orchestrator: runs both scanners, Semgrep, and dependency-cruiser; cross-validates call evidence, records module relationships, and writes the scan report. |
 | `scripts/semgrep_api_rules.yml` | Local Semgrep AST-pattern rules for Python and TypeScript/JavaScript call/env candidates. |
 | `scripts/api_price.py` | Separate per-call and LLM token price functions, including text-based token estimation. |
 | `scripts/api_call_counter.py` | Python counter template: append an attempt, optional LLM tokens, and read the daily total. |
@@ -765,7 +766,7 @@ existing record; do not erase previously approved entries.
       "Write the standing process to long-term memory before discovery and refresh it after the run.",
       "Never store or print a secret value.",
       "Never invent a price or show an unknown price as zero.",
-      "Run a full scan at onboarding and a fresh incremental scan before every execution; cross-validate Python AST/regex, TypeScript/JavaScript AST/regex, Semgrep, and dependency-cruiser.",
+      "Run a full scan at onboarding and a fresh incremental scan before every execution; cross-validate Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence; record dependency-cruiser module relationships separately.",
       "Do not run when a mandatory scan engine is missing or the scan is partial; fix the toolchain first."
     ]
   }

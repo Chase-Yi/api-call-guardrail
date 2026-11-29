@@ -5,15 +5,15 @@
   },
   "metadata": {
     "description": "Coding-agent guardrail for billable API calls in Python and TypeScript/JavaScript projects, with mandatory AST/regex/Semgrep/dependency-cruiser scans, parameter-based call estimates, a fixed 100-call execution hard stop, pre-run incremental scan gates, separate per-call and LLM token pricing, and a local daily dashboard.",
-    "version": "2.8.0"
+    "version": "2.8.1"
   },
   "plugins": [
     {
       "name": "api-call-guardrail",
       "source": "./",
       "skills": ["./skills/api-call-guardrail"],
-      "description": "Discover API keys and call types in Python and TypeScript/JavaScript projects with cross-validated AST, regex, Semgrep, and dependency-cruiser scans; re-scan changed files before every run; estimate calls from real invocation parameters; hard-stop every instrumented execution at 100 API attempts; assess risk and wasteful calls; persist the process to long-term memory; require call-count confirmation; and report daily actual counts from a local dashboard.",
-      "version": "2.8.0",
+      "description": "Discover API keys and call types in Python and TypeScript/JavaScript projects with cross-validated AST, regex, and Semgrep call evidence plus a dependency-cruiser module graph; re-scan changed files before every run; estimate calls from real invocation parameters; hard-stop every instrumented execution at 100 API attempts; assess risk and wasteful calls; persist the process to long-term memory; require call-count confirmation; and report daily actual counts from a local dashboard.",
+      "version": "2.8.1",
       "author": {
         "name": "Chase Chen"
       },
