@@ -23,7 +23,14 @@ The installer writes only under `.api-guardrail/tools/` (git-ignored) and pins:
 
 `--yes` is required because setup uses network access. `scan_api_calls.py` runs the same
 installer automatically on first use; pass `--no-auto-setup` to fail closed instead. Scans fail
-closed when an engine is missing or broken. `--check` is read-only and prints the status JSON.
+closed when an engine is missing, broken, or version-mismatched. `--check` is read-only and
+prints the status JSON. Semgrep 1.187.0 requires Python 3.10–3.13: pass `--python <path>` (or
+set `API_GUARDRAIL_PYTHON`) when the default interpreter is newer. dependency-cruiser 18.9.0
+requires Node 22, 24, or >=26: pass `--node <path>` / `API_GUARDRAIL_NODE`, or let setup
+download portable Node 22 under `.api-guardrail/tools/runtimes/`. The orchestrator invokes the
+Python AST, Node AST, and dependency-cruiser channels as explicit runtime subprocess calls
+using those compatible binaries; it never falls back to regex-only scanning. PATH tools are
+rejected unless `--allow-global-tools` is explicitly provided.
 
 ## Discovery scanner
 
@@ -49,10 +56,14 @@ The orchestrator runs and merges four local channels:
 4. dependency-cruiser module/import graph.
 
 It writes `.api-guardrail/scan/latest.json` with `found_by`, `verification`,
-redacted snippets, enclosing functions, module dependencies, and errors. A
-candidate is `confirmed` when at least two sources agree on the same file/line;
-Semgrep-only candidates are retained and marked. A missing engine or a `partial`
-status is a hard stop.
+redacted snippets, enclosing functions, `module_dependencies`, runtime paths and
+versions, and errors. A candidate is `confirmed` when at least two call evidence
+sources agree on the same file/line/symbol; Semgrep-only candidates are retained
+and marked. dependency-cruiser contributes module context only and is not a
+call-level `found_by` value. `--summary` prints a short report; `--node` selects
+the compatible Node scanner runtime; `--allow-global-tools` is an explicit
+version-checked PATH escape hatch. A missing engine, incompatible runtime, or
+`partial` scan is a hard stop.
 
 Use the language scanners directly only for diagnosis:
 
@@ -75,7 +86,8 @@ python scripts/dashboard_template.py --root . --port 8787
 The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the
 selected day's ledger, and keeps the EPAM dark/cyan liquid-glass presentation.
 Use `--no-open` when the coding agent will give the URL to the user instead of
-launching a browser. Price and cost fields are always visible; an unknown price is
+launching a browser. Use `--self-test` to read/write the isolated
+`.api-guardrail/temp/selfcheck/` ledger for mock/self-check runs. Price and cost fields are always visible; an unknown price is
 shown as `Unknown`, never as zero or omitted. Prices use the user's supplied unit
 (`CNY`, `USD`, etc.) without conversion. The dashboard rereads the registry on
 every refresh, so a price added later updates the cost without rerunning the program.
@@ -140,6 +152,11 @@ counts = read_day()          # {api_type: actual_calls} for local today
 total = total_calls()        # integer total across all types
 ```
 
+For local mock/replay/self-check runs, set `API_GUARDRAIL_SELF_TEST=1` (or pass
+`--self-test` to the counter/dashboard). The counter writes and reads
+`.api-guardrail/temp/selfcheck/daily/` instead of the real billable daily ledger; the dashboard
+with `--self-test` reads the same sandbox. Never put mock rows into the real ledger.
+
 Command line:
 
 ```bash
@@ -195,6 +212,8 @@ Each line is one JSON object in `.api-guardrail/daily/YYYY-MM-DD.jsonl`:
   otherwise estimate from the actual text and mark the source `estimated`.
 - Call the recorder immediately before each outbound attempt.
 - Retries and failed attempts count once each.
-- `n` is normally `1`; it exists only for an already-performed batch write.
+- `n` is normally `1`; it exists only for an already-performed batch write. Token fields are
+  per attempt, so a batch line with `n > 1` represents `n × tokens`.
+- A non-empty `token_source` requires both prompt and completion token fields.
 - Never write a secret value, request payload, or response body.
 - Daily files accumulate; do not create per-run files.

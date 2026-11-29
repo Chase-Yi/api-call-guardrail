@@ -137,8 +137,11 @@ def registry_path(root: Path) -> Path:
     return root / ".api-guardrail" / "registry.json"
 
 
-def ledger_path(root: Path, day: str) -> Path:
-    return root / ".api-guardrail" / "daily" / f"{day}.jsonl"
+def ledger_path(root: Path, day: str, self_test: bool = False) -> Path:
+    base = root / ".api-guardrail"
+    if self_test:
+        return base / "temp" / "selfcheck" / "daily" / f"{day}.jsonl"
+    return base / "daily" / f"{day}.jsonl"
 
 
 def load_registry(root: Path) -> Dict[str, Any]:
@@ -250,14 +253,14 @@ def _token_count(value: Any) -> Optional[int]:
     return int(amount)
 
 
-def read_usage(root: Path, day: str) -> Dict[str, Dict[str, Any]]:
+def read_usage(root: Path, day: str, self_test: bool = False) -> Dict[str, Dict[str, Any]]:
     """Sum calls and optional LLM token usage from one day's JSONL ledger.
 
     Only ``type``/``api_type``, integer ``n``/``count``, and optional
     ``prompt_tokens``/``completion_tokens`` fields are used. Malformed lines
     are ignored rather than taking down the dashboard.
     """
-    path = ledger_path(root, day)
+    path = ledger_path(root, day, self_test)
     usage: Dict[str, Dict[str, Any]] = {}
     if not path.is_file():
         return usage
@@ -293,24 +296,31 @@ def read_usage(root: Path, day: str) -> Dict[str, Dict[str, Any]]:
                     "completion_tokens": 0,
                     "has_tokens": False,
                     "token_source": "",
+                    "has_actual": False,
+                    "has_estimated": False,
                 })
-                item["calls"] += int(amount)
+                count = int(amount)
+                item["calls"] += count
                 for field in ("prompt_tokens", "completion_tokens"):
                     raw_tokens = row.get(field)
                     tokens = _token_count(raw_tokens)
                     if raw_tokens is not None and tokens is not None:
-                        item[field] += tokens
+                        # Token fields are per attempt; a batch row with n>1 totals n*x tokens.
+                        item[field] += tokens * count
                         item["has_tokens"] = True
                 if row.get("token_source") in {"actual", "estimated"}:
-                    item["token_source"] = row["token_source"]
+                    item[f"has_{row['token_source']}"] = True
+                    item["token_source"] = (
+                        "mixed" if item["has_actual"] and item["has_estimated"] else row["token_source"]
+                    )
     except OSError:
         return usage
     return usage
 
 
-def read_counts(root: Path, day: str) -> Dict[str, int]:
+def read_counts(root: Path, day: str, self_test: bool = False) -> Dict[str, int]:
     """Backward-compatible helper returning calls per API type."""
-    return {api_type: item["calls"] for api_type, item in read_usage(root, day).items()}
+    return {api_type: item["calls"] for api_type, item in read_usage(root, day, self_test).items()}
 
 
 def scan_review_status(root: Path, scan: Dict[str, Any], api_calls: Dict[str, Dict[str, Any]]) -> Tuple[bool, str]:
@@ -338,9 +348,9 @@ def scan_review_status(root: Path, scan: Dict[str, Any], api_calls: Dict[str, Di
     return False, ""
 
 
-def build_state(root: Path, day: str) -> Dict[str, Any]:
+def build_state(root: Path, day: str, self_test: bool = False) -> Dict[str, Any]:
     registry = load_registry(root)
-    usage = read_usage(root, day)
+    usage = read_usage(root, day, self_test)
     api_calls: Dict[str, Dict[str, Any]] = registry["api_calls"]
     keys: Dict[str, Dict[str, Any]] = registry["keys"]
     types = sorted(set(api_calls) | set(usage))
@@ -431,7 +441,7 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
         "day": day,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "registry_present": registry["present"],
-        "ledger_present": ledger_path(root, day).is_file(),
+        "ledger_present": ledger_path(root, day, self_test).is_file(),
         "rows": rows,
         "total_calls": total_calls,
         "total_cost": total_cost,
@@ -444,7 +454,7 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
     }
 
 
-def append_record(root: Path, api_type: Any, amount: Any) -> Tuple[bool, str]:
+def append_record(root: Path, api_type: Any, amount: Any, self_test: bool = False) -> Tuple[bool, str]:
     if not isinstance(api_type, str) or not api_type.strip():
         return False, "type is required"
     api_type = api_type.strip()
@@ -463,7 +473,7 @@ def append_record(root: Path, api_type: Any, amount: Any) -> Tuple[bool, str]:
     if n < 1 or n > 1_000_000:
         return False, "n must be between 1 and 1000000"
     day = today_local()
-    path = ledger_path(root, day)
+    path = ledger_path(root, day, self_test)
     row = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "type": api_type,
@@ -597,6 +607,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pill.critical{background:rgba(255,77,109,.14);color:#ff9aaa;border:1px solid rgba(255,77,109,.4)}
   .pill.unknown{background:rgba(255,255,255,.06);color:var(--fg2);border:1px solid var(--glass-line)}
   .env{color:var(--fg2);font-size:11px}.env.production{color:#ff9aaa}.env.test{color:var(--accent3)}
+  .risk-reason{max-width:420px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+    overflow:hidden;overflow-wrap:anywhere;line-height:1.35}
   .empty{color:var(--fg3);text-align:center;padding:34px 10px;font-size:13px}
   .banner{border-radius:12px;padding:11px 14px;margin-bottom:18px;font-size:12.5px;
           border:1px solid rgba(255,176,32,.3);background:rgba(255,176,32,.08);color:#f5d58a;
@@ -610,6 +622,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
   @media(max-width:980px){
     header{align-items:stretch}
     .controls{width:100%}
+  }
+  @media(max-width:900px){
+    table{min-width:0;table-layout:fixed}
+    th,td{font-size:11px;padding:5px 4px}
+    th{white-space:normal;overflow-wrap:anywhere}
+    .price,.num{white-space:normal}
+    .risk-reason{max-width:170px}
   }
   @media(max-width:700px){
     body{padding:16px 14px 48px}
@@ -713,7 +732,7 @@ function render(d){
   if(!d.rows.length){body.innerHTML='<tr><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
   body.innerHTML=d.rows.map(r=>`<tr>
     <td class="mono">${esc(r.type)}</td>
-    <td><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env">${esc(r.risk_reason)}</div>`:""}<div class="env">${r.risk_reviewed_at?`reviewed ${esc(r.risk_reviewed_at)}`:"risk review time missing"}</div>${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}</td>
+    <td><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env risk-reason" title="${esc(r.risk_reason)}">${esc(r.risk_reason)}</div>`:""}<div class="env">${r.risk_reviewed_at?`reviewed ${esc(r.risk_reviewed_at)}`:"risk review time missing"}</div>${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}</td>
     <td>${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
     <td class="num">${num(r.calls)}${tokenLabel(r)}</td>
     <td class="price">${priceLabel(r)}</td>
@@ -747,13 +766,14 @@ class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address: Tuple[str, int], root: Path):
+    def __init__(self, address: Tuple[str, int], root: Path, self_test: bool = False):
         self.root = root
+        self.self_test = self_test
         super().__init__(address, DashboardHandler)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.5.0"
+    server_version = "api-call-guardrail/2.7.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -791,7 +811,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not valid_day(day):
                 self._json(400, {"error": "day must be a valid YYYY-MM-DD date"})
                 return
-            self._json(200, build_state(self.root, day))
+            self._json(200, build_state(self.root, day, self.server.self_test))  # type: ignore[attr-defined]
             return
         self._json(404, {"error": "not found"})
 
@@ -815,15 +835,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             self._json(400, {"error": "body must be a JSON object"})
             return
-        ok, message = append_record(self.root, payload.get("type"), payload.get("n", 1))
+        ok, message = append_record(self.root, payload.get("type"), payload.get("n", 1), self.server.self_test)  # type: ignore[attr-defined]
         self._json(200 if ok else 400, {"ok": ok, "message": message, "day": today_local()})
 
 
-def make_server(root: Path, port: int) -> DashboardServer:
+def make_server(root: Path, port: int, self_test: bool = False) -> DashboardServer:
     last: Optional[OSError] = None
     for candidate in range(port, port + 40):
         try:
-            return DashboardServer(("127.0.0.1", candidate), root)
+            return DashboardServer(("127.0.0.1", candidate), root, self_test)
         except OSError as exc:
             last = exc
     raise last if last is not None else OSError("no free port on 127.0.0.1")
@@ -833,11 +853,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Local daily API call dashboard template")
     parser.add_argument("--root", default=".", help="project root (default: current directory)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--self-test", action="store_true", help="read/write .api-guardrail/temp/selfcheck instead of the real daily ledger")
     parser.add_argument("--no-open", action="store_true", help="do not open a browser")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
     try:
-        server = make_server(root, args.port)
+        server = make_server(root, args.port, args.self_test)
     except OSError as exc:
         print(f"cannot bind 127.0.0.1: {exc}", file=sys.stderr)
         return 1

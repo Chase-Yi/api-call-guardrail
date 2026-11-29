@@ -23,9 +23,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
@@ -41,6 +46,11 @@ GUARDRAIL_IGNORE_LINES = [
 SEMGREP_VERSION = "1.187.0"
 DEPENDENCY_CRUISER_VERSION = "18.9.0"
 TYPESCRIPT_VERSION = "5.9.3"
+MIN_PYTHON = (3, 10)
+MAX_PYTHON = (3, 13)
+NODE_RUNTIME_VERSION = "22.14.0"
+SYSTEM = platform.system().lower()
+MACHINE = platform.machine().lower()
 
 
 def log(message: str) -> None:
@@ -52,7 +62,7 @@ def ensure_guardrail_ignore(root: Path) -> Path:
     state_dir = root / ".api-guardrail"
     state_dir.mkdir(parents=True, exist_ok=True)
     path = state_dir / ".gitignore"
-    existing = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    existing = path.read_text(encoding="utf-8-sig").splitlines() if path.is_file() else []
     merged = list(existing)
     for line in GUARDRAIL_IGNORE_LINES:
         if line not in merged:
@@ -100,63 +110,290 @@ def node_bin(tools_dir: Path, name: str) -> Path:
 def package_version(tools_dir: Path, package: str) -> Optional[str]:
     package_json = tools_dir / "node" / "node_modules" / package / "package.json"
     try:
-        data = json.loads(package_json.read_text(encoding="utf-8"))
+        data = json.loads(package_json.read_text(encoding="utf-8-sig"))
         return str(data.get("version") or "") or None
     except (OSError, json.JSONDecodeError):
         return None
 
 
-def check_semgrep(tools_dir: Path) -> Dict[str, Any]:
+def python_version(path: str) -> Optional[tuple[int, int]]:
+    result = run([path, "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"])
+    if result.returncode != 0:
+        return None
+    try:
+        major, minor = (result.stdout or "").strip().split(".", 1)
+        return int(major), int(minor)
+    except (TypeError, ValueError):
+        return None
+
+
+def compatible_python(explicit: Optional[str] = None, allow_download: bool = False) -> str:
+    candidates: list[str] = []
+    chosen = explicit or os.environ.get("API_GUARDRAIL_PYTHON")
+    if chosen:
+        candidates.append(chosen)
+    else:
+        candidates.append(sys.executable)
+        uv = shutil.which("uv")
+        if uv:
+            probe = run([uv, "python", "find", "3.12"])
+            if probe.returncode == 0 and (probe.stdout or "").strip():
+                candidates.append((probe.stdout or "").strip())
+        for name in ("python3.13", "python3.12", "python3.11", "python3.10"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+        py = shutil.which("py")
+        if py:
+            for minor in (13, 12, 11, 10):
+                probe = run([py, f"-3.{minor}", "-c", "import sys; print(sys.executable)"])
+                if probe.returncode == 0 and (probe.stdout or "").strip():
+                    candidates.append((probe.stdout or "").strip())
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        version = python_version(candidate)
+        if version is not None and MIN_PYTHON <= version <= MAX_PYTHON:
+            return candidate
+    if allow_download and not chosen:
+        uv = shutil.which("uv")
+        if uv:
+            log("no compatible Python found; asking uv to install CPython 3.12")
+            installed = run([uv, "python", "install", "3.12"])
+            if installed.returncode == 0:
+                probe = run([uv, "python", "find", "3.12"])
+                candidate = (probe.stdout or "").strip() if probe.returncode == 0 else ""
+                version = python_version(candidate) if candidate else None
+                if version is not None and MIN_PYTHON <= version <= MAX_PYTHON:
+                    return candidate
+    raise RuntimeError(
+        "Semgrep 1.187.0 requires Python 3.10-3.13, but no compatible interpreter was found. "
+        "Install one with `uv python install 3.12` (or set API_GUARDRAIL_PYTHON / --python)."
+    )
+
+
+def node_version(path: str) -> Optional[tuple[int, int, int]]:
+    result = run([path, "--version"])
+    if result.returncode != 0:
+        return None
+    raw = (result.stdout or "").strip().lstrip("v")
+    try:
+        parts = raw.split(".")
+        return int(parts[0]), int(parts[1]), int(parts[2]) if len(parts) > 2 else 0
+    except (TypeError, ValueError):
+        return None
+
+
+def node_compatible(version: Optional[tuple[int, int, int]]) -> bool:
+    if version is None:
+        return False
+    major = version[0]
+    return major in {22, 24} or major >= 26
+
+
+def node_runtime_dir(tools_dir: Path) -> Path:
+    if SYSTEM == "windows":
+        suffix = "win-x64"
+    elif SYSTEM == "linux":
+        suffix = "linux-x64"
+    elif SYSTEM == "darwin":
+        suffix = "darwin-x64"
+    else:
+        suffix = f"{SYSTEM}-{MACHINE}"
+    return tools_dir / "runtimes" / f"node-v{NODE_RUNTIME_VERSION}-{suffix}"
+
+
+def node_binary(tools_dir: Path) -> Path:
+    base = node_runtime_dir(tools_dir)
+    return base / "node.exe" if SYSTEM == "windows" else base / "bin" / "node"
+
+
+def download_node_runtime(tools_dir: Path) -> str:
+    """Download a portable Node LTS into .api-guardrail/tools/runtimes."""
+    if SYSTEM == "windows":
+        archive_name = f"node-v{NODE_RUNTIME_VERSION}-win-x64.zip"
+    elif SYSTEM == "linux":
+        archive_name = f"node-v{NODE_RUNTIME_VERSION}-linux-x64.tar.xz"
+    elif SYSTEM == "darwin":
+        archive_name = f"node-v{NODE_RUNTIME_VERSION}-darwin-x64.tar.gz"
+    else:
+        raise RuntimeError(f"no portable Node bootstrap for {SYSTEM}; install Node 22/24/26 manually")
+    url = f"https://nodejs.org/dist/v{NODE_RUNTIME_VERSION}/{archive_name}"
+    destination = node_runtime_dir(tools_dir)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    log(f"downloading compatible Node {NODE_RUNTIME_VERSION}: {url}")
+    with tempfile.TemporaryDirectory(prefix="api-guardrail-node-") as temporary:
+        archive = Path(temporary) / archive_name
+        try:
+            urllib.request.urlretrieve(url, archive)
+        except Exception as exc:  # noqa: BLE001 - network boundary
+            raise RuntimeError(f"cannot download Node {NODE_RUNTIME_VERSION}: {exc}") from exc
+        if SYSTEM == "windows":
+            with zipfile.ZipFile(archive) as bundle:
+                bundle.extractall(destination.parent)
+        elif SYSTEM == "linux":
+            with tarfile.open(archive, "r:xz") as bundle:
+                bundle.extractall(destination.parent)
+        else:
+            with tarfile.open(archive, "r:gz") as bundle:
+                bundle.extractall(destination.parent)
+    binary = node_binary(tools_dir)
+    if not binary.is_file():
+        # The archive root name can differ for non-Windows platforms.
+        matches = list(destination.parent.glob("node-v*/bin/node")) + list(destination.parent.glob("node-v*/node.exe"))
+        if matches:
+            binary = matches[0]
+    if not binary.is_file():
+        raise RuntimeError(f"downloaded Node archive did not contain a node binary under {destination.parent}")
+    version = node_version(str(binary))
+    if not node_compatible(version):
+        raise RuntimeError(f"downloaded Node is not compatible with dependency-cruiser: {version}")
+    return str(binary)
+
+
+def find_compatible_node(
+    tools_dir: Path,
+    explicit: Optional[str] = None,
+    allow_global: bool = False,
+    allow_download: bool = False,
+) -> Optional[str]:
+    candidates: list[str] = []
+    chosen = explicit or os.environ.get("API_GUARDRAIL_NODE")
+    if chosen:
+        candidates.append(chosen)
+    local = node_binary(tools_dir)
+    if local.is_file():
+        candidates.append(str(local))
+    if allow_global or not candidates:
+        found = shutil.which("node")
+        if found:
+            candidates.append(found)
+    for candidate in candidates:
+        if candidate and node_compatible(node_version(candidate)):
+            return candidate
+    if allow_download:
+        if chosen:
+            log(f"supplied Node is incompatible; downloading portable Node {NODE_RUNTIME_VERSION}")
+        return download_node_runtime(tools_dir)
+    return None
+
+
+def npm_for_node(node_path: str) -> Optional[str]:
+    node = Path(node_path)
+    if SYSTEM == "windows":
+        sibling = node.with_name("npm.cmd")
+        if sibling.is_file():
+            return str(sibling)
+    else:
+        sibling = node.parent / "npm"
+        if sibling.is_file():
+            return str(sibling)
+    return shutil.which("npm")
+
+
+def check_semgrep(tools_dir: Path, allow_global: bool = False) -> Dict[str, Any]:
     path = semgrep_executable(tools_dir / "venv")
-    if not path.is_file():
+    candidates: list[tuple[Path, str]] = []
+    if path.is_file():
+        candidates.append((path, "local"))
+    elif allow_global:
         found = shutil.which("semgrep")
         if found:
-            return {"status": "ok", "path": found, "source": "PATH"}
+            candidates.append((Path(found), "PATH"))
+    if not candidates:
         return {"status": "missing", "path": str(path)}
-    result = run([str(path), "--version"])
-    if result.returncode == 0:
-        return {"status": "ok", "path": str(path), "version": (result.stdout or "").strip()}
-    return {"status": "broken", "path": str(path), "detail": fail_detail(result)}
+    candidate, source = candidates[0]
+    result = run([str(candidate), "--version"])
+    version = (result.stdout or "").strip().splitlines()[-1].strip() if result.stdout.strip() else ""
+    if result.returncode != 0:
+        return {"status": "broken", "path": str(candidate), "source": source, "detail": fail_detail(result)}
+    if version != SEMGREP_VERSION:
+        return {"status": "version-mismatch", "path": str(candidate), "source": source, "version": version, "expected": SEMGREP_VERSION}
+    return {"status": "ok", "path": str(candidate), "source": source, "version": version}
 
 
-def check_node_tools(tools_dir: Path) -> Dict[str, Any]:
+def check_node_tools(tools_dir: Path, node_path: Optional[str] = None) -> Dict[str, Any]:
     depcruise = node_bin(tools_dir, "depcruise")
     typescript_version = package_version(tools_dir, "typescript")
-    if not depcruise.is_file() or not typescript_version:
+    node_runtime = node_path or find_compatible_node(tools_dir)
+    node_version_value = node_version(node_runtime) if node_runtime else None
+    if not depcruise.is_file() or not typescript_version or not node_compatible(node_version_value):
         return {
             "status": "missing",
             "path": str(depcruise),
             "typescript_version": typescript_version,
+            "node_path": node_runtime,
+            "node_version": f"{node_version_value[0]}.{node_version_value[1]}.{node_version_value[2]}" if node_version_value else None,
         }
     result = run([str(depcruise), "--version"])
-    if result.returncode == 0:
+    version = (result.stdout or "").strip().splitlines()[-1].strip() if result.stdout.strip() else ""
+    if result.returncode != 0:
+        return {"status": "broken", "path": str(depcruise), "detail": fail_detail(result)}
+    if version != DEPENDENCY_CRUISER_VERSION or typescript_version != TYPESCRIPT_VERSION:
         return {
-            "status": "ok",
+            "status": "version-mismatch",
             "path": str(depcruise),
-            "version": (result.stdout or "").strip(),
+            "version": version,
+            "expected": DEPENDENCY_CRUISER_VERSION,
             "typescript_version": typescript_version,
+            "expected_typescript_version": TYPESCRIPT_VERSION,
         }
-    return {"status": "broken", "path": str(depcruise), "detail": fail_detail(result)}
-
-
-def status_document(tools_dir: Path) -> Dict[str, Any]:
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "tools_dir": str(tools_dir),
-        "semgrep": check_semgrep(tools_dir),
-        "dependency_cruiser": check_node_tools(tools_dir),
+        "status": "ok",
+        "path": str(depcruise),
+        "version": version,
+        "typescript_version": typescript_version,
+        "node_path": node_runtime,
+        "node_version": f"{node_version_value[0]}.{node_version_value[1]}.{node_version_value[2]}",
     }
 
 
-def install_semgrep(tools_dir: Path) -> Dict[str, Any]:
-    existing = check_semgrep(tools_dir)
+def status_document(
+    tools_dir: Path,
+    python_path: Optional[str] = None,
+    allow_global: bool = False,
+    node_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    venv_python = python_executable(tools_dir / "venv")
+    selected = str(venv_python) if venv_python.is_file() else python_path
+    version = python_version(selected) if selected else None
+    selected_node = node_path or find_compatible_node(tools_dir)
+    node_value = node_version(selected_node) if selected_node else None
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "tools_dir": str(tools_dir),
+        "python": {
+            "path": selected,
+            "version": f"{version[0]}.{version[1]}" if version else None,
+            "supported": f"{MIN_PYTHON[0]}.{MIN_PYTHON[1]}-{MAX_PYTHON[0]}.{MAX_PYTHON[1]}",
+        },
+        "node": {
+            "path": selected_node,
+            "version": f"{node_value[0]}.{node_value[1]}.{node_value[2]}" if node_value else None,
+            "supported": "22, 24, or >=26 (dependency-cruiser 18.9.0)",
+        },
+        "semgrep": check_semgrep(tools_dir, allow_global),
+        "dependency_cruiser": check_node_tools(tools_dir, selected_node),
+    }
+
+
+def install_semgrep(tools_dir: Path, python_path: str, allow_global: bool = False) -> Dict[str, Any]:
+    existing = check_semgrep(tools_dir, allow_global)
     if existing["status"] == "ok":
-        log(f"Semgrep already available: {existing['path']}")
+        log(f"Semgrep already available: {existing['path']} ({existing.get('source', 'local')})")
         return existing
     venv_dir = tools_dir / "venv"
     venv_python = python_executable(venv_dir)
+    if venv_dir.exists():
+        venv_version = python_version(str(venv_python)) if venv_python.is_file() else None
+        if existing["status"] == "version-mismatch" or venv_version is None or not (MIN_PYTHON <= venv_version <= MAX_PYTHON):
+            log("replacing a missing, mismatched, or incompatible Semgrep virtualenv")
+            shutil.rmtree(venv_dir, ignore_errors=True)
+    venv_python = python_executable(venv_dir)
     if not venv_python.is_file():
-        result = run([sys.executable, "-m", "venv", str(venv_dir)])
+        result = run([python_path, "-m", "venv", str(venv_dir)])
         if result.returncode != 0:
             raise RuntimeError(f"cannot create Semgrep virtualenv: {fail_detail(result)}")
     result = run([
@@ -165,24 +402,24 @@ def install_semgrep(tools_dir: Path) -> Dict[str, Any]:
     ])
     if result.returncode != 0:
         raise RuntimeError(
-            "Semgrep installation failed. Semgrep may not support this Python version; "
-            "install Semgrep 1.187.0 with a supported Python 3.10-3.13 interpreter.\n"
+            "Semgrep installation failed. Semgrep 1.187.0 requires Python 3.10-3.13; "
+            "pass --python <compatible-python> or set API_GUARDRAIL_PYTHON.\n"
             + fail_detail(result)
         )
-    status = check_semgrep(tools_dir)
+    status = check_semgrep(tools_dir, allow_global)
     if status["status"] != "ok":
-        raise RuntimeError(f"Semgrep installation did not produce a working binary: {status}")
+        raise RuntimeError(f"Semgrep installation did not produce a pinned working binary: {status}")
     return status
 
 
-def install_node_tools(tools_dir: Path) -> Dict[str, Any]:
-    existing = check_node_tools(tools_dir)
+def install_node_tools(tools_dir: Path, node_path: str) -> Dict[str, Any]:
+    existing = check_node_tools(tools_dir, node_path)
     if existing["status"] == "ok":
         log(f"dependency-cruiser already available: {existing['path']}")
         return existing
-    npm = shutil.which("npm")
+    npm = npm_for_node(node_path)
     if not npm:
-        raise RuntimeError("npm was not found on PATH; dependency-cruiser and the TypeScript parser are mandatory")
+        raise RuntimeError("npm was not found for the selected Node runtime; dependency-cruiser and the TypeScript parser are mandatory")
     node_dir = tools_dir / "node"
     node_dir.mkdir(parents=True, exist_ok=True)
     package_json = node_dir / "package.json"
@@ -203,9 +440,9 @@ def install_node_tools(tools_dir: Path) -> Dict[str, Any]:
     ])
     if result.returncode != 0:
         raise RuntimeError(f"dependency-cruiser installation failed:\n{fail_detail(result)}")
-    status = check_node_tools(tools_dir)
+    status = check_node_tools(tools_dir, node_path)
     if status["status"] != "ok":
-        raise RuntimeError(f"dependency-cruiser installation did not produce a working binary: {status}")
+        raise RuntimeError(f"dependency-cruiser installation did not produce a pinned working binary: {status}")
     return status
 
 
@@ -221,6 +458,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--root", default=".", help="project root (default: current directory)")
     parser.add_argument("--check", action="store_true", help="check only; never install")
     parser.add_argument("--yes", action="store_true", help="confirm network installation")
+    parser.add_argument("--python", default=None, help="Python 3.10-3.13 interpreter for the Semgrep venv")
+    parser.add_argument("--node", default=None, help="compatible Node 22/24/26 binary for dependency-cruiser")
+    parser.add_argument("--allow-global-tools", action="store_true", help="allow a verified PATH fallback instead of a local tool")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
     if not root.is_dir():
@@ -228,9 +468,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     tools_dir = root / TOOLS_RELATIVE
     if args.check:
-        status = status_document(tools_dir)
+        status = status_document(tools_dir, args.python, args.allow_global_tools, args.node)
         print(json.dumps(status, indent=2))
-        ready = status["semgrep"]["status"] == "ok" and status["dependency_cruiser"]["status"] == "ok"
+        ready = (
+            status["semgrep"]["status"] == "ok"
+            and status["dependency_cruiser"]["status"] == "ok"
+        )
         return 0 if ready else 1
     if not args.yes:
         print(
@@ -242,15 +485,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         tools_dir.mkdir(parents=True, exist_ok=True)
         log("installing mandatory scan engines (project-local; network access required)")
-        install_node_tools(tools_dir)
-        install_semgrep(tools_dir)
-        status = status_document(tools_dir)
+        node_path = find_compatible_node(
+            tools_dir, args.node, args.allow_global_tools, allow_download=True
+        )
+        if not node_path:
+            raise RuntimeError(
+                "dependency-cruiser 18.9.0 requires Node 22, 24, or >=26; install one or "
+                "pass --node <path> so the setup can download a portable runtime."
+            )
+        install_node_tools(tools_dir, node_path)
+        install_semgrep(tools_dir, compatible_python(args.python, allow_download=True), args.allow_global_tools)
+        status = status_document(tools_dir, args.python, args.allow_global_tools, node_path)
         write_status(tools_dir, status)
         ensure_guardrail_ignore(root)
         log("scan engines ready")
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI boundary
-        status = status_document(tools_dir)
+        status = status_document(tools_dir, args.python, args.allow_global_tools, args.node)
         status["error"] = str(exc)
         write_status(tools_dir, status)
         print(f"setup_scan_tools: {exc}", file=sys.stderr)

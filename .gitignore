@@ -13,6 +13,9 @@
 # generated per-project ignore file when a scan is run inside this skill repo
 .api-guardrail/.gitignore
 
+# imported/generated test reports (local evidence only)
+test-report/
+
 # keep the project record (registry.json) and policy reviewable in git
 # .api-guardrail/registry.json is intentionally not ignored
 

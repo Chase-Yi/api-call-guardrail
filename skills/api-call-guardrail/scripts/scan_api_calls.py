@@ -27,11 +27,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from setup_scan_tools import ensure_guardrail_ignore
+from scan_policy import (
+    EXCLUDED_DIR_NAMES,
+    SEMGREP_EXCLUDES,
+    canonical_path,
+    is_excluded_path,
+)
+from setup_scan_tools import (
+    DEPENDENCY_CRUISER_VERSION,
+    SEMGREP_VERSION,
+    TYPESCRIPT_VERSION,
+    ensure_guardrail_ignore,
+    find_compatible_node,
+    node_version,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = Path(".api-guardrail") / "scan" / "latest.json"
 TOOLS_DIR = Path(".api-guardrail") / "tools"
+
+
+class RegistryUpdateError(RuntimeError):
+    """A registry exists but cannot be read or updated safely."""
 SECRET_LIKE_RE = re.compile(
     r"(?i)(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}|\b[A-Fa-f0-9]{32,}\b"
 )
@@ -64,18 +81,25 @@ def redact(text: str) -> str:
 
 
 def rel(root: Path, value: str) -> str:
+    """Return a stable POSIX-style display path, resolving junctions/symlinks."""
     try:
-        return str(Path(value).resolve().relative_to(root.resolve()))
+        return canonical_path(value).relative_to(canonical_path(root)).as_posix()
     except (OSError, ValueError):
-        return value
+        return Path(value).as_posix()
 
 
 def registry_scan_time(root: Path) -> Optional[str]:
     path = root / ".api-guardrail" / "registry.json"
-    try:
-        return str((json.loads(path.read_text(encoding="utf-8")).get("scan") or {}).get("last_scan_at") or "") or None
-    except (OSError, json.JSONDecodeError):
+    if not path.is_file():
         return None
+    try:
+        registry = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RegistryUpdateError(f"cannot read registry.json: {exc}") from exc
+    scan = registry.get("scan") if isinstance(registry, dict) else None
+    if scan is not None and not isinstance(scan, dict):
+        raise RegistryUpdateError("registry.json scan must be an object")
+    return str((scan or {}).get("last_scan_at") or "") or None
 
 
 def changed_files(root: Path) -> Optional[List[Path]]:
@@ -101,10 +125,8 @@ def changed_files(root: Path) -> Optional[List[Path]]:
             # In ``git status --porcelain=v1 -z`` a rename/copy entry is
             # "XY new-path\0old-path\0"; the first path is the one to scan.
             index += 1
-        candidate = (root / path_value).resolve()
-        try:
-            candidate.relative_to(root)
-        except ValueError:
+        candidate = canonical_path(root / path_value)
+        if is_excluded_path(candidate, root):
             continue
         if candidate.is_file():
             paths.add(candidate)
@@ -113,48 +135,67 @@ def changed_files(root: Path) -> Optional[List[Path]]:
         commits = run(["git", "log", f"--since={last_scan}", "--name-only", "--pretty=format:"], root)
         if commits.returncode == 0:
             for line in commits.stdout.splitlines():
-                candidate = (root / line.strip()).resolve()
-                try:
-                    candidate.relative_to(root)
-                except ValueError:
+                candidate = canonical_path(root / line.strip())
+                if is_excluded_path(candidate, root):
                     continue
                 if candidate.is_file():
                     paths.add(candidate)
-    excluded = {".git", ".api-guardrail", "node_modules", "dist", "build", "vendor", "coverage", ".venv", "venv", "__pycache__"}
-    result = []
-    for candidate in sorted(paths):
-        if any(part in excluded for part in candidate.relative_to(root).parts):
-            continue
-        result.append(candidate)
-    return result
+    return [candidate for candidate in sorted(paths) if not is_excluded_path(candidate, root)]
 
 
-def find_semgrep(root: Path) -> Optional[str]:
-    candidates = [
-        root / TOOLS_DIR / "venv" / ("Scripts/semgrep.exe" if os.name == "nt" else "bin/semgrep"),
-        Path(shutil.which("semgrep") or ""),
-    ]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return str(candidate)
+def find_semgrep(root: Path, allow_global: bool = False) -> Optional[str]:
+    local = root / TOOLS_DIR / "venv" / ("Scripts/semgrep.exe" if os.name == "nt" else "bin/semgrep")
+    if local.is_file():
+        return str(local)
+    if allow_global:
+        found = shutil.which("semgrep")
+        if found:
+            return found
     return None
 
 
-def find_depcruise(root: Path) -> Optional[str]:
-    candidates = [
-        root / TOOLS_DIR / "node" / "node_modules" / "dependency-cruiser" / "bin" / "dependency-cruiser.mjs",
-        root / TOOLS_DIR / "node" / "node_modules" / ".bin" / ("depcruise.cmd" if os.name == "nt" else "depcruise"),
-        Path(shutil.which("depcruise") or ""),
-    ]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return str(candidate)
+def find_depcruise(root: Path, allow_global: bool = False) -> Optional[str]:
+    local = root / TOOLS_DIR / "node" / "node_modules" / "dependency-cruiser" / "bin" / "dependency-cruiser.mjs"
+    if local.is_file():
+        return str(local)
+    if allow_global:
+        found = shutil.which("depcruise")
+        if found:
+            return found
     return None
 
 
 def find_typescript(root: Path) -> Optional[str]:
     package = root / TOOLS_DIR / "node" / "node_modules" / "typescript" / "package.json"
-    return str(package) if package.is_file() else None
+    if not package.is_file():
+        return None
+    try:
+        data = json.loads(package.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return str(package) if str(data.get("version") or "") == TYPESCRIPT_VERSION else None
+
+
+def tool_source(root: Path, path: str) -> str:
+    try:
+        canonical_path(path).relative_to(canonical_path(root))
+        return "local"
+    except ValueError:
+        return "PATH"
+
+
+def tool_version(path: str, root: Path, via_node: bool = False) -> Optional[str]:
+    node = shutil.which("node")
+    if via_node:
+        if not node:
+            return None
+        result = run([node, path, "--version"], root)
+    else:
+        result = run([path, "--version"], root)
+    if result.returncode != 0:
+        return None
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    return lines[-1].split()[0] if lines else None
 
 
 def run_json_script(command: Sequence[str], root: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -173,8 +214,7 @@ def run_semgrep(root: Path, semgrep: str, paths: Optional[Iterable[Path]] = None
         semgrep,
         "--config", str(SCRIPT_DIR / "semgrep_api_rules.yml"),
         "--json", "--quiet", "--metrics", "off",
-        "--exclude", ".api-guardrail", "--exclude", "node_modules",
-        "--exclude", "dist", "--exclude", "build", "--exclude", "vendor",
+        *[item for directory in SEMGREP_EXCLUDES for item in ("--exclude", directory)],
         *targets,
     ]
     result = run(command, root)
@@ -190,7 +230,7 @@ def run_semgrep(root: Path, semgrep: str, paths: Optional[Iterable[Path]] = None
         extra = item.get("extra") or {}
         path = item.get("path") or ""
         matches.append({
-            "file": str((root / path).resolve()),
+            "file": str(canonical_path(root / path)),
             "line": int(start.get("line") or 0),
             "end_line": int((item.get("end") or {}).get("line") or start.get("line") or 0),
             "rule": item.get("check_id") or "",
@@ -201,15 +241,19 @@ def run_semgrep(root: Path, semgrep: str, paths: Optional[Iterable[Path]] = None
     return {"status": "ok", "matches": matches, "version": (run([semgrep, "--version"], root).stdout or "").strip()}
 
 
-def run_depcruise(root: Path, depcruise: str, paths: Optional[Iterable[Path]] = None) -> Dict[str, Any]:
-    node = shutil.which("node")
+def run_depcruise(
+    root: Path,
+    depcruise: str,
+    node: Optional[str],
+    paths: Optional[Iterable[Path]] = None,
+) -> Dict[str, Any]:
     if depcruise.endswith(".mjs") and not node:
-        return {"status": "error", "detail": "node is required to run dependency-cruiser", "modules": [], "edges": 0}
+        return {"status": "error", "detail": "a compatible node runtime is required to run dependency-cruiser", "modules": [], "edges": 0}
     command = (
         [node, depcruise] if depcruise.endswith(".mjs") and node else [depcruise]
     ) + [
         "--output-type", "json", "--no-config",
-        "--exclude", "node_modules|dist|build|vendor|\\.api-guardrail",
+        "--exclude", "node_modules|dist|build|vendor|coverage|\\.api-guardrail|\\.agents|\\.claude",
         *([rel(root, str(path)) for path in paths] if paths is not None else ["."]),
     ]
     result = run(command, root)
@@ -226,20 +270,22 @@ def run_depcruise(root: Path, depcruise: str, paths: Optional[Iterable[Path]] = 
     for module in modules:
         source = module.get("source") or ""
         normalized.append({
-            "source": str((root / source).resolve()) if source else "",
+            "source": str(canonical_path(root / source)) if source else "",
             "dependencies": [dep.get("resolved") or dep.get("module") or "" for dep in (module.get("dependencies") or [])],
         })
     return {"status": "ok", "modules": normalized, "edges": edges, "module_count": len(modules)}
 
 
 def candidate_key(item: Dict[str, Any]) -> Tuple[str, int, str]:
-    return (str(item.get("file") or ""), int(item.get("line") or 0), str(item.get("symbol") or ""))
+    return (str(canonical_path(str(item.get("file") or ""))), int(item.get("line") or 0), str(item.get("symbol") or ""))
 
 
 def merge_core(py: Dict[str, Any], node: Dict[str, Any]) -> List[Dict[str, Any]]:
     merged: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
     for source in (py.get("call_candidates") or [], node.get("call_candidates") or []):
         for item in source:
+            item = dict(item)
+            item["file"] = str(canonical_path(str(item.get("file") or "")))
             key = candidate_key(item)
             existing = merged.get(key)
             if existing is None:
@@ -266,7 +312,8 @@ def attach_evidence(calls: List[Dict[str, Any]], semgrep: Dict[str, Any], depcru
         found_by = call.get("found_by") or []
         if isinstance(found_by, str):
             found_by = [found_by]
-        file = str(call.get("file") or "")
+        file = str(canonical_path(str(call.get("file") or "")))
+        call["file"] = file
         line = int(call.get("line") or 0)
         matched = [
             match for match in semgrep_matches
@@ -297,13 +344,13 @@ def semgrep_only_candidates(calls: List[Dict[str, Any]], semgrep: Dict[str, Any]
     """Include Semgrep-only findings when they are genuinely new locations."""
     known: Dict[Tuple[str, int], List[Tuple[str, int, str]]] = {}
     for call in calls:
-        known.setdefault((str(call.get("file")), int(call.get("line") or 0)), []).append(candidate_key(call))
+        known.setdefault((candidate_key(call)[0], int(call.get("line") or 0)), []).append(candidate_key(call))
     additions: List[Dict[str, Any]] = []
     for match in semgrep.get("matches") or []:
         metadata = match.get("metadata") or {}
         if str(metadata.get("category") or "") == "env-read":
             continue
-        file = str(match.get("file") or "")
+        file = str(canonical_path(str(match.get("file") or "")))
         line = int(match.get("line") or 0)
         if any(abs(line - int(key[1])) <= 1 for key in known.get((file, line), [])):
             continue
@@ -328,12 +375,20 @@ def update_registry(root: Path, report: Dict[str, Any], phase: str) -> Optional[
     if not path.is_file():
         return None
     try:
-        registry = json.loads(path.read_text(encoding="utf-8"))
+        registry = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
-        log(f"cannot update registry: {exc}")
-        return None
+        raise RegistryUpdateError(f"cannot read registry.json: {exc}") from exc
+    if not isinstance(registry, dict):
+        raise RegistryUpdateError("registry.json must contain a JSON object")
+    scan = registry.get("scan")
+    if scan is None:
+        scan = {}
+        registry["scan"] = scan
+    elif not isinstance(scan, dict):
+        log("registry scan was not an object; replacing it with a fresh object")
+        scan = {}
+        registry["scan"] = scan
     now = report["generated_at"]
-    scan = registry.setdefault("scan", {})
     scan["last_scan_at"] = now
     if phase == "init":
         scan["last_full_scan_at"] = now
@@ -351,8 +406,18 @@ def update_registry(root: Path, report: Dict[str, Any], phase: str) -> Optional[
         "typescript_ast_regex": report["summary"]["typescript_ast"],
         "semgrep": report["tools"]["semgrep"]["status"],
         "dependency_cruiser": report["tools"]["dependency_cruiser"]["status"],
+        "node_runtime": (report.get("tools", {}).get("node") or {}).get("version"),
     }
-    path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError as exc:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RegistryUpdateError(f"cannot write registry.json: {exc}") from exc
     return str(path)
 
 
@@ -364,6 +429,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--incremental", action="store_true", help="scan files changed since the last recorded scan; used by pre-run")
     parser.add_argument("--update-registry", action="store_true", help="write scan timestamps into registry.json")
     parser.add_argument("--no-auto-setup", action="store_true", help="fail instead of installing missing scan engines")
+    parser.add_argument("--node", default=None, help="compatible Node 22/24/26 binary for TS/JS AST scans")
+    parser.add_argument("--allow-global-tools", action="store_true", help="allow explicitly verified PATH tools when local pinned tools are absent")
+    parser.add_argument("--summary", action="store_true", help="print a short human summary instead of full JSON")
     parser.add_argument("--json", action="store_true", help="print the report JSON")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
@@ -375,10 +443,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except OSError as exc:
         print(f"scan_api_calls: cannot write .api-guardrail/.gitignore: {exc}", file=sys.stderr)
         return 2
-    semgrep = find_semgrep(root)
-    depcruise = find_depcruise(root)
+    semgrep = find_semgrep(root, args.allow_global_tools)
+    depcruise = find_depcruise(root, args.allow_global_tools)
     typescript = find_typescript(root)
-    if not semgrep or not depcruise or not typescript:
+    node = find_compatible_node(root / TOOLS_DIR, args.node, args.allow_global_tools)
+    if semgrep and tool_version(semgrep, root) != SEMGREP_VERSION:
+        semgrep = None
+    if depcruise and tool_version(depcruise, root, via_node=depcruise.endswith(".mjs")) != DEPENDENCY_CRUISER_VERSION:
+        depcruise = None
+    if not semgrep or not depcruise or not typescript or not node:
         missing = []
         if not semgrep:
             missing.append("Semgrep")
@@ -386,6 +459,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             missing.append("dependency-cruiser")
         if not typescript:
             missing.append("TypeScript parser")
+        if not node:
+            missing.append("compatible Node 22/24/26 runtime")
         if args.no_auto_setup:
             print(
                 "scan_api_calls: mandatory scan engines are missing: " + ", ".join(missing) +
@@ -403,13 +478,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(tail(setup), file=sys.stderr)
             print("scan_api_calls: toolchain setup failed; refusing a partial scan", file=sys.stderr)
             return 2
-        semgrep = find_semgrep(root)
-        depcruise = find_depcruise(root)
+        semgrep = find_semgrep(root, args.allow_global_tools)
+        depcruise = find_depcruise(root, args.allow_global_tools)
         typescript = find_typescript(root)
-        if not semgrep or not depcruise or not typescript:
-            print("scan_api_calls: toolchain setup completed but engines are still missing", file=sys.stderr)
+        node = find_compatible_node(root / TOOLS_DIR, args.node, args.allow_global_tools)
+        if semgrep and tool_version(semgrep, root) != SEMGREP_VERSION:
+            semgrep = None
+        if depcruise and tool_version(depcruise, root, via_node=depcruise.endswith(".mjs")) != DEPENDENCY_CRUISER_VERSION:
+            depcruise = None
+        if not semgrep or not depcruise or not typescript or not node:
+            print("scan_api_calls: toolchain setup completed but pinned engines or a compatible Node runtime are missing/version-mismatched", file=sys.stderr)
             return 2
-    only = changed_files(root) if (args.incremental or args.phase == "pre-run") else None
+    try:
+        only = changed_files(root) if (args.incremental or args.phase == "pre-run") else None
+    except RegistryUpdateError as exc:
+        print(f"scan_api_calls: {exc}", file=sys.stderr)
+        return 2
     if only is not None and not only:
         empty_report: Dict[str, Any] = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -422,12 +506,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "summary": {
                 "files_scanned": 0, "candidate_count": 0, "confirmed_count": 0,
                 "semgrep_only_count": 0, "typescript_ast": "not-run", "python_ast": "not-run",
-                "env_key_count": 0, "parse_failures": 0,
+                "env_key_count": 0, "parse_failures": 0, "file_scans": 0,
             },
             "tools": {
                 "semgrep": {"status": "not-run", "matches": 0},
                 "dependency_cruiser": {"status": "not-run", "modules": 0, "edges": 0},
                 "typescript": {"status": "not-run", "parser": "typescript"},
+                "node": {"status": "not-run"},
             },
             "call_candidates": [],
             "env_keys": [],
@@ -436,51 +521,68 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output_path = root / args.output
         output_path.parent.mkdir(parents=True, exist_ok=True)
         empty_report["report_path"] = str(output_path)
-        output_path.write_text(json.dumps(empty_report, indent=2) + "\n", encoding="utf-8")
+        registry_failed = False
         if args.update_registry:
-            update_registry(root, empty_report, args.phase)
+            try:
+                update_registry(root, empty_report, args.phase)
+            except RegistryUpdateError as exc:
+                registry_failed = True
+                empty_report["status"] = "partial"
+                empty_report["errors"].append(str(exc))
+                print(f"scan_api_calls: {exc}", file=sys.stderr)
+        output_path.write_text(json.dumps(empty_report, indent=2) + "\n", encoding="utf-8")
         if args.json:
             print(json.dumps(empty_report, indent=2))
         else:
-            print("scan status: ok (incremental; no changed source files since the last scan)")
-        return 0
+            print(f"scan status: {empty_report['status']} (incremental; no changed source files since the last scan)")
+        return 0 if not registry_failed else 1
     file_args = [] if only is None else ["--files", *[rel(root, str(path)) for path in only]]
     python_result, python_error = run_json_script(
         [sys.executable, str(SCRIPT_DIR / "api_call_scanner.py"), "--root", str(root), "--json", *file_args],
         root,
     )
-    node = shutil.which("node")
-    if not node:
-        print("scan_api_calls: node is required for the TypeScript/JavaScript AST pass", file=sys.stderr)
-        return 2
     node_result, node_error = run_json_script(
         [node, str(SCRIPT_DIR / "api_call_scanner.mjs"), "--root", str(root), "--json", *file_args],
         root,
     )
     errors = [error for error in (python_error, node_error) if error]
-    py = python_result or {"call_candidates": [], "files_scanned": 0, "env_keys": [], "parse_failures": []}
-    ts = node_result or {"call_candidates": [], "files_scanned": 0, "env_keys": [], "parse_failures": []}
+    py = python_result or {"call_candidates": [], "files_scanned": 0, "files": [], "env_keys": [], "parse_failures": []}
+    ts = node_result or {"call_candidates": [], "files_scanned": 0, "files": [], "env_keys": [], "parse_failures": []}
     parse_failures = list(py.get("parse_failures") or []) + list(ts.get("parse_failures") or [])
     errors.extend(parse_failures)
     calls = merge_core(py, ts)
     semgrep_result = run_semgrep(root, semgrep, only)
-    depcruise_result = run_depcruise(root, depcruise, only)
+    depcruise_result = run_depcruise(root, depcruise, node, only)
     calls = attach_evidence(calls, semgrep_result, depcruise_result, root)
     calls.extend(semgrep_only_candidates(calls, semgrep_result, root))
     calls.sort(key=lambda item: (item.get("file_display", ""), int(item.get("line") or 0), item.get("symbol", "")))
     status = "ok"
     if errors or semgrep_result.get("status") != "ok" or depcruise_result.get("status") != "ok":
         status = "partial"
+    scanned_files = {
+        str(canonical_path(path))
+        for path in (*(py.get("files") or []), *(ts.get("files") or []))
+    }
+    file_scans = int(py.get("files_scanned") or 0) + int(ts.get("files_scanned") or 0)
     report: Dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "root": str(root),
         "phase": args.phase,
         "incremental": only is not None,
         "changed_files": [rel(root, str(path)) for path in (only or [])],
+        "runtime": {
+            "python": sys.executable,
+            "python_version": f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}",
+            "node": node,
+            "node_version": (
+                ".".join(str(part) for part in node_version(node)) if node and node_version(node) else None
+            ),
+        },
         "status": status,
-        "files_scanned": int(py.get("files_scanned") or 0) + int(ts.get("files_scanned") or 0),
+        "files_scanned": len(scanned_files),
         "summary": {
-            "files_scanned": int(py.get("files_scanned") or 0) + int(ts.get("files_scanned") or 0),
+            "files_scanned": len(scanned_files),
+            "file_scans": file_scans,
             "candidate_count": len(calls),
             "confirmed_count": sum(1 for call in calls if call.get("verification") == "confirmed"),
             "semgrep_only_count": sum(1 for call in calls if call.get("verification") == "semgrep-only"),
@@ -490,18 +592,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "parse_failures": len(parse_failures),
         },
         "tools": {
-            "semgrep": {"status": semgrep_result.get("status"), "matches": len(semgrep_result.get("matches") or []), "version": semgrep_result.get("version")},
+            "semgrep": {
+                "status": semgrep_result.get("status"),
+                "matches": len(semgrep_result.get("matches") or []),
+                "version": semgrep_result.get("version"),
+                "source": tool_source(root, semgrep),
+            },
             "dependency_cruiser": {
                 "status": depcruise_result.get("status"),
                 "modules": depcruise_result.get("module_count", 0),
                 "edges": depcruise_result.get("edges", 0),
+                "version": DEPENDENCY_CRUISER_VERSION,
+                "source": tool_source(root, depcruise),
             },
             "typescript": {
                 "status": "ok" if typescript else "missing",
                 "parser": "typescript",
+                "version": TYPESCRIPT_VERSION,
+            },
+            "node": {
+                "status": "ok" if node else "missing",
+                "path": node,
+                "version": (
+                    ".".join(str(part) for part in node_version(node)) if node and node_version(node) else None
+                ),
             },
         },
         "call_candidates": calls,
+        "scanned_files": sorted(scanned_files),
         "env_keys": (py.get("env_keys") or []) + (ts.get("env_keys") or []),
         "errors": errors + [
             item for item in [
@@ -512,12 +630,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
     output_path = root / args.output
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     report["report_path"] = str(output_path)
+    registry_failed = False
     if args.update_registry:
-        update_registry(root, report, args.phase)
+        try:
+            update_registry(root, report, args.phase)
+        except RegistryUpdateError as exc:
+            registry_failed = True
+            status = "partial"
+            report["status"] = status
+            report["errors"].append(str(exc))
+            print(f"scan_api_calls: {exc}", file=sys.stderr)
+    output_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if args.json:
         print(json.dumps(report, indent=2))
+    elif args.summary:
+        print(f"scan status: {report['status']}")
+        print(f"files scanned: {report['summary']['files_scanned']} unique; "
+              f"file-scans: {report['summary'].get('file_scans', report['summary']['files_scanned'])}")
+        print(f"call candidates: {report['summary']['candidate_count']} "
+              f"({report['summary']['confirmed_count']} cross-validated)")
+        print(f"semgrep: {report['tools']['semgrep']['status']} "
+              f"({report['tools']['semgrep']['matches']} matches)")
+        print(f"dependency-cruiser: {report['tools']['dependency_cruiser']['status']} "
+              f"({report['tools']['dependency_cruiser']['modules']} modules, "
+              f"{report['tools']['dependency_cruiser']['edges']} edges)")
+        if report["errors"]:
+            print("errors: " + " | ".join(report["errors"]))
     else:
         print(f"scan status: {report['status']}")
         print(f"files scanned: {report['summary']['files_scanned']}")
@@ -538,7 +677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"\nreport: {output_path}")
         if status != "ok":
             print("Scan was partial; do not claim the project is fully reviewed until errors are fixed.")
-    return 0 if status == "ok" else 1
+    return 0 if status == "ok" and not registry_failed else 1
 
 
 if __name__ == "__main__":

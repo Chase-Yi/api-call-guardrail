@@ -16,13 +16,38 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const TEXT_SUFFIXES = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]);
 const EXCLUDED_DIRS = new Set([
-  ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "dist", "build",
+  ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "dist", "build",
   "coverage", ".next", ".nuxt", ".cache", "__pycache__", ".pytest_cache", ".mypy_cache",
-  ".ruff_cache", "target", "vendor", ".api-guardrail",
+  ".ruff_cache", "target", "vendor", ".api-guardrail", ".agents", ".claude",
 ]);
+const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function isWithin(child, parent) {
+  const relative = path.relative(parent, child);
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
+
+function realPath(value) {
+  try {
+    return fs.realpathSync.native(value);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+function isExcluded(file, root) {
+  const real = realPath(file);
+  const realRoot = realPath(root);
+  if (!isWithin(real, realRoot)) return true;
+  const parts = path.relative(realRoot, real).split(path.sep);
+  if (parts.some((part) => EXCLUDED_DIRS.has(part))) return true;
+  const realSkill = realPath(SKILL_ROOT);
+  return realSkill !== realRoot && isWithin(real, realSkill);
+}
 const HTTP_LIBRARIES = new Set([
   "fetch", "axios", "got", "undici", "ky", "superagent", "ofetch", "request",
 ]);
@@ -73,14 +98,18 @@ function loadTypeScript(root) {
 function iterFiles(root, only = null) {
   const files = [];
   const notes = [];
+  const seen = new Set();
   if (only !== null) {
     for (const value of only) {
       const file = path.isAbsolute(value) ? path.resolve(value) : path.resolve(root, value);
-      if (!file.startsWith(root + path.sep)) {
-        notes.push(`skipped file outside root: ${file}`);
+      if (isExcluded(file, root)) {
+        notes.push(`skipped excluded file: ${file}`);
         continue;
       }
       if (!TEXT_SUFFIXES.has(path.extname(file).toLowerCase())) continue;
+      const identity = realPath(file);
+      if (seen.has(identity)) continue;
+      seen.add(identity);
       try {
         if (fs.statSync(file).size > 2 * 1024 * 1024) {
           notes.push(`skipped large file: ${file}`);
@@ -103,12 +132,16 @@ function iterFiles(root, only = null) {
     }
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        if (!EXCLUDED_DIRS.has(entry.name)) walk(path.join(dir, entry.name));
+        if (!EXCLUDED_DIRS.has(entry.name) && !entry.isSymbolicLink()) walk(path.join(dir, entry.name));
         continue;
       }
       if (!entry.isFile()) continue;
       if (!TEXT_SUFFIXES.has(path.extname(entry.name).toLowerCase())) continue;
       const file = path.join(dir, entry.name);
+      if (isExcluded(file, root)) continue;
+      const identity = realPath(file);
+      if (seen.has(identity)) continue;
+      seen.add(identity);
       try {
         if (fs.statSync(file).size > 2 * 1024 * 1024) {
           notes.push(`skipped large file: ${file}`);
@@ -382,6 +415,7 @@ function main() {
     root,
     generated_at: new Date().toISOString(),
     files_scanned: files.length,
+    files: files.map((file) => realPath(file)),
     env_keys: envKeys.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line),
     call_candidates: mergeCandidates(calls),
     parse_failures: parseFailures,

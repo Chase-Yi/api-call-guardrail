@@ -33,13 +33,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from scan_policy import EXCLUDED_DIR_NAMES, canonical_path, is_excluded_path
+
 MAX_FILE_BYTES = 2 * 1024 * 1024
 TEXT_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
-EXCLUDED_DIRS = {
-    ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "dist", "build",
-    "coverage", ".next", ".nuxt", ".cache", "__pycache__", ".pytest_cache", ".mypy_cache",
-    ".ruff_cache", "target", "vendor",
-}
+EXCLUDED_DIRS = EXCLUDED_DIR_NAMES
+LOCAL_ACCESSOR_NAMES = {"json", "text", "content", "status_code", "headers", "raise_for_status"}
 HTTP_LIBRARIES = {"requests", "httpx", "aiohttp", "urllib", "urllib3", "http", "axios",
                   "got", "undici", "ky", "superagent", "ofetch", "fetch"}
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "request",
@@ -121,6 +120,8 @@ def looks_like_http_call(name: str) -> Tuple[bool, str]:
     leaf = parts[-1]
     roots = {part for part in parts[:-1]}
     has_client_hint = bool(roots & CLIENT_HINTS)
+    if leaf in LOCAL_ACCESSOR_NAMES and root in HTTP_LIBRARIES:
+        return False, "low"
     if root in HTTP_LIBRARIES or leaf in HTTP_LIBRARIES:
         return True, "high"
     if leaf in HTTP_METHODS and has_client_hint:
@@ -290,10 +291,15 @@ def scan_typescript(path: Path, text: str) -> Tuple[List[Dict[str, Any]], List[D
 def iter_files(root: Path, only: Optional[Sequence[Path]] = None) -> Tuple[List[Path], List[str]]:
     files: List[Path] = []
     notes: List[str] = []
+    seen: set[str] = set()
     if only is not None:
         for path in only:
-            if path.suffix.lower() not in TEXT_SUFFIXES:
+            if path.suffix.lower() not in TEXT_SUFFIXES or is_excluded_path(path, root):
                 continue
+            identity = str(canonical_path(path))
+            if identity in seen:
+                continue
+            seen.add(identity)
             try:
                 if path.stat().st_size > MAX_FILE_BYTES:
                     notes.append(f"skipped large file: {path}")
@@ -303,11 +309,18 @@ def iter_files(root: Path, only: Optional[Sequence[Path]] = None) -> Tuple[List[
             files.append(path)
         return files, notes
     for current, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if name not in EXCLUDED_DIRS]
+        dirnames[:] = [
+            name for name in dirnames
+            if name not in EXCLUDED_DIRS and not is_excluded_path(Path(current) / name, root)
+        ]
         for filename in filenames:
             path = Path(current) / filename
-            if path.suffix.lower() not in TEXT_SUFFIXES:
+            if path.suffix.lower() not in TEXT_SUFFIXES or is_excluded_path(path, root):
                 continue
+            identity = str(canonical_path(path))
+            if identity in seen:
+                continue
+            seen.add(identity)
             try:
                 if path.stat().st_size > MAX_FILE_BYTES:
                     notes.append(f"skipped large file: {path}")
@@ -323,11 +336,16 @@ def iter_env_files(root: Path) -> Tuple[List[Path], List[str]]:
     env_files: List[Path] = []
     notes: List[str] = []
     for current, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if name not in EXCLUDED_DIRS]
+        dirnames[:] = [
+            name for name in dirnames
+            if name not in EXCLUDED_DIRS and not is_excluded_path(Path(current) / name, root)
+        ]
         for filename in filenames:
             if not filename.startswith(".env"):
                 continue
             path = Path(current) / filename
+            if is_excluded_path(path, root):
+                continue
             try:
                 if path.stat().st_size > MAX_FILE_BYTES:
                     notes.append(f"skipped large env file: {path}")
@@ -417,6 +435,7 @@ def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
         "root": str(root),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "files_scanned": len(files),
+        "files": [str(path) for path in files],
         "env_files_scanned": len(env_files),
         "env_declarations": declarations,
         "env_keys": env_keys,

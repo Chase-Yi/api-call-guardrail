@@ -42,6 +42,22 @@ def project_root(root: Optional[os.PathLike[str] | str] = None) -> Path:
     return Path(base).resolve()
 
 
+def self_test_enabled() -> bool:
+    """Mock/local checks must never pollute the real daily billable ledger."""
+    return os.environ.get("API_GUARDRAIL_SELF_TEST", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def state_dir(root: Optional[os.PathLike[str] | str] = None) -> Path:
+    base = project_root(root)
+    if self_test_enabled():
+        return base / ".api-guardrail" / "temp" / "selfcheck"
+    return base / ".api-guardrail"
+
+
+def ledger_path(day: Optional[str] = None, root: Optional[os.PathLike[str] | str] = None) -> Path:
+    return state_dir(root) / "daily" / f"{day or local_day()}.jsonl"
+
+
 def local_day(when: Optional[datetime] = None) -> str:
     """Return the dashboard day key (local date, not UTC)."""
     return (when or datetime.now()).date().isoformat()
@@ -132,9 +148,11 @@ def record_api_call(
         raise ValueError("completion_tokens must be a non-negative integer")
     if token_source is not None and token_source not in TOKEN_SOURCES:
         raise ValueError("token_source must be actual or estimated")
+    if token_source is not None and (prompt is None or completion is None):
+        raise ValueError("token_source requires both prompt_tokens and completion_tokens")
 
     day = local_day()
-    path = project_root(root) / ".api-guardrail" / "daily" / f"{day}.jsonl"
+    path = ledger_path(day, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     row: Dict[str, Any] = {
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -161,7 +179,7 @@ def read_usage(
     day = day or local_day()
     if not valid_day(day):
         raise ValueError("day must be a real date in YYYY-MM-DD form")
-    path = project_root(root) / ".api-guardrail" / "daily" / f"{day}.jsonl"
+    path = ledger_path(day, root)
     usage: Dict[str, Dict[str, Any]] = {}
     if not path.is_file():
         return usage
@@ -188,17 +206,21 @@ def read_usage(
                 "completion_tokens": 0,
                 "has_tokens": False,
                 "token_source": "",
+                "has_actual": False,
+                "has_estimated": False,
             })
             item["calls"] += count
             for field in ("prompt_tokens", "completion_tokens"):
                 raw_tokens = row.get(field)
                 tokens = _valid_tokens(raw_tokens)
                 if raw_tokens is not None and tokens is not None:
-                    item[field] += tokens
+                    # Token fields are per attempt; a batch row with n>1 totals n*x tokens.
+                    item[field] += tokens * count
                     item["has_tokens"] = True
             source = row.get("token_source")
             if source in TOKEN_SOURCES:
-                item["token_source"] = source
+                item[f"has_{source}"] = True
+                item["token_source"] = "mixed" if item["has_actual"] and item["has_estimated"] else source
     return usage
 
 
@@ -222,6 +244,7 @@ def total_calls(
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Daily API-call counter template")
     parser.add_argument("--root", default=None, help="project root (default: API_GUARDRAIL_ROOT or .)")
+    parser.add_argument("--self-test", action="store_true", help="write/read the self-test ledger under .api-guardrail/temp/selfcheck")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     record_parser = subparsers.add_parser("record", help="append one attempt")
@@ -237,6 +260,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     total_parser.add_argument("--json", action="store_true", help="print per-type JSON")
 
     args = parser.parse_args(argv)
+    if args.self_test:
+        os.environ["API_GUARDRAIL_SELF_TEST"] = "1"
     try:
         if args.command == "record":
             path = record_api_call(

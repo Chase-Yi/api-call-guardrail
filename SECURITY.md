@@ -30,6 +30,31 @@ memory document, as required by the skill.
 - No hidden state: the project record and daily ledger are plain JSON/JSONL.
 - No deletion or editing of daily counts by the agent to make a result look better.
 
+## Install-time supply chain
+
+`skills.sh` installation only copies skill files. The first guarded scan (or the explicit setup
+command) performs one project-local install. Review these exact actions before approving it:
+
+| Step | Source | Pinned version | Destination |
+|---|---|---|---|
+| Semgrep venv | PyPI `semgrep` | `1.187.0` (requires Python 3.10–3.13; setup may use `uv python install 3.12`) | `.api-guardrail/tools/venv/` |
+| dependency-cruiser | npm | `18.9.0` (requires Node 22, 24, or >=26) | `.api-guardrail/tools/node/node_modules/` |
+| TypeScript parser | npm | `5.9.3` | `.api-guardrail/tools/node/node_modules/` |
+| Portable Node runtime (only when project Node is incompatible) | nodejs.org official distribution | `22.14.0` | `.api-guardrail/tools/runtimes/` |
+
+The portable Node download is a scanner-only runtime; the project's own Node/Python environment
+is not modified. The scanner invokes the AST channels as explicit subprocess/function calls with
+the selected compatible runtimes.
+
+No remote shell installer is executed. `setup_scan_tools.py --check` verifies the pinned
+versions without installing anything. `--allow-global-tools` is an explicit opt-in for a
+version-checked PATH fallback; it is not the default. `npx skills add` may show a Snyk score
+based on the skill's documented network-install behavior; this is an install-time assessment,
+not evidence of vendor calls or telemetry. To audit offline, inspect `setup_scan_tools.py`,
+`scan_api_calls.py`, `semgrep_api_rules.yml`, and the generated `.api-guardrail/tools/status.json`
+before running the scan. Mock/self-check traffic uses `API_GUARDRAIL_SELF_TEST=1` and writes
+under `.api-guardrail/temp/selfcheck/`, never the real daily ledger.
+
 ## Files written
 
 | File | Contents |
@@ -37,6 +62,7 @@ memory document, as required by the skill.
 | `.api-guardrail/registry.json` | API types, key names, test/production classification, risk, optional prices, and standing policy. |
 | `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, and `daily/` out of the project's Git history; `registry.json` stays reviewable. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count. No payloads or secrets. |
+| `.api-guardrail/temp/selfcheck/daily/YYYY-MM-DD.jsonl` | Isolated mock/self-test ledger; ignored and never part of billable totals. |
 | `.api-guardrail/scan/latest.json` | Four-channel scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
 | `.api-guardrail/tools/` | Pinned Semgrep, dependency-cruiser, and TypeScript installation; local and git-ignored. |
 | Agent long-term memory | The marked standing procedure plus last-enforced date, project path, scan times, API types, and daily total. Use the native memory tool; fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md`. |

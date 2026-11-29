@@ -9,10 +9,10 @@ npx skills add https://github.com/Chase-Yi/api-call-guardrail --skill api-call-g
 ```
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
-visible before they cost money. It installs a project-local scan toolchain, cross-checks every
-candidate with Python AST + regex, TypeScript/JavaScript AST + regex, Semgrep, and
-dependency-cruiser, re-runs an incremental scan before every execution, and requires an explicit
-call-count confirmation. It then counts every outbound attempt in a daily ledger and reports
+visible before they cost money. It installs a project-local scan toolchain, cross-checks call
+candidates with Python AST + regex, TypeScript/JavaScript AST + regex, and Semgrep, records
+dependency-cruiser module relationships as context, re-runs an incremental scan before every
+execution, and requires an explicit call-count confirmation. It then counts every outbound attempt in a daily ledger and reports
 daily totals from a local dashboard. Other languages are out of scope for now.
 
 The skill is **one instruction file plus runnable code in `scripts/`**. Its only install step is
@@ -30,7 +30,7 @@ ship a TypeScript AST parser.
 | Tool or script | Pinned version | Function | Why the guardrail needs it |
 |---|---|---|---|
 | **Semgrep** | `1.187.0` | AST-pattern matcher for Python, TypeScript, and JavaScript; runs the local rules in `semgrep_api_rules.yml` (no Semgrep account or cloud project). | Independent semantic confirmation of call/env shapes; can surface a call that the hand-written AST pass missed. |
-| **dependency-cruiser** | `18.9.0` | Builds a module/import/dependency graph for JS/TS projects. | Identifies which files import HTTP clients, SDKs, and wrappers, and records module relationships for candidates. It is not a function-level call graph. |
+| **dependency-cruiser** | `18.9.0` | Builds a module/import/dependency graph for JS/TS projects; requires Node 22, 24, or >=26. | Identifies which files import HTTP clients, SDKs, and wrappers, and records module relationships for candidates. It is not a function-level call graph. |
 | **TypeScript compiler** | `5.9.3` | Parses `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` into an AST for `api_call_scanner.mjs`. | Required parser only; dependency-cruiser itself has no TypeScript parser. It is not installed as a general analysis framework. |
 | **Python `ast` channel** (`api_call_scanner.py`) | Python stdlib | Walks imports, aliases, calls, env reads, function/class scopes, snippets, and a lightweight `caller_chain`. | Structural Python discovery that regex cannot reliably provide. |
 | **Python regex channel** (`api_call_scanner.py`) | Python stdlib | Finds env names, HTTP verbs, URL/retry/pagination/fan-out signals, and dynamic strings. | Catches generated, dynamic, or multi-line shapes that the AST classifies poorly. |
@@ -85,7 +85,8 @@ skills/api-call-guardrail/
   SKILL.md                       the complete instructions for the coding agent
   scripts/
     README.md                    usage examples and the ledger contract
-    setup_scan_tools.py          mandatory Semgrep + dependency-cruiser + TypeScript installer
+    setup_scan_tools.py          mandatory engines + compatible Python/Node runtime installer
+    scan_policy.py               shared generated/skill-directory exclusion policy
     api_call_scanner.py          Python AST + Python regex scanner
     api_call_scanner.mjs         TypeScript/JavaScript AST + regex scanner
     scan_api_calls.py            four-channel orchestrator and cross-validator
@@ -103,8 +104,9 @@ Everything else is generated in the project under guardrail:
   .gitignore               generated ignore rules: tools/, scan/, temp/, daily/
   registry.json            keys, call types, risk, optional prices, scan state, policy
   daily/YYYY-MM-DD.jsonl   actual attempts, one JSON line per call (git-ignored)
-  scan/latest.json         four-channel scan report with cross-validation (git-ignored)
-  tools/                   pinned Semgrep, dependency-cruiser, and TypeScript (git-ignored)
+  temp/selfcheck/daily/    isolated mock/self-test ledger (git-ignored, never billable)
+  scan/latest.json         four-channel scan report with runtime/version evidence (git-ignored)
+  tools/                   pinned Semgrep, dependency-cruiser, TypeScript, and compatible runtimes (git-ignored)
   temp/<project>-<time>/   retained instrumented copy for user review (git-ignored)
 ```
 
@@ -128,8 +130,22 @@ python <skill-dir>/scripts/setup_scan_tools.py --root . --yes
 python <skill-dir>/scripts/setup_scan_tools.py --root . --check
 ```
 
-The dashboard is optional to run, but it is the reference UI for daily totals and scan/risk
-freshness.
+Semgrep 1.187.0 requires **Python 3.10–3.13**. On a Python 3.14 default, pass a compatible
+interpreter explicitly, for example:
+
+```bash
+python <skill-dir>/scripts/setup_scan_tools.py --root . \
+  --python /path/to/python3.12 --yes
+```
+
+or set `API_GUARDRAIL_PYTHON`. dependency-cruiser requires Node 22, 24, or >=26; setup downloads
+a portable Node 22 runtime under `.api-guardrail/tools/runtimes/` when the project Node is
+incompatible, or use `--node <path>` / `API_GUARDRAIL_NODE`. The `--check` output must show the
+exact pinned versions and selected runtimes; a mismatch is a failure. PATH tools are not used
+unless `--allow-global-tools` is explicitly passed (and even then their versions are checked).
+The scanner invokes the AST channels as explicit runtime subprocess calls and never silently
+falls back to regex-only discovery. The dashboard is optional to run, but it is the reference UI
+for daily totals and scan/risk freshness.
 
 ## Dashboard
 
@@ -142,7 +158,9 @@ python skills/api-call-guardrail/scripts/dashboard_template.py --root .
 It binds to `127.0.0.1:8787`, reads the project record and the selected day's ledger, and
 displays daily totals by API type. It uses only the Python standard library and sends nothing
 off the machine. Price and cost fields are always visible: an unknown price is shown as
-`Unknown`, never as zero or omitted. A supplied price is shown in the user's own unit (`CNY`,
+`Unknown`, never as zero or omitted. Add `--self-test` (or set `API_GUARDRAIL_SELF_TEST=1` for
+the counters) to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for mock and
+self-check runs; mock traffic must never enter the real daily billable ledger. A supplied price is shown in the user's own unit (`CNY`,
 `USD`, etc.). The dashboard rereads the registry and daily ledger on every refresh, so a later
 price update is reflected without rerunning the program. The EPAM dark/cyan liquid-glass
 template can be adapted for a project, but the daily aggregation, local-only binding, and
@@ -157,8 +175,9 @@ registry fields should remain.
 - The standing procedure is written to the agent's long-term memory before discovery and
   refreshed after the run, including the scan gate and scan times.
 - A full four-channel scan runs at onboarding; a fresh incremental scan runs before every
-  execution. Python AST/regex, TypeScript/JavaScript AST/regex, Semgrep, and dependency-cruiser
-  evidence is cross-validated; missing engines and partial scans are hard stops.
+  execution. Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence is
+  cross-validated; dependency-cruiser module relationships are recorded separately; missing
+  engines and partial scans are hard stops.
 - Production keys are called out; unknown key environment is treated as production.
 - Risk and scan freshness are revalidated on every run; source changed after either shows a
   stale warning in the dashboard.

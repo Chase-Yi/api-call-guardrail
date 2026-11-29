@@ -30,6 +30,17 @@ export function projectRoot(root) {
   return path.resolve(root ?? DEFAULT_ROOT);
 }
 
+export function selfTestEnabled() {
+  return ["1", "true", "yes", "on"].includes(String(process.env.API_GUARDRAIL_SELF_TEST || "").toLowerCase());
+}
+
+export function ledgerDirectory(root) {
+  const base = projectRoot(root);
+  return selfTestEnabled()
+    ? path.join(base, ".api-guardrail", "temp", "selfcheck", "daily")
+    : path.join(base, ".api-guardrail", "daily");
+}
+
 export function localDay(when = new Date()) {
   return [
     when.getFullYear(),
@@ -85,9 +96,12 @@ export function recordApiCall(
   if (tokenSource !== undefined && tokenSource !== null && !TOKEN_SOURCES.has(tokenSource)) {
     throw new Error("tokenSource must be actual or estimated");
   }
+  if (tokenSource && (prompt === null || completion === null)) {
+    throw new Error("tokenSource requires both promptTokens and completionTokens");
+  }
 
   const day = localDay();
-  const directory = path.join(projectRoot(root), ".api-guardrail", "daily");
+  const directory = ledgerDirectory(root);
   const file = path.join(directory, `${day}.jsonl`);
   fs.mkdirSync(directory, { recursive: true });
   const row = { ts: new Date().toISOString(), type, n: count };
@@ -100,7 +114,7 @@ export function recordApiCall(
 
 export function readUsage(day = localDay(), { root } = {}) {
   if (!validDay(day)) throw new Error("day must be a real date in YYYY-MM-DD form");
-  const file = path.join(projectRoot(root), ".api-guardrail", "daily", `${day}.jsonl`);
+  const file = path.join(ledgerDirectory(root), `${day}.jsonl`);
   const usage = {};
   if (!fs.existsSync(file)) return usage;
   const text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
@@ -117,18 +131,26 @@ export function readUsage(day = localDay(), { root } = {}) {
     const count = cleanCount(row.n ?? row.count ?? 1);
     if (!type || count === null) continue;
     if (!usage[type]) {
-      usage[type] = { calls: 0, prompt_tokens: 0, completion_tokens: 0, has_tokens: false, token_source: "" };
+      usage[type] = {
+        calls: 0, prompt_tokens: 0, completion_tokens: 0, has_tokens: false,
+        token_source: "", has_actual: false, has_estimated: false,
+      };
     }
     usage[type].calls += count;
     for (const field of ["prompt_tokens", "completion_tokens"]) {
       const raw = row[field];
       const tokens = cleanTokens(raw);
       if (raw !== undefined && raw !== null && tokens !== null) {
-        usage[type][field] += tokens;
+        // Token fields are per attempt; a batch row with n>1 totals n*x tokens.
+        usage[type][field] += tokens * count;
         usage[type].has_tokens = true;
       }
     }
-    if (TOKEN_SOURCES.has(row.token_source)) usage[type].token_source = row.token_source;
+    if (TOKEN_SOURCES.has(row.token_source)) {
+      usage[type][`has_${row.token_source}`] = true;
+      usage[type].token_source = usage[type].has_actual && usage[type].has_estimated
+        ? "mixed" : row.token_source;
+    }
   }
   return usage;
 }
