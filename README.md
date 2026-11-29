@@ -1,5 +1,7 @@
 # api-call-guardrail
 
+<a href="https://skills.sh/Chase-Yi/api-call-guardrail/api-call-guardrail"><img alt="skills.sh" src="https://img.shields.io/badge/skills.sh-api--call--guardrail-3c1f76"></a>
+
 ## One-line install
 
 ```bash
