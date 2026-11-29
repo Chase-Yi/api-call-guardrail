@@ -11,8 +11,9 @@ memory document, as required by the skill.
 ## What it never does
 
 - It does not call vendors during discovery, scanning, or reporting. The dashboard binds to
-  `127.0.0.1` and reads local files. The only network access is the one-time, user-confirmed
-  setup that installs pinned packages from PyPI and npm into `.api-guardrail/tools/`.
+  `127.0.0.1` and reads local files. The only network access is the one-time project-local
+  toolchain setup invoked by the first guarded scan or by the explicit setup command; it
+  installs pinned packages from PyPI and npm into `.api-guardrail/tools/`.
 - Prices come from the user or their invoice; no other source is used.
 - No secret values are printed, copied, logged, or stored. Only key names and file locations.
   Scan snippets redact token-like strings, but they still contain source text; the scan report
