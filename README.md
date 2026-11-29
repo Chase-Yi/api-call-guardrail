@@ -18,6 +18,35 @@ the mandatory, project-local scan toolchain setup under `.api-guardrail/tools/`;
 reporting do not call vendors or external services. Semgrep, dependency-cruiser, and the
 TypeScript parser are pinned because a single parser miss must not silently hide a paid call.
 
+## Scan toolchain — every tool and what it does
+
+All engines are installed under the project's `.api-guardrail/tools/` directory and are
+git-ignored. Semgrep and dependency-cruiser are not optional extras: a scan is incomplete
+without either one, and the TypeScript parser is required because dependency-cruiser does not
+ship a TypeScript AST parser.
+
+| Tool or script | Pinned version | Function | Why the guardrail needs it |
+|---|---|---|---|
+| **Semgrep** | `1.187.0` | AST-pattern matcher for Python, TypeScript, and JavaScript; runs the local rules in `semgrep_api_rules.yml` (no Semgrep account or cloud project). | Independent semantic confirmation of call/env shapes; can surface a call that the hand-written AST pass missed. |
+| **dependency-cruiser** | `18.9.0` | Builds a module/import/dependency graph for JS/TS projects. | Identifies which files import HTTP clients, SDKs, and wrappers, and records module relationships for candidates. It is not a function-level call graph. |
+| **TypeScript compiler** | `5.9.3` | Parses `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` into an AST for `api_call_scanner.mjs`. | Required parser only; dependency-cruiser itself has no TypeScript parser. It is not installed as a general analysis framework. |
+| **Python `ast` channel** (`api_call_scanner.py`) | Python stdlib | Walks imports, aliases, calls, env reads, function/class scopes, snippets, and a lightweight `caller_chain`. | Structural Python discovery that regex cannot reliably provide. |
+| **Python regex channel** (`api_call_scanner.py`) | Python stdlib | Finds env names, HTTP verbs, URL/retry/pagination/fan-out signals, and dynamic strings. | Catches generated, dynamic, or multi-line shapes that the AST classifies poorly. |
+| **TypeScript/JavaScript AST channel** (`api_call_scanner.mjs`) | TypeScript `5.9.3` | Walks `CallExpression`, `PropertyAccessExpression`, `ElementAccessExpression`, scopes, aliases, snippets, and `caller_chain`. | Structural TS/JS discovery without relying on a regex-only guess. |
+| **TypeScript/JavaScript regex channel** (`api_call_scanner.mjs`) | Node.js | Finds dynamic calls, env names, URL patterns, retry settings, and loop/fan-out signals. | Complements the AST and keeps regex evidence visible as its own source. |
+| **`setup_scan_tools.py`** | Skill script | Installs and verifies Semgrep, dependency-cruiser, and the TypeScript parser in the project-local tool directory, and writes `.api-guardrail/.gitignore` for generated tools/reports/copies/ledgers. | Makes the mandatory toolchain reproducible and surfaces install errors before a scan. |
+| **`scan_api_calls.py`** | Skill script | Runs the four language channels plus Semgrep and dependency-cruiser, merges evidence, cross-validates candidates, writes `.api-guardrail/scan/latest.json`, and updates registry timestamps. | The single scan gate the coding agent must run at onboarding and before every execution. |
+| **`semgrep_api_rules.yml`** | Local rules | Defines the Semgrep AST patterns for Python and TypeScript/JavaScript call and env-read candidates. | Keeps Semgrep deterministic and project-independent; no remote rule registry is used. |
+
+A candidate is marked `confirmed` only when at least two evidence sources agree on the same
+file/line/symbol. Semgrep-only findings are retained and marked `semgrep-only`; AST/regex
+candidates are never discarded just because one channel missed them.
+
+> **Coding agent:** run the explicit setup commands yourself before the first scan, then run
+> `--check`. Do not only tell the user about them, and do not rely on `scan_api_calls.py`'s
+> auto-install fallback. If Semgrep, dependency-cruiser, or TypeScript cannot be verified,
+> stop instead of claiming scan coverage.
+
 ## What the agent does
 
 1. **Persist the process** in its own long-term memory document before discovery, and refresh
@@ -69,9 +98,10 @@ Everything else is generated in the project under guardrail:
 
 ```text
 .api-guardrail/
+  .gitignore               generated ignore rules: tools/, scan/, temp/, daily/
   registry.json            keys, call types, risk, optional prices, scan state, policy
-  daily/YYYY-MM-DD.jsonl   actual attempts, one JSON line per call
-  scan/latest.json         four-channel scan report with cross-validation
+  daily/YYYY-MM-DD.jsonl   actual attempts, one JSON line per call (git-ignored)
+  scan/latest.json         four-channel scan report with cross-validation (git-ignored)
   tools/                   pinned Semgrep, dependency-cruiser, and TypeScript (git-ignored)
   temp/<project>-<time>/   retained instrumented copy for user review (git-ignored)
 ```

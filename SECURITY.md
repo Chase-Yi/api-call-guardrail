@@ -35,6 +35,7 @@ memory document, as required by the skill.
 | File | Contents |
 |---|---|
 | `.api-guardrail/registry.json` | API types, key names, test/production classification, risk, optional prices, and standing policy. |
+| `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, and `daily/` out of the project's Git history; `registry.json` stays reviewable. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count. No payloads or secrets. |
 | `.api-guardrail/scan/latest.json` | Four-channel scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
 | `.api-guardrail/tools/` | Pinned Semgrep, dependency-cruiser, and TypeScript installation; local and git-ignored. |

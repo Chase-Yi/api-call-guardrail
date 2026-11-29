@@ -10,6 +10,9 @@
 # generated scan reports may contain redacted source snippets; keep local
 .api-guardrail/scan/
 
+# generated per-project ignore file when a scan is run inside this skill repo
+.api-guardrail/.gitignore
+
 # keep the project record (registry.json) and policy reviewable in git
 # .api-guardrail/registry.json is intentionally not ignored
 

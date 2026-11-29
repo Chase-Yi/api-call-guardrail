@@ -694,8 +694,12 @@ function render(d){
   document.getElementById("costNote").textContent = d.cost_note || "Unknown until a price is supplied";
   document.getElementById("clock").textContent = d.day;
   const scan = d.scan || {};
-  document.getElementById("scanTime").textContent = scan.last_scan_at ? String(scan.last_scan_at).replace("T", " ").slice(0, 19) : "Never";
-  document.getElementById("scanNote").textContent = scan.stale ? (scan.stale_reason || "scan is stale") : `status ${scan.status || "missing"} · ${scan.candidate_count ?? 0} candidates`;
+  const scanStamp = String(scan.last_scan_at || "");
+  const scanTime = document.getElementById("scanTime");
+  scanTime.textContent = scanStamp ? scanStamp.slice(0, 10) : "Never";
+  scanTime.title = scanStamp;
+  const scanClock = scanStamp ? scanStamp.slice(11, 16) + " · " : "";
+  document.getElementById("scanNote").textContent = scan.stale ? (scanClock + (scan.stale_reason || "scan is stale")) : `${scanClock}status ${scan.status || "missing"} · ${scan.candidate_count ?? 0} candidates`;
   const sub = `day ${d.day} · ${d.total_calls.toLocaleString()} actual attempts`;
   document.getElementById("sub").textContent = d.registry_present ? sub : sub + " · registry.json not found";
   const banners=[];

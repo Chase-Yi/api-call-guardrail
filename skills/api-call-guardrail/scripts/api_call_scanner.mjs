@@ -183,6 +183,13 @@ function functionName(ts, node) {
 
 function scanAst(ts, file, text) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  if (source.parseDiagnostics && source.parseDiagnostics.length) {
+    const diagnostic = source.parseDiagnostics[0];
+    const start = typeof diagnostic.start === "number" ? diagnostic.start : 0;
+    const line = source.getLineAndCharacterOfPosition(start).line + 1;
+    const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, " ");
+    throw new Error(`parse diagnostics at line ${line}: ${message}`);
+  }
   const envKeys = [];
   const calls = [];
   const functionCalls = new Map();
@@ -345,6 +352,7 @@ function main() {
   const { files, notes } = iterFiles(root, args.files);
   const envKeys = [];
   const calls = [];
+  const parseFailures = [];
   for (const file of files) {
     let text;
     try {
@@ -362,7 +370,9 @@ function main() {
       envKeys.push(...ast.envKeys);
       calls.push(...ast.calls);
     } catch (error) {
-      notes.push(`${file}: AST parse failed: ${error.message}`);
+      const detail = `${file}: AST parse failed: ${error.message}`;
+      notes.push(detail);
+      parseFailures.push(detail);
     }
     const regex = scanRegex(file, text);
     envKeys.push(...regex.envKeys);
@@ -374,6 +384,7 @@ function main() {
     files_scanned: files.length,
     env_keys: envKeys.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line),
     call_candidates: mergeCandidates(calls),
+    parse_failures: parseFailures,
     notes,
     parser: "typescript",
   };

@@ -9,7 +9,9 @@ Channels:
 
 The output is a candidate inventory, not proof that a call is billable. The
 agent must still read the enclosing function and caller chain and assign
-vendor/API types in the registry.
+vendor/API types in the registry. The scan also ensures
+``.api-guardrail/.gitignore`` exists so generated tools/reports/copies/ledgers
+are not committed.
 """
 
 from __future__ import annotations
@@ -25,12 +27,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from setup_scan_tools import ensure_guardrail_ignore
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = Path(".api-guardrail") / "scan" / "latest.json"
 TOOLS_DIR = Path(".api-guardrail") / "tools"
 SECRET_LIKE_RE = re.compile(
     r"(?i)(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}|\b[A-Fa-f0-9]{32,}\b"
 )
+LONG_STRING_RE = re.compile(r"(['\"])(?:(?!\1).){24,}\1")
 
 
 def log(message: str) -> None:
@@ -53,7 +58,9 @@ def tail(result: subprocess.CompletedProcess[str], limit: int = 3000) -> str:
 
 
 def redact(text: str) -> str:
-    return SECRET_LIKE_RE.sub("<redacted>", text or "")[:800]
+    cleaned = SECRET_LIKE_RE.sub("<redacted>", text or "")
+    cleaned = LONG_STRING_RE.sub(r"\1<redacted>\1", cleaned)
+    return cleaned[:800]
 
 
 def rel(root: Path, value: str) -> str:
@@ -91,7 +98,8 @@ def changed_files(root: Path) -> Optional[List[Path]]:
         code = entry[:2]
         path_value = entry[3:]
         if code[0] in {"R", "C"} and index < len(entries):
-            path_value = entries[index]
+            # In ``git status --porcelain=v1 -z`` a rename/copy entry is
+            # "XY new-path\0old-path\0"; the first path is the one to scan.
             index += 1
         candidate = (root / path_value).resolve()
         try:
@@ -262,7 +270,9 @@ def attach_evidence(calls: List[Dict[str, Any]], semgrep: Dict[str, Any], depcru
         line = int(call.get("line") or 0)
         matched = [
             match for match in semgrep_matches
-            if match.get("file") == file and abs(int(match.get("line") or 0) - line) <= 1
+            if match.get("file") == file
+            and abs(int(match.get("line") or 0) - line) <= 1
+            and str((match.get("metadata") or {}).get("category") or "") != "env-read"
         ]
         if matched:
             found_by.append("semgrep")
@@ -290,6 +300,9 @@ def semgrep_only_candidates(calls: List[Dict[str, Any]], semgrep: Dict[str, Any]
         known.setdefault((str(call.get("file")), int(call.get("line") or 0)), []).append(candidate_key(call))
     additions: List[Dict[str, Any]] = []
     for match in semgrep.get("matches") or []:
+        metadata = match.get("metadata") or {}
+        if str(metadata.get("category") or "") == "env-read":
+            continue
         file = str(match.get("file") or "")
         line = int(match.get("line") or 0)
         if any(abs(line - int(key[1])) <= 1 for key in known.get((file, line), [])):
@@ -357,6 +370,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not root.is_dir():
         print(f"scan_api_calls: not a directory: {root}", file=sys.stderr)
         return 1
+    try:
+        ensure_guardrail_ignore(root)
+    except OSError as exc:
+        print(f"scan_api_calls: cannot write .api-guardrail/.gitignore: {exc}", file=sys.stderr)
+        return 2
     semgrep = find_semgrep(root)
     depcruise = find_depcruise(root)
     typescript = find_typescript(root)
@@ -404,7 +422,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "summary": {
                 "files_scanned": 0, "candidate_count": 0, "confirmed_count": 0,
                 "semgrep_only_count": 0, "typescript_ast": "not-run", "python_ast": "not-run",
-                "env_key_count": 0,
+                "env_key_count": 0, "parse_failures": 0,
             },
             "tools": {
                 "semgrep": {"status": "not-run", "matches": 0},
@@ -440,8 +458,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         root,
     )
     errors = [error for error in (python_error, node_error) if error]
-    py = python_result or {"call_candidates": [], "files_scanned": 0, "env_keys": []}
-    ts = node_result or {"call_candidates": [], "files_scanned": 0, "env_keys": []}
+    py = python_result or {"call_candidates": [], "files_scanned": 0, "env_keys": [], "parse_failures": []}
+    ts = node_result or {"call_candidates": [], "files_scanned": 0, "env_keys": [], "parse_failures": []}
+    parse_failures = list(py.get("parse_failures") or []) + list(ts.get("parse_failures") or [])
+    errors.extend(parse_failures)
     calls = merge_core(py, ts)
     semgrep_result = run_semgrep(root, semgrep, only)
     depcruise_result = run_depcruise(root, depcruise, only)
@@ -467,6 +487,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "typescript_ast": "ok" if node_result else "error",
             "python_ast": "ok" if python_result else "error",
             "env_key_count": len(py.get("env_keys") or []) + len(ts.get("env_keys") or []),
+            "parse_failures": len(parse_failures),
         },
         "tools": {
             "semgrep": {"status": semgrep_result.get("status"), "matches": len(semgrep_result.get("matches") or []), "version": semgrep_result.get("version")},

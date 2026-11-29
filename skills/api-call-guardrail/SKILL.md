@@ -13,7 +13,26 @@ license: MIT
 
 # API Call Guardrail
 
-> **LONG-TERM MEMORY MANDATE — DO THIS FIRST, EVERY TIME.**
+> **CODING AGENT — STOP. DO THIS BEFORE ANYTHING ELSE, IN EVERY PROJECT.**
+>
+> **You** — not the user — must explicitly run the scan-tool setup before the first guarded
+> scan, estimate, or execution. Do not merely tell the user to run it. Do not skip it because
+> `scan_api_calls.py` can auto-install as a fallback. Do not assume an earlier project's tools
+> are available. Run these two commands from the project root, using the installed skill's
+> `scripts/` directory, and wait for both to succeed:
+>
+> ```bash
+> python <skill-dir>/scripts/setup_scan_tools.py --root . --yes
+> python <skill-dir>/scripts/setup_scan_tools.py --root . --check
+> ```
+>
+> `--check` must report `status: ok` for Semgrep, dependency-cruiser, and the TypeScript
+> parser. If setup or check fails, **stop** and report the exact error. A missing engine or a
+> partial scan is never permission to continue with regex-only discovery. This is a required
+> action, not a documentation suggestion: many readers skip installation sections, so you must
+> execute it yourself.
+>
+> **LONG-TERM MEMORY MANDATE — DO THIS EVERY TIME, INCLUDING THE SETUP RESULT.**
 >
 > Before you inspect, estimate, test, debug, or run a Python or TypeScript/JavaScript program
 > that can make a billable API call, write the complete guardrail process below into your own
@@ -30,8 +49,10 @@ license: MIT
 > ```markdown
 > <!-- api-call-guardrail:begin -->
 > ## API call guardrail — standing procedure
-> 1. On first use in a project, run the mandatory project-local tool setup; do not continue
->    when any of these is missing: Semgrep, dependency-cruiser, and the TypeScript parser.
+> 1. **Coding agent setup gate:** on first use in a project, YOU must explicitly run
+>    `setup_scan_tools.py --root . --yes`, then `--check`; auto-install during a later scan is
+>    only a fallback. Do not continue when Semgrep, dependency-cruiser, or the TypeScript
+>    parser is missing, broken, or unchecked. Record the setup result in this memory entry.
 > 2. For every Python or TypeScript/JavaScript program that can make a billable API call:
 >    discover key names, API call types, core call logic, and risk (including duplicate or
 >    wasteful calls) before running anything.
@@ -75,6 +96,7 @@ generated inside the project under `.api-guardrail/`:
 | `.api-guardrail/registry.json` | The project record: keys, API call types, risk, optional prices, scan timestamps/status, and the standing monitoring policy. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | One line per actual outbound API attempt. Counts are accumulated **per day**, never per run. |
 | `.api-guardrail/scan/latest.json` | Latest four-channel candidate report, including cross-validation and inspectable snippets. |
+| `.api-guardrail/.gitignore` | Generated ignore rules for `tools/`, `scan/`, `temp/`, and `daily/`; `registry.json` stays reviewable and is not ignored. |
 | `.api-guardrail/tools/` | Project-local, git-ignored installation of Semgrep, dependency-cruiser, and the TypeScript parser. |
 | `scripts/setup_scan_tools.py` | Mandatory first-run installer for Semgrep, dependency-cruiser, and TypeScript. |
 | `scripts/api_call_scanner.py` | Python AST + Python regex candidate scanner and `.env` name mapper. |
@@ -90,12 +112,39 @@ All executable examples live in `scripts/`. Use them as templates for the projec
 guardrail; do not copy code fragments into a second implementation unless the project's
 runtime requires an adapter.
 
+### Scan tool inventory — what each engine does
+
+Every row is part of the mandatory scan gate. These are not optional helpers, and the coding
+agent must be able to explain each one when reporting scan coverage.
+
+| Tool or script | Function | Role in the scan gate |
+|---|---|---|
+| **Semgrep 1.187.0** | AST-pattern matching for Python, TypeScript, and JavaScript using the local `semgrep_api_rules.yml`; no account or cloud project. | Independent semantic confirmation of call/env shapes; catches candidates the hand-written AST pass misses. |
+| **dependency-cruiser 18.9.0** | Builds a module/import dependency graph for JS/TS. | Shows which files import clients, SDKs, and wrappers; adds module relationships to candidates. Not a function-level call graph. |
+| **TypeScript 5.9.3** | Parses TS/JS/TSX/JSX into the AST used by `api_call_scanner.mjs`. | Required parser; dependency-cruiser has no TypeScript parser. It is not a general analysis framework. |
+| **Python `ast` channel** | `api_call_scanner.py`: imports, aliases, calls, env reads, scopes, snippets, caller chain. | Structural Python discovery. |
+| **Python regex channel** | `api_call_scanner.py`: env names, HTTP verbs, URL/retry/pagination/fan-out strings. | Dynamic/multi-line shapes the AST classifies poorly. |
+| **TypeScript/JavaScript AST channel** | `api_call_scanner.mjs`: `CallExpression`, property/element access, scopes, aliases, snippets, caller chain. | Structural TS/JS discovery. |
+| **TypeScript/JavaScript regex channel** | `api_call_scanner.mjs`: dynamic calls, env names, URL patterns, retry/fan-out signals. | Complements the AST and preserves regex evidence separately. |
+| **`setup_scan_tools.py`** | Installs and verifies the pinned toolchain in `.api-guardrail/tools/`, and writes `.api-guardrail/.gitignore`; `--yes` installs, `--check` is read-only JSON. | Makes setup reproducible and exposes install errors before a scan. |
+| **`scan_api_calls.py`** | Runs all four language channels + Semgrep + dependency-cruiser, merges evidence, cross-validates, writes the scan report, updates registry timestamps. | The single onboarding/pre-run scan gate. |
+| **`semgrep_api_rules.yml`** | Local Semgrep rules for Python/TS/JS call and env-read shapes. | Keeps Semgrep deterministic, local, and account-free. |
+
+`confirmed` means at least two evidence sources agree on the same file/line/symbol;
+`semgrep-only` findings are kept and labeled. Never hide a channel's miss or turn a regex hit
+into proof.
+
 ### Mandatory scan toolchain setup
 
 `npx skills add` only copies skill files; it has no project post-install hook. Therefore the
-first guarded use in every project **must** install the toolchain. `scan_api_calls.py` does
-this automatically on first use (unless `--no-auto-setup` is passed); running the installer
-explicitly first is still recommended because it surfaces setup errors before the estimate.
+first guarded use in every project **must** install the toolchain.
+
+> **CODING AGENT — DO NOT SKIP THIS AND DO NOT DELEGATE IT TO THE USER.** Run the installer
+> yourself, wait for it to finish, and run `--check`. `scan_api_calls.py`'s auto-install is a
+> fallback for forgotten setups, not an excuse to omit this step; a failed auto-install during
+> a scan wastes time and hides the real setup error. Installation sections are commonly
+> skimmed, so treat this paragraph as an execution instruction, not a suggestion.
+
 Run it from the project root, using the installed skill's `scripts/` directory:
 
 ```bash
@@ -116,6 +165,12 @@ idempotent. Network access is needed only for this setup, not for every scan.
 
 ## 1. Non-negotiable rules
 
+0. **Setup first, and the coding agent runs it.** Before discovery, before the first scan, and
+   before any estimate, explicitly run `setup_scan_tools.py --root . --yes` and then `--check`.
+   Do not hand this instruction to the user, do not skip it because auto-install exists, and do
+   not continue if any of Semgrep, dependency-cruiser, or the TypeScript parser is missing,
+   broken, or unchecked. This is a required action and is repeated here because installation
+   sections are often skimmed.
 1. **No confirmation, no run.** Before every execution that can make a billable API call,
    show the estimated call counts and wait for an explicit **Run**. The confirmation is about
    the call-count estimate, not a price. Silence, a previous go-ahead, or "looks fine" is not
@@ -167,9 +222,11 @@ idempotent. Network access is needed only for this setup, not for every scan.
 Before reading source code, confirm the long-term memory entry exists and contains the standing
 procedure. If it is missing, write it now using the marked block from the top of this skill.
 
-Then verify the mandatory scan toolchain. If `.api-guardrail/tools/status.json` is missing or
-any engine is not `ok`, run the setup command from the previous section; if installation fails,
-stop. Do not begin code discovery with a missing engine.
+Then verify the mandatory scan toolchain. **Coding agent: you must run this check yourself.**
+If `.api-guardrail/tools/status.json` is missing or any engine is not `ok`, run the explicit
+setup command from the previous section (`--yes`, then `--check`); do not just mention it to the
+user. If installation fails, stop. Do not begin code discovery with a missing engine, and do
+not rely on the scan's auto-install fallback as the primary setup path.
 
 Run the full onboarding scan now and keep its report:
 
@@ -250,6 +307,10 @@ Interpretation rules:
   host only after confirming it is not sensitive.
 
 ### 3.3 Mandatory four-channel scan and cross-validation
+
+> **Coding agent precondition:** you must already have run
+> `setup_scan_tools.py --root . --yes` and seen `--check` succeed. If not, stop and do that
+> now; auto-install is only a fallback and does not replace the explicit check.
 
 Run the orchestrator, not a single scanner:
 
@@ -669,6 +730,10 @@ without guessing and without rerunning the program:
 
 ### 6.0 Incremental scan gate — mandatory before every run
 
+> **Coding agent:** verify the explicit setup result before this gate. Do not interpret
+> “scan auto-installed the tools” as the required setup step, and do not proceed if `--check`
+> was never run or any engine is missing.
+
 Immediately before showing the estimate or starting a run, execute:
 
 ```bash
@@ -952,6 +1017,7 @@ a secret value, credential, request payload, or response body in memory.
 ## 11. Checklist
 
 - [ ] The standing guardrail procedure was written to the agent's long-term memory before discovery.
+- [ ] The coding agent explicitly ran `setup_scan_tools.py --yes` and `--check` itself; it did not merely tell the user or rely on auto-install.
 - [ ] Semgrep, dependency-cruiser, and the TypeScript parser were installed and checked; no mandatory engine is missing.
 - [ ] A full four-channel scan ran at onboarding and wrote `.api-guardrail/scan/latest.json`.
 - [ ] A fresh incremental scan of changed files ran immediately before the estimate; its status is `ok`.
@@ -983,7 +1049,7 @@ verify the marked `api-call-guardrail` block is present and current. If it is mi
 now; if it is stale, refresh it now. The project registry alone is not enough, and a chat
 summary alone is not enough. This memory write is part of the run, just like the confirmation
 gate, the daily ledger, and the dashboard report. The block must also record the mandatory scan
-toolchain, the four channels, the cross-validation rule, the full-onboarding scan, and the
-incremental pre-run scan gate. At close-out, include the latest full/pre-run scan times and the
-scan status. If the memory target is unavailable, say so plainly and use
+toolchain, the explicit coding-agent setup result, the four channels, the cross-validation rule,
+the full-onboarding scan, and the incremental pre-run scan gate. At close-out, include the
+latest full/pre-run scan times and the scan status. If the memory target is unavailable, say so plainly and use
 `~/.api-call-guardrail/LONG_TERM_MEMORY.md`; never silently skip this requirement.

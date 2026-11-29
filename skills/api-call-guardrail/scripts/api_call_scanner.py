@@ -363,6 +363,7 @@ def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
     notes.extend(env_notes)
     env_keys: List[Dict[str, Any]] = []
     calls: List[Dict[str, Any]] = []
+    parse_failures: List[str] = []
     for path in files:
         try:
             raw = path.read_bytes()
@@ -382,6 +383,7 @@ def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
             env, found, error = scan_typescript(path, text)
         if error:
             notes.append(error)
+            parse_failures.append(error)
         env_keys.extend(env)
         calls.extend(found)
     # Merge duplicate file/line/symbol candidates and preserve every evidence source.
@@ -419,6 +421,7 @@ def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
         "env_declarations": declarations,
         "env_keys": env_keys,
         "call_candidates": calls,
+        "parse_failures": parse_failures,
         "notes": notes,
     }
 
