@@ -4,25 +4,29 @@
     "name": "Chase Chen"
   },
   "metadata": {
-    "description": "API call cost and call-count discipline for Python and TypeScript/JavaScript projects, with separate per-call and LLM token pricing and a local daily dashboard.",
-    "version": "2.4.0"
+    "description": "Coding-agent guardrail for billable API calls in Python and TypeScript/JavaScript projects, with mandatory AST/regex/Semgrep/dependency-cruiser scans, pre-run incremental scan gates, separate per-call and LLM token pricing, and a local daily dashboard.",
+    "version": "2.5.0"
   },
   "plugins": [
     {
       "name": "api-call-guardrail",
       "source": "./",
       "skills": ["./skills/api-call-guardrail"],
-      "description": "Find API keys and call types in Python and TypeScript/JavaScript projects, assess risk, ask test/production and optional prices, persist the process to long-term memory, require confirmation, and report daily actual counts from a local dashboard.",
-      "version": "2.4.0",
+      "description": "Discover API keys and call types in Python and TypeScript/JavaScript projects with cross-validated AST, regex, Semgrep, and dependency-cruiser scans; re-scan changed files before every run; assess risk and wasteful calls; persist the process to long-term memory; require call-count confirmation; and report daily actual counts from a local dashboard.",
+      "version": "2.5.0",
       "author": {
         "name": "Chase Chen"
       },
       "license": "MIT",
       "keywords": [
         "api-call",
+        "coding-agent-skill",
         "call-count",
         "budget-guardrail",
         "cost-control",
+        "ast-scan",
+        "semgrep",
+        "dependency-cruiser",
         "daily-dashboard"
       ]
     }

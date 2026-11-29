@@ -1,0 +1,81 @@
+rules:
+  - id: api-guardrail-python-http-library
+    languages: [python]
+    message: HTTP-library call candidate; verify the enclosing function and caller chain.
+    severity: INFO
+    metadata:
+      category: api-call-candidate
+      confidence: HIGH
+    pattern-either:
+      - pattern: requests.$METHOD(...)
+      - pattern: httpx.$METHOD(...)
+      - pattern: aiohttp.$METHOD(...)
+      - pattern: urllib.request.$METHOD(...)
+
+  - id: api-guardrail-python-client-method
+    languages: [python]
+    message: Client/session method call candidate; verify that it reaches a paid endpoint.
+    severity: INFO
+    metadata:
+      category: api-call-candidate
+      confidence: MEDIUM
+    patterns:
+      - pattern: $CLIENT.$METHOD(...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(get|post|put|patch|delete|head|options|request|send|query|invoke|execute|create|complete|generate|upload|download)$
+      - metavariable-regex:
+          metavariable: $CLIENT
+          regex: (?i).*(client|session|api|http|sdk|service|gateway|transport).*
+
+  - id: api-guardrail-python-env-read
+    languages: [python]
+    message: Environment-key read candidate; record the name only, never the value.
+    severity: INFO
+    metadata:
+      category: env-read
+    pattern-either:
+      - pattern: os.getenv(...)
+      - pattern: os.environ.get(...)
+      - pattern: os.environ[$KEY]
+
+  - id: api-guardrail-ts-http-library
+    languages: [typescript, javascript]
+    message: HTTP-library call candidate; verify the enclosing function and caller chain.
+    severity: INFO
+    metadata:
+      category: api-call-candidate
+      confidence: HIGH
+    pattern-either:
+      - pattern: fetch(...)
+      - pattern: axios.$METHOD(...)
+      - pattern: got.$METHOD(...)
+      - pattern: undici.$METHOD(...)
+
+  - id: api-guardrail-ts-client-method
+    languages: [typescript, javascript]
+    message: Client/session method call candidate; verify that it reaches a paid endpoint.
+    severity: INFO
+    metadata:
+      category: api-call-candidate
+      confidence: MEDIUM
+    patterns:
+      - pattern: $CLIENT.$METHOD(...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(get|post|put|patch|delete|head|options|request|send|query|mutate|execute|create|invoke|complete|generate|upload|download)$
+      - metavariable-regex:
+          metavariable: $CLIENT
+          regex: (?i).*(client|session|api|http|sdk|service|gateway|transport).*
+
+  - id: api-guardrail-ts-env-read
+    languages: [typescript, javascript]
+    message: Environment-key read candidate; record the name only, never the value.
+    severity: INFO
+    metadata:
+      category: env-read
+    pattern-either:
+      - pattern: process.env.$KEY
+      - pattern: process.env[$KEY]
+      - pattern: import.meta.env.$KEY
+      - pattern: import.meta.env[$KEY]

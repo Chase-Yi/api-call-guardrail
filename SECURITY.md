@@ -10,14 +10,18 @@ memory document, as required by the skill.
 
 ## What it never does
 
-- No external network calls. The dashboard binds to `127.0.0.1` and reads local files.
+- It does not call vendors during discovery, scanning, or reporting. The dashboard binds to
+  `127.0.0.1` and reads local files. The only network access is the one-time, user-confirmed
+  setup that installs pinned packages from PyPI and npm into `.api-guardrail/tools/`.
 - Prices come from the user or their invoice; no other source is used.
 - No secret values are printed, copied, logged, or stored. Only key names and file locations.
+  Scan snippets redact token-like strings, but they still contain source text; the scan report
+  is local and git-ignored. Do not share it without reviewing it.
 - No credentials are requested by the skill.
-- No runtime dependency, package install, remote script, or post-install action.
 - No counter injection or source edits in the original project. Counting happens only in a
   copy retained under `.api-guardrail/temp/`; the original source remains unchanged.
-- No changes to project files, settings, or the host outside `.api-guardrail/`.
+- No changes to project files, settings, or the host outside `.api-guardrail/`. The scan
+  toolchain is project-local under `.api-guardrail/tools/` and git-ignored.
 - Outside writes are limited to the agent's own long-term memory document. The instrumented
   copy stays under `.api-guardrail/temp/`, is git-ignored, and can be deleted by the user.
   Memory contains process notes, dates, project paths, API types, price-update notes, and daily
@@ -31,7 +35,9 @@ memory document, as required by the skill.
 |---|---|
 | `.api-guardrail/registry.json` | API types, key names, test/production classification, risk, optional prices, and standing policy. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count. No payloads or secrets. |
-| Agent long-term memory | The marked standing procedure plus last-enforced date, project path, API types, and daily total. Use the native memory tool; fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md`. |
+| `.api-guardrail/scan/latest.json` | Four-channel scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
+| `.api-guardrail/tools/` | Pinned Semgrep, dependency-cruiser, and TypeScript installation; local and git-ignored. |
+| Agent long-term memory | The marked standing procedure plus last-enforced date, project path, scan times, API types, and daily total. Use the native memory tool; fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md`. |
 | `.api-guardrail/temp/<project>-<time>/` | A retained instrumented copy used only for counting. The original source must remain unchanged; the temp directory is git-ignored and the user can delete it. |
 | `scripts/dashboard_template.py` | The reviewed dashboard UI; the agent may adapt its presentation if needed. |
 

@@ -5,22 +5,66 @@ executable example for this skill lives in this folder. The agent should copy or
 adapt these templates for the project under guardrail; it should not inline a
 second implementation in `SKILL.md`.
 
-## Discovery scanner
+## Mandatory scan toolchain
+
+Run once per project, from the project root, before the first guarded scan:
 
 ```bash
-python scripts/api_call_scanner.py --root .
-python scripts/api_call_scanner.py --root . --json
+python scripts/setup_scan_tools.py --root . --yes
+python scripts/setup_scan_tools.py --root . --check
 ```
 
-The scanner combines a Python `ast` pass with a TypeScript/JavaScript regex pass.
-It reports env key names, candidate HTTP/SDK calls, enclosing functions, and
-confidence. It also lists `.env` names with their read sites, or `UNREAD` when
-no source read was found. It never prints or exports secret values and never
-prints source lines.
+The installer writes only under `.api-guardrail/tools/` (git-ignored) and pins:
 
-Its output is only a candidate list. Read the enclosing function, follow its
-callers, and confirm the transport before grouping an API type or estimating
-calls. `UNREAD` does not prove a key is unused.
+- Semgrep `1.187.0` in a project-local virtual environment;
+- dependency-cruiser `18.9.0`;
+- TypeScript `5.9.3` as the required AST parser (dependency-cruiser itself has
+  no TypeScript parser).
+
+`--yes` is required because setup uses network access. `scan_api_calls.py` runs the same
+installer automatically on first use; pass `--no-auto-setup` to fail closed instead. Scans fail
+closed when an engine is missing or broken. `--check` is read-only and prints the status JSON.
+
+## Discovery scanner
+
+Full onboarding scan:
+
+```bash
+python scripts/scan_api_calls.py --root . --phase init --update-registry
+```
+
+Incremental pre-run gate (changed files, untracked files, and commits since the
+last recorded scan):
+
+```bash
+python scripts/scan_api_calls.py --root . --phase pre-run --incremental --update-registry
+```
+
+The orchestrator runs and merges four local channels:
+
+1. Python `ast` + Python regex (`api_call_scanner.py`).
+2. TypeScript/JavaScript AST via the TypeScript compiler + regex
+   (`api_call_scanner.mjs`).
+3. Semgrep AST-pattern matching (`semgrep_api_rules.yml`).
+4. dependency-cruiser module/import graph.
+
+It writes `.api-guardrail/scan/latest.json` with `found_by`, `verification`,
+redacted snippets, enclosing functions, module dependencies, and errors. A
+candidate is `confirmed` when at least two sources agree on the same file/line;
+Semgrep-only candidates are retained and marked. A missing engine or a `partial`
+status is a hard stop.
+
+Use the language scanners directly only for diagnosis:
+
+```bash
+python scripts/api_call_scanner.py --root . --json
+node scripts/api_call_scanner.mjs --root . --json
+```
+
+They report env key names, candidate HTTP/SDK calls, enclosing functions, and
+confidence. The output is only a candidate list. Read the enclosing function,
+follow its callers, and confirm the transport before grouping an API type or
+estimating calls. `UNREAD` does not prove a key is unused.
 
 ## Dashboard
 

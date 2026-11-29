@@ -3,11 +3,11 @@ name: api-call-guardrail
 description: >
   API call cost and call-count discipline for Python and TypeScript/JavaScript coding projects.
   Use this skill whenever a task will run, test, debug, or retry code that can make billable
-  outbound API calls. Find the API keys, call types, and core call logic; show the risk table;
-  ask the user to classify each key and optionally supply a unit price; save the answers in
-  the project record; write the standing process to the agent's long-term memory; require an
-  explicit confirmation before every execution; start the local daily dashboard; and report
-  actual daily call totals afterwards.
+  outbound API calls. Install and run mandatory Python AST + regex, TypeScript/JavaScript AST +
+  regex, Semgrep, and dependency-cruiser scans; cross-validate their evidence; find API keys,
+  call types, core logic, duplicate/wasteful calls, and risk; write the standing process to the
+  agent's long-term memory; require a fresh pre-run incremental scan and explicit confirmation
+  before every execution; start the local daily dashboard; and report actual daily call totals.
 license: MIT
 ---
 
@@ -30,24 +30,35 @@ license: MIT
 > ```markdown
 > <!-- api-call-guardrail:begin -->
 > ## API call guardrail — standing procedure
-> 1. For every Python or TypeScript/JavaScript program that can make a billable API call:
+> 1. On first use in a project, run the mandatory project-local tool setup; do not continue
+>    when any of these is missing: Semgrep, dependency-cruiser, and the TypeScript parser.
+> 2. For every Python or TypeScript/JavaScript program that can make a billable API call:
 >    discover key names, API call types, core call logic, and risk (including duplicate or
 >    wasteful calls) before running anything.
-> 2. Show the discovery and risk tables, then ask whether each key is test or production and
+> 3. Use all four scan channels and cross-validate them: Python AST, Python regex,
+>    TypeScript/JavaScript AST, and TypeScript/JavaScript regex, plus Semgrep AST-pattern
+>    matches and dependency-cruiser module relationships. A regex hit is not proof; a scanner
+>    miss is not proof that no call exists.
+> 4. Run a full scan at onboarding, then a fresh incremental scan of changed files immediately
+>    before every execution. Write `last_full_scan_at`, `last_pre_run_scan_at`, scan status,
+>    report path, and changed files into the registry. Revalidate risk against the current code
+>    every time; stale scan/risk evidence must be shown and fixed before the estimate.
+> 5. Show the discovery and risk tables, then ask whether each key is test or production and
 >    optionally ask for the user's per-call price and unit.
-> 3. Save the approved answers in the project's `.api-guardrail/registry.json`.
-> 4. Before every execution: re-read the current core logic and refresh risk and risk evidence
+> 6. Save the approved answers in the project's `.api-guardrail/registry.json`.
+> 7. Before every execution: re-read the current core logic and refresh risk and risk evidence
 >    if bounds or waste changed; show estimated calls by API type and any known estimated cost;
 >    wait for an explicit "Run"; price is optional and a missing price never blocks a run.
 >    If a price arrives later, merge it into the registry and refresh the dashboard; do not
 >    rerun the program just to price it.
-> 5. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
+> 8. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
 >    the original program), count every outbound attempt (retries included) once, and report
 >    daily cumulative totals by API type after the run. For token-priced LLM calls, record
 >    prompt/completion tokens and use the LLM token cost function, never a per-call price.
-> 6. Never store or print secret values; never invent a price; never present a per-run total.
-> 7. At the end of every API-call task, refresh this memory entry with the last enforced date,
->    project path, and daily totals, so the next task starts from the same discipline.
+> 9. Never store or print secret values; never invent a price; never present a per-run total.
+> 10. At the end of every API-call task, refresh this memory entry with the last enforced date,
+>     project path, scan times, and daily totals, so the next task starts from the same
+>     discipline.
 > <!-- api-call-guardrail:end -->
 > ```
 >
@@ -61,17 +72,47 @@ generated inside the project under `.api-guardrail/`:
 
 | File | Purpose |
 |---|---|
-| `.api-guardrail/registry.json` | The project record: keys, API call types, risk, optional prices, and the standing monitoring policy. |
+| `.api-guardrail/registry.json` | The project record: keys, API call types, risk, optional prices, scan timestamps/status, and the standing monitoring policy. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | One line per actual outbound API attempt. Counts are accumulated **per day**, never per run. |
-| `scripts/api_call_scanner.py` | Candidate scanner for `.env` reads, Python AST calls, and TypeScript/JavaScript regex hits. |
+| `.api-guardrail/scan/latest.json` | Latest four-channel candidate report, including cross-validation and inspectable snippets. |
+| `.api-guardrail/tools/` | Project-local, git-ignored installation of Semgrep, dependency-cruiser, and the TypeScript parser. |
+| `scripts/setup_scan_tools.py` | Mandatory first-run installer for Semgrep, dependency-cruiser, and TypeScript. |
+| `scripts/api_call_scanner.py` | Python AST + Python regex candidate scanner and `.env` name mapper. |
+| `scripts/api_call_scanner.mjs` | TypeScript/JavaScript AST + regex candidate scanner. |
+| `scripts/scan_api_calls.py` | Four-channel orchestrator: runs both scanners, Semgrep, and dependency-cruiser; cross-validates and writes the scan report. |
+| `scripts/semgrep_api_rules.yml` | Local Semgrep AST-pattern rules for Python and TypeScript/JavaScript call/env candidates. |
 | `scripts/api_price.py` | Separate per-call and LLM token price functions, including text-based token estimation. |
 | `scripts/api_call_counter.py` | Python counter template: append an attempt, optional LLM tokens, and read the daily total. |
 | `scripts/api_call_counter.mjs` | Node.js counter template with the same ledger and optional LLM token rules. |
-| `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling. |
+| `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling and scan/risk freshness indicators. |
 
 All executable examples live in `scripts/`. Use them as templates for the project under
 guardrail; do not copy code fragments into a second implementation unless the project's
 runtime requires an adapter.
+
+### Mandatory scan toolchain setup
+
+`npx skills add` only copies skill files; it has no project post-install hook. Therefore the
+first guarded use in every project **must** install the toolchain. `scan_api_calls.py` does
+this automatically on first use (unless `--no-auto-setup` is passed); running the installer
+explicitly first is still recommended because it surfaces setup errors before the estimate.
+Run it from the project root, using the installed skill's `scripts/` directory:
+
+```bash
+python <skill-dir>/scripts/setup_scan_tools.py --root . --yes
+python <skill-dir>/scripts/setup_scan_tools.py --root . --check
+```
+
+The installer writes only under `.api-guardrail/tools/` and installs:
+
+- **Semgrep 1.187.0** in a project-local virtual environment;
+- **dependency-cruiser 18.9.0** for the module/import graph;
+- **TypeScript 5.9.3** as the AST parser for `.ts`/`.tsx`/`.js`/`.jsx` files.
+
+Dependency-cruiser does not ship a TypeScript parser, so the TypeScript compiler is a required
+parser prerequisite, not an optional analysis tool. If npm, node, or a supported Python is
+missing, stop and tell the user; do not silently skip the TypeScript AST pass. The installer is
+idempotent. Network access is needed only for this setup, not for every scan.
 
 ## 1. Non-negotiable rules
 
@@ -110,14 +151,40 @@ runtime requires an adapter.
 13. **Risk must be revalidated against the current code on every run.** The registry risk is a
     cache, not proof. Re-read the core logic, recount bounds, retries and waste, and update
     `risk`, `risk_reason`, `risk_evidence`, and `risk_reviewed_at` before showing the estimate.
+14. **Scan before every run, every time.** Run a full scan at onboarding and a fresh
+    incremental scan of changed files immediately before every execution. The four channels
+    are Python AST, Python regex, TypeScript/JavaScript AST, and TypeScript/JavaScript regex;
+    Semgrep and dependency-cruiser must also run and their evidence must be cross-validated.
+    Treat the scan as a gate: if a mandatory engine is missing or failed, stop and fix setup;
+    do not claim the project is fully reviewed. Record the scan timestamps, status, changed
+    files, and report path in the registry and show scan/risk freshness before the estimate.
+15. **A scanner miss is not proof of absence, and a regex hit is not proof of a call.** Read
+    the enclosing function and caller chain for every candidate that could reach a paid
+    endpoint.
 
 ## 2. Phase 0 — Read the project record and long-term memory
 
 Before reading source code, confirm the long-term memory entry exists and contains the standing
 procedure. If it is missing, write it now using the marked block from the top of this skill.
+
+Then verify the mandatory scan toolchain. If `.api-guardrail/tools/status.json` is missing or
+any engine is not `ok`, run the setup command from the previous section; if installation fails,
+stop. Do not begin code discovery with a missing engine.
+
+Run the full onboarding scan now and keep its report:
+
+```bash
+python <skill-dir>/scripts/scan_api_calls.py --root . --phase init --update-registry --json
+```
+
+Use the report's candidates, snippets, call relationships, and cross-validation as evidence for
+discovery; it is not a substitute for reading the code. If `.api-guardrail/registry.json`
+already exists, the scan updates its `scan` block. If it does not exist, retain the report and
+write its scan metadata into the registry when you create it in Phase 3.
+
 Then read `.api-guardrail/registry.json` if it exists. The registry contains the previously
-agreed key classifications, API call types, risk notes, optional prices, and monitoring policy.
-Use it; do not ask the user to repeat answers that are already there.
+agreed key classifications, API call types, risk notes, optional prices, scan timestamps, and
+monitoring policy. Use it; do not ask the user to repeat answers that are already there.
 
 If the registry does not exist, run discovery and create it after the user answers the questions
 in Phase 2. Later tasks in this repository read and extend this record. The registry is
@@ -182,14 +249,41 @@ Interpretation rules:
 - Never print the value; if a host or base URL comes from config, show the key name and the
   host only after confirming it is not sensitive.
 
-### 3.3 Regex scan: fast candidate discovery
+### 3.3 Mandatory four-channel scan and cross-validation
 
-Run a case-insensitive regex pass over source, tests, scripts, notebooks, config, and CI
-files. Regex is a candidate generator, not proof; every candidate needs a file, line, and
-manual/AST confirmation. `scripts/api_call_scanner.py` provides a starter implementation of
-this pass and the Python AST pass; its output is a candidate list, not an inventory.
+Run the orchestrator, not a single scanner:
 
-Scan for these groups:
+```bash
+python <skill-dir>/scripts/scan_api_calls.py --root . --phase init --update-registry
+```
+
+It runs all of these channels and merges their evidence:
+
+1. **Python AST** (`api_call_scanner.py`, standard-library `ast`): aliases, calls, env reads,
+   function/class scopes, and snippet locations.
+2. **Python regex** (same scanner): env names, HTTP verbs, URLs, retry/pagination/fan-out
+   signals, and strings that the AST cannot classify.
+3. **TypeScript/JavaScript AST** (`api_call_scanner.mjs`, TypeScript compiler API):
+   `CallExpression`, `PropertyAccessExpression`, `ElementAccessExpression`, function scopes,
+   aliases, multi-line chains, and env reads.
+4. **TypeScript/JavaScript regex** (same scanner): dynamic calls, env names, URL patterns,
+   retry settings, and loop/fan-out signals.
+
+Then the orchestrator runs the two approved external engines:
+
+- **Semgrep** (AST-pattern matching, local rules in `scripts/semgrep_api_rules.yml`): confirms
+  known call/env shapes and can surface a candidate that the hand-written AST pass missed.
+- **dependency-cruiser** (module/import graph): shows which files import clients/wrappers and
+  gives module relationships; it is not a function-level call graph.
+
+A candidate is cross-validated when at least two evidence sources agree on the same
+file/line/symbol; Semgrep-only candidates are retained and marked `semgrep-only`. The report is
+written to `.api-guardrail/scan/latest.json` with `found_by`, `verification`, snippets, module
+dependencies, and any errors. A missing engine or a partial scan is a hard stop, not a reason
+to claim full coverage.
+
+Regex is a candidate generator, not proof; every candidate still needs a file, line, and
+manual/AST confirmation. Scan for these groups:
 
 | Group | Python examples | TypeScript/JavaScript examples |
 |---|---|---|
@@ -224,11 +318,13 @@ Reduce false positives:
 
 ### 3.4 Syntax-tree scan: structure, aliases, and nesting
 
-The syntax-tree pass complements regex. It resolves aliases and multi-line calls, records
-real nesting, and connects env reads to call sites when the code is statically resolvable.
+The syntax-tree pass is mandatory, not a fallback. It resolves aliases and multi-line calls,
+records real nesting, and connects env reads to call sites when the code is statically
+resolvable. The orchestrator already invokes both language scanners; use their report as input
+to this deeper structural review.
 
-`scripts/api_call_scanner.py` is the starter for this pass. **Python:** use the standard-library
-`ast` module. Parse each `.py` file and walk:
+**Python:** `scripts/api_call_scanner.py` uses the standard-library `ast` module. Parse each
+`.py` file and walk:
 
 - `Import` / `ImportFrom` to resolve aliases such as `import requests as http`.
 - `Call` and `Attribute` to find `http.post`, `client.request`, SDK methods, and wrapper calls.
@@ -239,12 +335,11 @@ real nesting, and connects env reads to call sites when the code is statically r
 - Decorators to find retry, route, task, and injection behavior.
 - Caller edges to trace a call site back to entrypoints and loops.
 
-**TypeScript/JavaScript.** Use a parser already present in the project. If `typescript` is
-installed, use its compiler API to walk `CallExpression`, `PropertyAccessExpression`,
-`NewExpression`, `ImportDeclaration`, `VariableDeclaration`, `StringLiteral`, and
-`TemplateExpression`. If a different parser (`ts-morph`, `acorn`, `espree`, Babel) is already
-present, use that; do not add a new parser just for discovery. If no parser exists, use the
-regex pass plus editor/LSP symbols and state the lower confidence.
+**TypeScript/JavaScript.** `scripts/api_call_scanner.mjs` uses the TypeScript compiler API
+installed by the setup step. It walks `CallExpression`, `PropertyAccessExpression`,
+`ElementAccessExpression`, function scopes, aliases, multi-line chains, and env reads. The
+TypeScript parser is required; do not silently replace the AST pass with regex if it is
+missing, and do not add a different parser just for discovery.
 
 Resolve these structures:
 
@@ -258,8 +353,9 @@ Resolve these structures:
 - Decorators, middleware, interceptors, and framework request helpers.
 
 The output should be a candidate inventory with `file:line`, symbol, enclosing function,
-caller chain, env key, and `found_by` (`regex`, `ast`, `manual`, or a combination). Do not
-merge a candidate away just because regex missed it.
+caller chain, env key, and `found_by` (`python-ast`, `python-regex`, `typescript-ast`,
+`typescript-regex`, `semgrep`, `dependency-cruiser`, `manual`, or a combination). Do not merge a
+candidate away just because regex missed it.
 
 ### 3.5 Follow the call graph and wrapper chain
 
@@ -499,6 +595,24 @@ existing record; do not erase previously approved entries.
       }
     }
   ],
+  "scan": {
+    "last_scan_at": "2026-11-29T10:00:00Z",
+    "last_full_scan_at": "2026-11-29T10:00:00Z",
+    "last_pre_run_scan_at": "2026-11-29T10:05:00Z",
+    "status": "ok",
+    "report": ".api-guardrail/scan/latest.json",
+    "files_scanned": 42,
+    "candidate_count": 6,
+    "confirmed_count": 4,
+    "incremental": true,
+    "changed_files": ["src/vendor.py"],
+    "engines": {
+      "python_ast_regex": "ok",
+      "typescript_ast_regex": "ok",
+      "semgrep": "ok",
+      "dependency_cruiser": "ok"
+    }
+  },
   "policy": {
     "require_explicit_confirmation": true,
     "show_pre_run_table": true,
@@ -509,6 +623,10 @@ existing record; do not erase previously approved entries.
     "price_optional": true,
     "never_block_on_missing_price": true,
     "persist_standing_process_to_long_term_memory": true,
+    "require_scan_before_every_run": true,
+    "require_full_scan_at_onboarding": true,
+    "cross_validate_scan_engines": true,
+    "fail_closed_when_scan_engine_missing": true,
     "rules": [
       "Show estimated calls and optional cost before every run; wait for explicit confirmation.",
       "The approval gate is call counts; a missing price never blocks a run.",
@@ -516,7 +634,9 @@ existing record; do not erase previously approved entries.
       "Report daily totals, never per-run totals.",
       "Write the standing process to long-term memory before discovery and refresh it after the run.",
       "Never store or print a secret value.",
-      "Never invent a price or show an unknown price as zero."
+      "Never invent a price or show an unknown price as zero.",
+      "Run a full scan at onboarding and a fresh incremental scan before every execution; cross-validate Python AST/regex, TypeScript/JavaScript AST/regex, Semgrep, and dependency-cruiser.",
+      "Do not run when a mandatory scan engine is missing or the scan is partial; fix the toolchain first."
     ]
   }
 }
@@ -546,6 +666,31 @@ without guessing and without rerunning the program:
    not put them in a secret field.
 
 ## 6. Phase 4 — Estimate before every execution
+
+### 6.0 Incremental scan gate — mandatory before every run
+
+Immediately before showing the estimate or starting a run, execute:
+
+```bash
+python <skill-dir>/scripts/scan_api_calls.py --root . --phase pre-run --incremental --update-registry
+```
+
+This scans files changed since `scan.last_scan_at` (Git working tree, untracked files, and
+commits since the last scan). If the project is not a Git repository, the orchestrator falls
+back to a full scan. Do not skip this because a previous scan passed: the pre-run scan is what
+proves the current execute path has been inspected.
+
+Check the result before continuing:
+
+- `status` must be `ok`; a `partial` scan or a missing engine is a hard stop.
+- Read the changed candidates/snippets and follow any new wrapper or caller chain.
+- If `changed_files` is empty, confirm the last scan time and that no source changed; a no-op
+  incremental scan is acceptable only when Git shows no source changes.
+- Update the registry's `scan` block through `--update-registry`: `last_scan_at`,
+  `last_pre_run_scan_at`, `status`, `report`, `changed_files`, `candidate_count`, and
+  `confirmed_count`. The dashboard must show a stale scan warning if a watched file is newer.
+- If the scan reveals a new API type, new key, or changed call bound, update discovery/risk
+  before estimating.
 
 ### 6.1 Risk revalidation gate — mandatory before every run
 
@@ -725,8 +870,12 @@ price is missing, show `Unknown` in the price/cost fields; never show `$0` and n
 fields. The dashboard always shows call counts, unit price, and estimated cost, and keeps
 price/cost as `Unknown` until a price is added; a supplied price is displayed in the user's own
 unit (`CNY`, `USD`, etc.). The dashboard rereads the registry and daily ledger on refresh, so a
-price added after the run updates the cost without rerunning the program. Give the dashboard
-URL and say that it remains available for today's later executions.
+price added after the run updates the cost without rerunning the program. It also displays the
+last scan time, scan status, and candidate count, and warns when watched source files are newer
+than the last scan or when the last scan was partial. If the dashboard shows a stale scan or
+stale risk warning, do not treat the estimate as current; rerun the incremental scan, refresh
+risk evidence, and refresh the dashboard. Give the dashboard URL and say that it remains
+available for today's later executions.
 
 ### 8.1 Close-out: refresh the long-term memory document — mandatory
 
@@ -790,6 +939,9 @@ a secret value, credential, request payload, or response body in memory.
 | A key cannot be classified | Treat it as production, show the row, ask again. |
 | Price is unknown | Show `Unknown`; count calls only; never show zero cost; never block the run for it. |
 | API type or core logic not found | Stop, name what is missing, ask the user. |
+| Scan toolchain missing or setup fails | Stop; report the exact missing engine and the installer error. Do not run, and do not replace the scan with a regex-only guess. |
+| Scan report is `partial` | Stop; inspect `.api-guardrail/scan/latest.json` errors, fix the engine/parse issue, and rerun the scan before estimating. |
+| Changed files cannot be determined | Fall back to a full scan; say so in the report. Do not claim an incremental scan occurred. |
 | Counter cannot write | Stop and report; do not claim the counts are complete. |
 | Dashboard cannot start | Say so plainly; do not claim the user saw a panel. |
 | A run fails after making calls | Report the failure and today's dashboard totals; do not silently retry. |
@@ -800,6 +952,11 @@ a secret value, credential, request payload, or response body in memory.
 ## 11. Checklist
 
 - [ ] The standing guardrail procedure was written to the agent's long-term memory before discovery.
+- [ ] Semgrep, dependency-cruiser, and the TypeScript parser were installed and checked; no mandatory engine is missing.
+- [ ] A full four-channel scan ran at onboarding and wrote `.api-guardrail/scan/latest.json`.
+- [ ] A fresh incremental scan of changed files ran immediately before the estimate; its status is `ok`.
+- [ ] Python AST/regex, TypeScript/JavaScript AST/regex, Semgrep, and dependency-cruiser evidence was cross-validated; `found_by` and `verification` are recorded.
+- [ ] `last_scan_at`, `last_full_scan_at`, `last_pre_run_scan_at`, `scan.status`, and `changed_files` are current in the registry.
 - [ ] Keys found by name; no values stored or printed.
 - [ ] Every paid API type has a core call location, risk, and key.
 - [ ] Risk was revalidated against the current code; `risk_reviewed_at` and `risk_evidence` are current.
@@ -815,8 +972,8 @@ a secret value, credential, request payload, or response body in memory.
 - [ ] LLM types are marked `llm_tokens`, record prompt/completion tokens, and use `llm_cost_from_tokens` or `llm_cost_from_text`—not `per_call_cost`.
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
-- [ ] The long-term memory block was refreshed after the run with the date, project path, and daily total.
-- [ ] No secret value, fabricated price, per-run log, or hidden bypass exists.
+- [ ] The long-term memory block was refreshed after the run with the date, project path, scan times, and daily total.
+- [ ] No secret value, fabricated price, per-run log, hidden scan bypass, or stale-risk/scan claim exists.
 
 ## 12. Final memory assertion — do not skip this
 
@@ -825,6 +982,8 @@ guardrail process in the coding agent's own long-term memory document. At the en
 verify the marked `api-call-guardrail` block is present and current. If it is missing, write it
 now; if it is stale, refresh it now. The project registry alone is not enough, and a chat
 summary alone is not enough. This memory write is part of the run, just like the confirmation
-gate, the daily ledger, and the dashboard report. If the memory target is unavailable, say so
-plainly and use `~/.api-call-guardrail/LONG_TERM_MEMORY.md`; never silently skip this
-requirement.
+gate, the daily ledger, and the dashboard report. The block must also record the mandatory scan
+toolchain, the four channels, the cross-validation rule, the full-onboarding scan, and the
+incremental pre-run scan gate. At close-out, include the latest full/pre-run scan times and the
+scan status. If the memory target is unavailable, say so plainly and use
+`~/.api-call-guardrail/LONG_TERM_MEMORY.md`; never silently skip this requirement.

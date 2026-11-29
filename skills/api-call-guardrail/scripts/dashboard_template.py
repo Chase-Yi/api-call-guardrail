@@ -216,11 +216,23 @@ def load_registry(root: Path) -> Dict[str, Any]:
     policy = raw.get("policy")
     if not isinstance(policy, dict):
         policy = {}
+    scan_raw = raw.get("scan")
+    scan = scan_raw if isinstance(scan_raw, dict) else {}
     return {
         "present": registry_path(root).is_file(),
         "keys": key_map,
         "api_calls": api_map,
         "policy": policy,
+        "scan": {
+            "last_scan_at": str(scan.get("last_scan_at") or ""),
+            "last_full_scan_at": str(scan.get("last_full_scan_at") or ""),
+            "last_pre_run_scan_at": str(scan.get("last_pre_run_scan_at") or ""),
+            "status": str(scan.get("status") or "missing"),
+            "report": str(scan.get("report") or ""),
+            "candidate_count": scan.get("candidate_count"),
+            "confirmed_count": scan.get("confirmed_count"),
+            "changed_files": scan.get("changed_files") if isinstance(scan.get("changed_files"), list) else [],
+        },
     }
 
 
@@ -299,6 +311,31 @@ def read_usage(root: Path, day: str) -> Dict[str, Dict[str, Any]]:
 def read_counts(root: Path, day: str) -> Dict[str, int]:
     """Backward-compatible helper returning calls per API type."""
     return {api_type: item["calls"] for api_type, item in read_usage(root, day).items()}
+
+
+def scan_review_status(root: Path, scan: Dict[str, Any], api_calls: Dict[str, Dict[str, Any]]) -> Tuple[bool, str]:
+    """Return (is_stale, reason) for the latest code scan."""
+    last_ts = parse_review_time(scan.get("last_scan_at"))
+    if last_ts is None:
+        return True, "scan time missing; run the pre-run scan"
+    mtimes: List[float] = []
+    for api in api_calls.values():
+        core_mtime = core_file_mtime(root, api.get("core_logic"))
+        if core_mtime is not None:
+            mtimes.append(core_mtime)
+        evidence = api.get("risk_evidence")
+        if isinstance(evidence, dict) and isinstance(evidence.get("files"), list):
+            for item in evidence["files"]:
+                mtime = core_file_mtime(root, item)
+                if mtime is not None:
+                    mtimes.append(mtime)
+    if not mtimes:
+        return True, "watched files not found; run the pre-run scan"
+    if max(mtimes) > last_ts + 0.01:
+        return True, "source changed after the last scan; run an incremental pre-run scan"
+    if str(scan.get("status") or "") not in {"ok", "missing"}:
+        return True, "last scan was partial; inspect the scan report"
+    return False, ""
 
 
 def build_state(root: Path, day: str) -> Dict[str, Any]:
@@ -386,6 +423,10 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
     cost_complete = bool(active) and all(item["cost"] is not None for item in active) and len(units) == 1
     total_cost = round(sum(item["cost"] or 0.0 for item in active), 6) if cost_complete else None
     total_unit = next(iter(units)) if cost_complete else ""
+    scan_stale, scan_stale_reason = scan_review_status(root, registry["scan"], api_calls)
+    scan_state = dict(registry["scan"])
+    scan_state["stale"] = scan_stale
+    scan_state["stale_reason"] = scan_stale_reason
     return {
         "day": day,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -399,6 +440,7 @@ def build_state(root: Path, day: str) -> Dict[str, Any]:
         "total_unit": total_unit,
         "has_price": has_price,
         "policy": registry["policy"],
+        "scan": scan_state,
     }
 
 
@@ -599,6 +641,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="card"><div class="k" id="callsLabel">calls · selected day</div><div class="v" id="calls">—</div><div class="m" id="callsNote">actual attempts in the daily ledger</div></div>
   <div class="card" id="costCard"><div class="k" id="costLabel">estimated cost · selected day</div><div class="v" id="cost">—</div><div class="m" id="costNote">Unknown until a price is supplied</div></div>
   <div class="card"><div class="k">API types in view</div><div class="v" id="types">—</div><div class="m">registered types plus any ledger type</div></div>
+  <div class="card"><div class="k">last code scan</div><div class="v" id="scanTime">—</div><div class="m" id="scanNote">scan status unavailable</div></div>
   <div class="card"><div class="k">dashboard</div><div class="v" id="clock">—</div><div class="m">127.0.0.1 only · no external requests</div></div>
 </div>
 <div class="panel">
@@ -650,11 +693,15 @@ function render(d){
   document.getElementById("cost").textContent = d.total_cost===null ? "Unknown" : money(d.total_cost,d.total_unit);
   document.getElementById("costNote").textContent = d.cost_note || "Unknown until a price is supplied";
   document.getElementById("clock").textContent = d.day;
+  const scan = d.scan || {};
+  document.getElementById("scanTime").textContent = scan.last_scan_at ? String(scan.last_scan_at).replace("T", " ").slice(0, 19) : "Never";
+  document.getElementById("scanNote").textContent = scan.stale ? (scan.stale_reason || "scan is stale") : `status ${scan.status || "missing"} · ${scan.candidate_count ?? 0} candidates`;
   const sub = `day ${d.day} · ${d.total_calls.toLocaleString()} actual attempts`;
   document.getElementById("sub").textContent = d.registry_present ? sub : sub + " · registry.json not found";
   const banners=[];
   if(!d.registry_present) banners.push("The project record is missing. Run the guardrail onboarding before using counts.");
   if(!d.ledger_present) banners.push("No ledger for this day yet. Instrumented calls will create it.");
+  if(scan.stale) banners.push(`Code scan is stale: ${scan.stale_reason || "run the pre-run scan"}.`);
   const stale = d.rows.filter((r) => r.risk_stale).map((r) => r.type);
   if(stale.length) banners.push(`Risk review is stale for: ${stale.join(", ")}. Re-read the current code and update registry before running.`);
   document.getElementById("banner").innerHTML = banners.length ? `<div class="banner">${banners.map(esc).join("<br>")}</div>` : "";
@@ -702,7 +749,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.4.0"
+    server_version = "api-call-guardrail/2.5.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

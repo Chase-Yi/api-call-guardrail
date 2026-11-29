@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Candidate scanner for Python and TypeScript/JavaScript API calls.
+"""Python AST + regex candidate scanner for Python projects.
 
-This is a starting point, not a complete inventory. It combines:
+This is one mandatory channel, not a complete inventory. It combines:
 
-* a Python ``ast`` pass for aliases, calls, and env reads;
-* a regex pass for TypeScript/JavaScript env reads and HTTP-like calls;
+* a Python ``ast`` pass for aliases, calls, env reads, and scopes;
+* a Python regex pass for env names and HTTP-like calls that the AST
+  cannot classify;
+* TypeScript/JavaScript regex compatibility output for callers that still
+  invoke this script without the Node AST scanner;
 * a small set of exclusions for generated/vendor directories.
 
 Every hit is a candidate. Read the enclosing function, follow its callers, and
@@ -46,6 +49,14 @@ CLIENT_HINTS = {"client", "session", "api", "http", "sdk", "service", "gateway",
 ENV_CALL_NAMES = {"os.getenv", "os.environ.get", "dotenv.get"}
 ENV_SUBSCRIPT_ROOT = "os.environ"
 ENV_DECL_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+PY_ENV_RE = re.compile(
+    r"os\.(?:getenv|environ\.get|environ\[)\s*\(?['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]"
+)
+PY_HTTP_RE = re.compile(
+    r"\b(?:requests|httpx|aiohttp|urllib|http|session|client|api|sdk)"
+    r"\.(?:get|post|put|patch|delete|head|options|request|send|query|invoke)\s*\(",
+    re.I,
+)
 TS_ENV_RE = re.compile(
     r"(?:process\.env|import\.meta\.env|Bun\.env|Deno\.env\.get)"
     r"(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\s*['\"]([^'\"]+)['\"]\s*\])"
@@ -57,6 +68,15 @@ TS_HTTP_RE = re.compile(
 )
 TS_CLIENT_LINE_RE = re.compile(r"\b(?:client|session|api|http|sdk|service|gateway|transport)\b", re.I)
 TS_FUNCTION_RE = re.compile(r"\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(")
+SECRET_LIKE_RE = re.compile(
+    r"(?i)(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}|\b[A-Fa-f0-9]{32,}\b"
+)
+
+
+def redact_snippet(text: str, limit: int = 600) -> str:
+    text = SECRET_LIKE_RE.sub("<redacted>", text or "")
+    text = re.sub(r"(['\"])(?:(?!\1).){16,}\1", r"\1<redacted>\1", text)
+    return text[:limit]
 
 
 def dotted_name(node: ast.AST) -> Optional[str]:
@@ -109,11 +129,13 @@ def looks_like_http_call(name: str) -> Tuple[bool, str]:
 
 
 class PythonVisitor(ast.NodeVisitor):
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, text: str = "") -> None:
         self.path = path
+        self.text = text
         self.scope: List[str] = []
         self.env_keys: List[Dict[str, Any]] = []
         self.calls: List[Dict[str, Any]] = []
+        self.function_calls: Dict[str, set[str]] = defaultdict(set)
 
     def _scope_name(self) -> str:
         return ".".join(self.scope) if self.scope else "<module>"
@@ -140,6 +162,7 @@ class PythonVisitor(ast.NodeVisitor):
             "has_string_arg": first_string_arg(node),
             "confidence": confidence,
             "found_by": "python-ast",
+            "snippet": redact_snippet(ast.get_source_segment(self.text, node) or ""),
         })
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -165,6 +188,9 @@ class PythonVisitor(ast.NodeVisitor):
                 self._add_env(arg.value, node.lineno)
         if name:
             self._add_call(name, node.lineno, node)
+            scope_name = self._scope_name()
+            if scope_name != "<module>":
+                self.function_calls[scope_name].add(name.split(".")[0])
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
@@ -179,9 +205,49 @@ def scan_python(path: Path, text: str) -> Tuple[List[Dict[str, Any]], List[Dict[
         tree = ast.parse(text, filename=str(path))
     except SyntaxError as exc:
         return [], [], f"{path}: syntax error at line {exc.lineno}"
-    visitor = PythonVisitor(path)
+    visitor = PythonVisitor(path, text)
     visitor.visit(tree)
+    reverse: Dict[str, set[str]] = defaultdict(set)
+    for caller, callees in visitor.function_calls.items():
+        for callee in callees:
+            reverse[callee].add(caller)
+    for call in visitor.calls:
+        chain: List[str] = []
+        frontier = list(reverse.get(call.get("enclosing") or "", set()))
+        while frontier and len(chain) < 8:
+            caller = frontier.pop(0)
+            if caller in chain:
+                continue
+            chain.append(caller)
+            frontier.extend(reverse.get(caller, set()) - set(chain))
+        call["caller_chain"] = chain
     return visitor.env_keys, visitor.calls, None
+
+
+def scan_python_regex(path: Path, text: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    env_keys: List[Dict[str, Any]] = []
+    calls: List[Dict[str, Any]] = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        for match in PY_ENV_RE.finditer(line):
+            env_keys.append({
+                "name": match.group(1),
+                "file": str(path),
+                "line": line_no,
+                "enclosing": "<module>",
+                "found_by": "python-regex",
+            })
+        for match in PY_HTTP_RE.finditer(line):
+            calls.append({
+                "symbol": match.group(0).rstrip("(").strip(),
+                "file": str(path),
+                "line": line_no,
+                "enclosing": "<module>",
+                "has_string_arg": bool(re.search(r"['\"`]", line)),
+                "confidence": "medium",
+                "found_by": "python-regex",
+                "snippet": redact_snippet(line.strip()),
+            })
+    return env_keys, calls
 
 
 def scan_typescript(path: Path, text: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[str]]:
@@ -221,9 +287,21 @@ def scan_typescript(path: Path, text: str) -> Tuple[List[Dict[str, Any]], List[D
     return env_keys, calls, None
 
 
-def iter_files(root: Path) -> Tuple[List[Path], List[str]]:
+def iter_files(root: Path, only: Optional[Sequence[Path]] = None) -> Tuple[List[Path], List[str]]:
     files: List[Path] = []
     notes: List[str] = []
+    if only is not None:
+        for path in only:
+            if path.suffix.lower() not in TEXT_SUFFIXES:
+                continue
+            try:
+                if path.stat().st_size > MAX_FILE_BYTES:
+                    notes.append(f"skipped large file: {path}")
+                    continue
+            except OSError:
+                continue
+            files.append(path)
+        return files, notes
     for current, dirnames, filenames in os.walk(root):
         dirnames[:] = [name for name in dirnames if name not in EXCLUDED_DIRS]
         for filename in filenames:
@@ -279,9 +357,9 @@ def scan_env_declarations(paths: Sequence[Path]) -> List[Dict[str, Any]]:
     return declarations
 
 
-def scan(root: Path) -> Dict[str, Any]:
-    files, notes = iter_files(root)
-    env_files, env_notes = iter_env_files(root)
+def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
+    files, notes = iter_files(root, only)
+    env_files, env_notes = (iter_env_files(root) if only is None else ([], []))
     notes.extend(env_notes)
     env_keys: List[Dict[str, Any]] = []
     calls: List[Dict[str, Any]] = []
@@ -297,14 +375,32 @@ def scan(root: Path) -> Dict[str, Any]:
         text = raw.decode("utf-8-sig", errors="replace")
         if path.suffix.lower() == ".py":
             env, found, error = scan_python(path, text)
+            regex_env, regex_calls = scan_python_regex(path, text)
+            env = env + regex_env
+            found = found + regex_calls
         else:
             env, found, error = scan_typescript(path, text)
         if error:
             notes.append(error)
         env_keys.extend(env)
         calls.extend(found)
+    # Merge duplicate file/line/symbol candidates and preserve every evidence source.
+    merged_calls: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
+    for item in calls:
+        key = (item.get("file", ""), int(item.get("line", 0)), item.get("symbol", ""))
+        existing = merged_calls.get(key)
+        if existing is None:
+            merged_calls[key] = dict(item)
+        else:
+            sources = existing.get("found_by", "")
+            if not isinstance(sources, list):
+                sources = [sources] if sources else []
+            new_source = item.get("found_by", "")
+            if isinstance(new_source, str) and new_source not in sources:
+                sources.append(new_source)
+            existing["found_by"] = sources
     env_keys.sort(key=lambda item: (item["file"], item["line"], item["name"]))
-    calls.sort(key=lambda item: (item["file"], item["line"], item["symbol"]))
+    calls = sorted(merged_calls.values(), key=lambda item: (item["file"], item["line"], item["symbol"]))
     reads_by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for item in env_keys:
         reads_by_name[item["name"]].append({
@@ -360,13 +456,26 @@ def print_text(result: Dict[str, Any]) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Scan Python and TypeScript/JavaScript API-call candidates")
     parser.add_argument("--root", default=".", help="project root (default: current directory)")
+    parser.add_argument("--files", nargs="*", default=None, help="scan only these project-relative files")
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
     if not root.is_dir():
         print(f"api_call_scanner: not a directory: {root}", file=sys.stderr)
         return 1
-    result = scan(root)
+    only = None
+    if args.files:
+        only = []
+        for value in args.files:
+            candidate = (root / value).resolve() if not Path(value).is_absolute() else Path(value).resolve()
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                print(f"api_call_scanner: file is outside root: {candidate}", file=sys.stderr)
+                return 1
+            if candidate.is_file():
+                only.append(candidate)
+    result = scan(root, only)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
