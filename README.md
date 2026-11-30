@@ -13,9 +13,11 @@ visible before they cost money. It installs a project-local scan toolchain, cros
 candidates with Python AST + regex, TypeScript/JavaScript AST + regex, and Semgrep, records
 dependency-cruiser module relationships as context, re-runs an incremental scan before every
 execution, estimates calls from the actual invocation parameters, enforces a fixed 100-call
-hard stop in every instrumented run, and requires an explicit call-count confirmation. It then
-counts every outbound attempt in a daily ledger and reports daily totals from a local
-dashboard. Other languages are out of scope for now.
+hard stop in every instrumented run, and requires an explicit call-count confirmation. The
+standing procedure is written only into the current project's agent memory document
+(`AGENTS.md` or the host agent's existing project instruction file), never into user-global
+memory. The skill then counts every outbound attempt in a daily ledger and reports daily totals
+from a local dashboard. Other languages are out of scope for now.
 
 The skill is **one instruction file plus runnable code in `scripts/`**. Its only install step is
 the mandatory, project-local scan toolchain setup under `.api-guardrail/tools/`; discovery and
@@ -72,8 +74,11 @@ candidates are never discarded just because one channel missed them.
 
 ## What the agent does
 
-1. **Persist the process** in its own long-term memory document before discovery, and refresh
-   that entry after the run. The project registry is separate from long-term memory.
+1. **Persist the process** only in the current project's agent memory document before
+   discovery, and refresh that entry after the run. The target is an existing `AGENTS.md`,
+   then the host agent's existing project instruction file, otherwise a newly created
+   `AGENTS.md`. The project registry is separate from project memory; user-global memory is
+   never written.
 2. **Install and run the mandatory scan toolchain**: Semgrep, dependency-cruiser, and the
    TypeScript parser in `.api-guardrail/tools/`. A missing engine or partial scan is a hard
    stop, never a reason to claim full coverage.
@@ -205,8 +210,10 @@ registry fields should remain.
 - Confirmation is based on estimated call counts; a missing price never blocks a run.
 - Price and cost are always visible; a missing price is shown as `Unknown`, never omitted or
   treated as zero.
-- The standing procedure is written to the agent's long-term memory before discovery and
-  refreshed after the run, including the scan gate and scan times.
+- The standing procedure is written to the **current project's** agent memory document
+  (`AGENTS.md`, or the host agent's existing project instruction file) before discovery and
+  refreshed after the run, including the scan gate and scan times. User-global memory is never
+  written.
 - A full four-channel scan runs at onboarding; a fresh incremental scan runs before every
   execution. Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence is
   cross-validated; dependency-cruiser module relationships are recorded separately; missing
@@ -219,8 +226,9 @@ registry fields should remain.
 - Actual reporting is daily, never per-run.
 - The original source is never instrumented: a copy is created under `.api-guardrail/temp/`,
   run, and retained for inspection. It is ignored by git and can be deleted by the user.
-- Project writes stay inside `.api-guardrail/`; the only outside write is the agent's memory
-  document.
+- Project writes stay inside `.api-guardrail/`; the only outside write is the single
+  project-scoped agent memory document described above. No user-global memory, no global agent
+  configuration, and no fallback to `~/.api-call-guardrail/`.
 - No external price lookup, no remote scripts, no telemetry.
 
 See [SECURITY.md](SECURITY.md) for the side-effect boundary.

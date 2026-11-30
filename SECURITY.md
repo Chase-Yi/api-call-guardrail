@@ -5,8 +5,8 @@
 The skill is instructions for a coding agent plus local code templates in `scripts/`, currently
 for Python and TypeScript/JavaScript projects. It reads the project's source and configuration
 to identify API key **names**, call types, and core call locations. Project data is written only
-inside `.api-guardrail/`. The agent also writes the standing procedure to its own long-term
-memory document, as required by the skill.
+inside `.api-guardrail/`. The agent also writes the standing procedure to the **current
+project's** agent memory document, as required by the skill; it never writes user-global memory.
 
 ## What it never does
 
@@ -29,12 +29,15 @@ memory document, as required by the skill.
 - The hard cap is enforced in the instrumented process. HTTP ledger accounting alone does not
   enforce it, so a program using the HTTP fallback must still run a local guard or must not
   start.
-- No changes to project files, settings, or the host outside `.api-guardrail/`. The scan
-  toolchain is project-local under `.api-guardrail/tools/` and git-ignored.
-- Outside writes are limited to the agent's own long-term memory document. The instrumented
-  copy stays under `.api-guardrail/temp/`, is git-ignored, and can be deleted by the user.
-  Memory contains process notes, dates, project paths, API types, price-update notes, and daily
-  totals, never secrets or payloads.
+- No changes to project files, settings, or the host outside `.api-guardrail/` except the one
+  project-scoped memory document described next. The scan toolchain is project-local under
+  `.api-guardrail/tools/` and git-ignored.
+- Outside writes are limited to one project-scoped agent memory document: existing `AGENTS.md`,
+  the host agent's existing project instruction file, or a newly created `AGENTS.md`. The skill
+  never writes `/memories/`, `~/.copilot/`, `~/.claude/`, `~/.api-call-guardrail/`, or any other
+  user-global memory. The instrumented copy stays under `.api-guardrail/temp/`, is git-ignored,
+  and can be deleted by the user. Project memory contains process notes, dates, project paths,
+  API types, price-update notes, and daily totals, never secrets or payloads.
 - No hidden state: the project record and daily ledger are plain JSON/JSONL.
 - No deletion or editing of daily counts by the agent to make a result look better.
 
@@ -72,14 +75,14 @@ under `.api-guardrail/temp/selfcheck/`, never the real daily ledger.
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count. A guarded execution writes at most 100 attempt rows. No payloads or secrets. |
 | `.api-guardrail/temp/selfcheck/daily/YYYY-MM-DD.jsonl` | Isolated mock/self-test ledger; ignored and never part of billable totals. |
 | `.api-guardrail/scan/latest.json` | Four-channel scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
+| Project agent memory | The marked standing procedure plus last-enforced date, project path, scan times, API types, and daily total. Target: existing `AGENTS.md`, the host agent's existing project instruction file, or a newly created `AGENTS.md`. This is project-scoped; there is no user-global fallback. |
 | `.api-guardrail/tools/` | Pinned Semgrep, dependency-cruiser, and TypeScript installation; local and git-ignored. |
-| Agent long-term memory | The marked standing procedure plus last-enforced date, project path, scan times, API types, and daily total. Use the native memory tool; fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md`. |
 | `.api-guardrail/temp/<project>-<time>/` | A retained instrumented copy used only for counting. The original source must remain unchanged; the temp directory is git-ignored and the user can delete it. |
 | `scripts/dashboard_template.py` | The reviewed dashboard UI; the agent may adapt its presentation if needed. |
 
 Deleting the project's `.api-guardrail/` folder removes the skill's project-level record and
-daily counts. It does not remove the agent's memory entry; the user can edit that block at any
-time.
+daily counts. It does not remove the project agent memory block (`AGENTS.md` or the host
+agent's project instruction file); the user can edit that block at any time.
 
 ## Audit-friendly boundaries
 

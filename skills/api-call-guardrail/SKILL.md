@@ -6,8 +6,9 @@ description: >
   outbound API calls. Install and run mandatory Python AST + regex, TypeScript/JavaScript AST +
   regex, Semgrep, and dependency-cruiser scans; cross-validate call evidence and record
   dependency-cruiser module relationships separately; find API keys, call types, core logic,
-  duplicate/wasteful calls, and risk; write the standing process to the
-  agent's long-term memory; estimate calls from the actual invocation parameters and hard-stop
+  duplicate/wasteful calls, and risk; write the standing process only to the current project's
+  agent memory document (never user-global memory); estimate calls from the actual invocation
+  parameters and hard-stop
   every instrumented execution at 100 API attempts (exit code 101); require a fresh pre-run
   incremental scan and explicit confirmation before every execution; start the local daily
   dashboard; and report actual daily call totals.
@@ -35,17 +36,29 @@ license: MIT
 > action, not a documentation suggestion: many readers skip installation sections, so you must
 > execute it yourself.
 >
-> **LONG-TERM MEMORY MANDATE — DO THIS EVERY TIME, INCLUDING THE SETUP RESULT.**
+> **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
 > Before you inspect, estimate, test, debug, or run a Python or TypeScript/JavaScript program
-> that can make a billable API call, write the complete guardrail process below into your own
-> **long-term memory document**.
+> that can make a billable API call, write the complete guardrail process below into the
+> **agent memory document of the current project only**.
 > This is not optional and it is not a one-time setup. Each API-call task must start by
-> confirming that the process is already in long-term memory and by re-asserting it for the
-> current project. If the memory entry is absent, create it before doing anything else. If the
-> runtime has a native memory tool, use it. For GitHub Copilot, use
-> `/memories/api-call-guardrail.md`. If there is no memory tool, maintain
-> `~/.api-call-guardrail/LONG_TERM_MEMORY.md`.
+> confirming that the process is already present in the project's agent memory and by
+> re-asserting it for the current project. If the memory entry is absent, create it before
+> doing anything else.
+>
+> Select exactly one project memory target, in this order:
+>
+> 1. If `AGENTS.md` exists at the project root, update only the marked block there.
+> 2. Otherwise, if the host agent's project instruction file already exists, update only the
+>    marked block there: `.github/copilot-instructions.md` for GitHub Copilot, `CLAUDE.md` for
+>    Claude Code, or the equivalent project instruction file for the host agent.
+> 3. Otherwise, create `AGENTS.md` at the project root and add the marked block.
+>
+> Never write `/memories/api-call-guardrail.md`, `~/.api-call-guardrail/LONG_TERM_MEMORY.md`,
+> `~/.copilot/`, `~/.claude/`, or any other user-level/global memory location. The only
+> permitted write outside `.api-guardrail/` is this one project memory document. If the
+> project memory target cannot be written, stop and report the exact path; never fall back to
+> global memory.
 >
 > The memory entry must preserve this standing procedure, in an idempotent block:
 >
@@ -59,10 +72,10 @@ license: MIT
 > 2. For every Python or TypeScript/JavaScript program that can make a billable API call:
 >    discover key names, API call types, core call logic, and risk (including duplicate or
 >    wasteful calls) before running anything.
-> 3. Use all four scan channels and cross-validate them: Python AST, Python regex,
->    TypeScript/JavaScript AST, and TypeScript/JavaScript regex, plus Semgrep AST-pattern
->    matches and dependency-cruiser module relationships. A regex hit is not proof; a scanner
->    miss is not proof that no call exists.
+> 3. Use all four scan channels: Python AST, Python regex, TypeScript/JavaScript AST, and
+>    TypeScript/JavaScript regex; cross-validate call evidence with Semgrep AST patterns and
+>    record dependency-cruiser module relationships separately. A regex hit is not proof; a
+>    scanner miss is not proof that no call exists.
 > 4. Run a full scan at onboarding, then a fresh incremental scan of changed files immediately
 >    before every execution. Write `last_full_scan_at`, `last_pre_run_scan_at`, scan status,
 >    report path, and changed files into the registry. Revalidate risk against the current code
@@ -96,10 +109,11 @@ license: MIT
 > <!-- api-call-guardrail:end -->
 > ```
 >
-> Do not replace the whole memory document. Insert or update only the marked block, preserving
-> all other memory notes. Never put a secret value, credential, request payload, or API
-> response in the memory document. This memory write is required for every API-call run, in
-> addition to the project record; it does not replace `.api-guardrail/registry.json`.
+> Do not replace the whole project memory document. Insert or update only the marked block,
+> preserving all other project instructions. Never put a secret value, credential, request
+> payload, or API response in the memory document. This project-scoped memory write is
+> required for every API-call run, in addition to the project record; it does not replace
+> `.api-guardrail/registry.json`. There is no user-global fallback.
 
 This skill contains one instruction file plus supporting code in `scripts/`. The rest is
 generated inside the project under `.api-guardrail/`:
@@ -234,15 +248,16 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
    or cause a refusal to run. Never show `$0` or "free" for an unknown price.
 8. **Treat an unclassified key as production.** A production key in a dev/test/retry path is
    a HIGH or CRITICAL risk.
-9. **Project writes stay inside `.api-guardrail/`.** Do not change project files, settings, or
-   the host environment outside that folder. The only permitted outside write is the agent's
-   own long-term memory document described at the top of this skill. The project record and
-   the long-term memory entry are separate: the record carries project facts, while memory
-   carries the standing process.
-10. **Memory before execution.** Every API-call task must write or refresh the standing
-    procedure in the agent's long-term memory before discovery and again after the final daily
+9. **Project writes stay inside `.api-guardrail/` except one project memory document.** Do not
+   change project files, settings, or the host environment outside that folder. The only
+   permitted outside write is the single project memory target described at the top of this
+   skill: `AGENTS.md` or the host agent's existing project instruction file. Never write
+   user-level/global memory. The project record and the project memory entry are separate: the
+   record carries project facts, while memory carries the standing process.
+10. **Project memory before execution.** Every API-call task must write or refresh the standing
+    procedure in the project's agent memory before discovery and again after the final daily
     report. A task is not complete until that close-out write is done or the user has been told
-    plainly that memory is unavailable.
+    plainly that the project memory target is unavailable. Do not use a global-memory fallback.
 11. **Prices come only from the user or their invoice.** No other source is used.
 12. **Never delete or edit the daily ledger to make a result look better.** Only the user may
     reset it.
@@ -265,10 +280,14 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     the enclosing function and caller chain for every candidate that could reach a paid
     endpoint.
 
-## 2. Phase 0 — Read the project record and long-term memory
+## 2. Phase 0 — Read the project record and project agent memory
 
-Before reading source code, confirm the long-term memory entry exists and contains the standing
-procedure. If it is missing, write it now using the marked block from the top of this skill.
+Before reading source code, confirm the **project-scoped** agent memory entry exists and
+contains the standing procedure. Use the target-selection order from the top of this skill:
+existing `AGENTS.md`, then the host agent's existing project instruction file, otherwise create
+`AGENTS.md`. If it is missing, write it now using the marked block from the top of this skill.
+Do not read from or write to `/memories/`, `~/.copilot/`, `~/.claude/`, or any other
+user-level/global memory location.
 
 Then verify the mandatory scan toolchain. **Coding agent: you must run this check yourself.**
 If `.api-guardrail/tools/status.json` is missing or any engine is not `ok`, run the explicit
@@ -294,7 +313,7 @@ monitoring policy. Use it; do not ask the user to repeat answers that are alread
 If the registry does not exist, run discovery and create it after the user answers the questions
 in Phase 2. Later tasks in this repository read and extend this record. The registry is
 project-scoped; do not put the standing procedure only in the registry and do not skip the
-long-term memory write.
+project agent memory write.
 
 ## 3. Phase 1 — Discover API keys, call types, and core call logic
 
@@ -751,7 +770,13 @@ existing record; do not erase previously approved entries.
     "never_fabricate_prices": true,
     "price_optional": true,
     "never_block_on_missing_price": true,
-    "persist_standing_process_to_long_term_memory": true,
+    "persist_standing_process_to_project_memory": true,
+    "memory_scope": "project",
+    "memory_target_precedence": [
+      "existing AGENTS.md",
+      "existing host project instruction file",
+      "create AGENTS.md"
+    ],
     "require_scan_before_every_run": true,
     "require_full_scan_at_onboarding": true,
     "cross_validate_scan_engines": true,
@@ -763,7 +788,7 @@ existing record; do not erase previously approved entries.
       "The approval gate is call counts; a missing price never blocks a run.",
       "Count every outbound API attempt once in the daily ledger.",
       "Report daily totals, never per-run totals.",
-      "Write the standing process to long-term memory before discovery and refresh it after the run.",
+      "Write the standing process only to the current project's agent memory document before discovery and refresh it after the run; never use user-global memory.",
       "Never store or print a secret value.",
       "Never invent a price or show an unknown price as zero.",
       "Run a full scan at onboarding and a fresh incremental scan before every execution; cross-validate Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence; record dependency-cruiser module relationships separately.",
@@ -774,7 +799,8 @@ existing record; do not erase previously approved entries.
 ```
 
 This file is the project's registry for later tasks. Keep it in the project; it does not replace
-the agent's long-term memory document. Never put a secret value in it.
+the project's agent memory document (`AGENTS.md` or the host agent's project instruction file).
+Never put a secret value in it.
 
 If a policy already exists, do not silently weaken it. If the user explicitly changes a rule,
 record the change and continue.
@@ -792,8 +818,8 @@ without guessing and without rerunning the program:
    recalculates unit price, per-type cost, and total cost from the actual counts.
 4. Report the daily call total and the now-known cost. Types still missing a price remain
    `Unknown`; never invent a total for them.
-5. Write the price into the project registry, the durable project memory, and record the
-   price-supplied date in the long-term memory close-out note. Prices are not credentials; do
+5. Write the price into the project registry, the project agent memory, and record the
+   price-supplied date in the project memory close-out note. Prices are not credentials; do
    not put them in a secret field.
 
 ## 6. Phase 4 — Estimate before every execution
@@ -1097,17 +1123,19 @@ refused, and the unchanged fixed ceiling. Do not retry the remaining calls in a 
 without a new estimate and explicit confirmation; splitting across executions is the only way
 to continue, and each execution is capped independently.
 
-### 8.1 Close-out: refresh the long-term memory document — mandatory
+### 8.1 Close-out: refresh the project agent memory document — mandatory
 
 This is part of every run that touched an API, not an optional follow-up. Before you end the
-task, update the marked `api-call-guardrail` block in your own long-term memory document with
-the last enforced date, the project path, the parameter-derived call estimate, the fixed
-100-call ceiling, the exit code if the hard stop fired, the API types involved, and the daily
-total you just reported. Keep the standing procedure in the block; do not replace unrelated
-memory. If the write fails, tell the user exactly which memory target failed and do not claim
-the run is complete. For GitHub Copilot, the target is `/memories/api-call-guardrail.md`. If
-no native memory exists, update the fallback `~/.api-call-guardrail/LONG_TERM_MEMORY.md` block.
-Never put a secret value, credential, request payload, or response body in memory.
+task, update the marked `api-call-guardrail` block in the **current project's agent memory
+document** with the last enforced date, the project path, the parameter-derived call estimate,
+the fixed 100-call ceiling, the exit code if the hard stop fired, the API types involved, and
+the daily total you just reported. Use the target-selection order from the top of this skill:
+existing `AGENTS.md`, then the host agent's existing project instruction file, otherwise
+create `AGENTS.md`. Keep the standing procedure in the block; do not replace unrelated project
+instructions. If the write fails, tell the user exactly which project memory path failed and do
+not claim the run is complete. Never fall back to `/memories/`, `~/.copilot/`, `~/.claude/`, or
+any other user-level/global memory. Never put a secret value, credential, request payload, or
+response body in project memory.
 
 ## 9. Python and TypeScript/JavaScript discovery notes
 
@@ -1169,13 +1197,13 @@ Never put a secret value, credential, request payload, or response body in memor
 | Counter cannot write | Stop and report; do not claim the counts are complete. |
 | Dashboard cannot start | Say so plainly; do not claim the user saw a panel. |
 | A run fails after making calls | Report the failure and today's dashboard totals; do not silently retry. |
-| Long-term memory cannot be written | Report the failed target, use the fallback document if possible, and do not claim completion. |
+| Project agent memory cannot be written | Report the exact project path that failed; do not use global memory and do not claim completion. |
 | A new API type appears | Add it to the registry and ask the key/price questions before the next run. |
 | User asks to lower the guardrail | Explain the consequence; only the user can change policy. |
 
 ## 11. Checklist
 
-- [ ] The standing guardrail procedure was written to the agent's long-term memory before discovery.
+- [ ] The standing guardrail procedure was written to the current project's agent memory document (`AGENTS.md` or the existing host project instruction file) before discovery; no user-global memory was written.
 - [ ] The coding agent explicitly ran `setup_scan_tools.py --yes` and `--check` itself; it did not merely tell the user or rely on auto-install.
 - [ ] Semgrep, dependency-cruiser, and the TypeScript parser were installed and checked; no mandatory engine is missing.
 - [ ] A full four-channel scan ran at onboarding and wrote `.api-guardrail/scan/latest.json`.
@@ -1200,20 +1228,21 @@ Never put a secret value, credential, request payload, or response body in memor
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
 - [ ] A run that hit the hard stop was reported as truncated/partial; the remaining calls were not silently retried.
-- [ ] The long-term memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, any exit code, scan times, and daily total.
+- [ ] The project agent memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, any exit code, scan times, and daily total.
 - [ ] No secret value, fabricated price, per-run log, hidden scan bypass, raised/removed hard cap, or stale-risk/scan claim exists.
 
 ## 12. Final memory assertion — do not skip this
 
 Every Python or TypeScript/JavaScript program run that involves an API call must leave the
-guardrail process in the coding agent's own long-term memory document. At the end of this task,
-verify the marked `api-call-guardrail` block is present and current. If it is missing, write it
-now; if it is stale, refresh it now. The project registry alone is not enough, and a chat
-summary alone is not enough. This memory write is part of the run, just like the confirmation
-gate, the daily ledger, and the dashboard report. The block must also record the mandatory scan
-toolchain, the explicit coding-agent setup result, the four channels, the cross-validation rule,
-the full-onboarding scan, the incremental pre-run scan gate, the parameter-derived call
-estimate, and the unconditional 100-call execution ceiling. At close-out, include the latest
-full/pre-run scan times, the scan status, whether the hard stop fired (exit code `101`), and
-the daily total. If the memory target is unavailable, say so plainly and use
-`~/.api-call-guardrail/LONG_TERM_MEMORY.md`; never silently skip this requirement.
+guardrail process in the **current project's** agent memory document. At the end of this task,
+verify the marked `api-call-guardrail` block is present and current in `AGENTS.md` or the host
+agent's existing project instruction file. If it is missing, write it now; if it is stale,
+refresh it now. The project registry alone is not enough, and a chat summary alone is not
+enough. This memory write is part of the run, just like the confirmation gate, the daily ledger,
+and the dashboard report. The block must also record the mandatory scan toolchain, the explicit
+coding-agent setup result, the four channels, the cross-validation rule, the full-onboarding
+scan, the incremental pre-run scan gate, the parameter-derived call estimate, and the
+unconditional 100-call execution ceiling. At close-out, include the latest full/pre-run scan
+times, the scan status, whether the hard stop fired (exit code `101`), and the daily total. If
+the project memory target is unavailable, say so plainly and stop; never fall back to
+user-global memory and never silently skip this requirement.
