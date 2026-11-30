@@ -1,11 +1,11 @@
 # api-call-guardrail
 
-<a href="https://skills.sh/Chase-Yi/api-call-guardrail/api-call-guardrail"><img alt="skills.sh" src="https://img.shields.io/badge/skills.sh-api--call--guardrail-3c1f76"></a>
+<a href="https://skills.sh/Y-Chase/api-call-guardrail/api-call-guardrail"><img alt="skills.sh" src="https://img.shields.io/badge/skills.sh-api--call--guardrail-3c1f76"></a>
 
 ## One-line install
 
 ```bash
-npx skills add https://github.com/Chase-Yi/api-call-guardrail --skill api-call-guardrail
+npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-guardrail
 ```
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
