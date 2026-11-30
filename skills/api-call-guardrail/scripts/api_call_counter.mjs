@@ -1,12 +1,22 @@
 // Daily API-call counter and hard-cap template for the api-call-guardrail skill.
 //
 // Use this module only in the disposable instrumented copy, never in the
-// user's original source tree. Import and call
+// user's original source tree. For ordinary per-call APIs, call
 // `recordApiCall("<provider>::<operation>")` immediately before every outbound
-// API attempt, including retries and failed attempts. The dashboard sums the
-// daily ledger; this module never reports per-run totals. It writes only inside
-// <project>/.api-guardrail/ (the daily ledger, or the isolated self-test ledger
-// under temp/selfcheck/) and does not inspect request payloads or secrets.
+// API attempt, including retries and failed attempts.
+//
+// For an LLM/token-priced call whose usage is known only after the response:
+//   const id = beginApiCall("llm::chat_completion");
+//   const response = await callVendor();
+//   finishApiCall(id, { promptTokens, completionTokens, tokenSource: "actual" });
+// The start event counts the attempt; the finish event attaches usage to the
+// same attempt without counting it again. A failed request still calls
+// finishApiCall(id, { status: "failed" }) and remains counted.
+//
+// The dashboard sums the daily ledger; this module never reports per-run
+// totals. It writes only inside <project>/.api-guardrail/ (the daily ledger, or
+// the isolated self-test ledger under temp/selfcheck/) and does not inspect
+// request payloads or secrets.
 //
 // Every instrumented process has an unconditional 100-call execution budget.
 // The 101st attempt is refused before the ledger is written and the process
@@ -22,6 +32,7 @@
 //   });
 //   console.log(totalCalls());
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -31,6 +42,7 @@ const MAX_BATCH = 1_000_000;
 const MAX_TOKENS = 1_000_000_000;
 const TOKEN_SOURCES = new Set(["actual", "estimated"]);
 const DEFAULT_ROOT = process.env.API_GUARDRAIL_ROOT || ".";
+const pendingAttempts = new Map();
 
 // Absolute execution ceiling. This is deliberately a constant, not a setting.
 export const MAX_CALLS_PER_EXECUTION = 100;
@@ -116,14 +128,14 @@ function cleanTokens(value) {
   return count;
 }
 
-export function recordApiCall(
-  apiType,
-  { n = 1, promptTokens, completionTokens, tokenSource, root } = {},
-) {
-  const type = cleanType(apiType);
-  if (!type) throw new Error("apiType must be a non-empty, single-line string");
-  const count = cleanCount(n);
-  if (count === null) throw new Error("n must be an integer between 1 and 1000000");
+function cleanAttemptId(value) {
+  if (typeof value !== "string") return null;
+  const attemptId = value.trim();
+  if (!attemptId || attemptId.length > 100 || !/^[A-Za-z0-9_-]+$/.test(attemptId)) return null;
+  return attemptId;
+}
+
+function cleanTokenFields(promptTokens, completionTokens, tokenSource) {
   const prompt = cleanTokens(promptTokens);
   const completion = cleanTokens(completionTokens);
   if (promptTokens !== undefined && promptTokens !== null && prompt === null) {
@@ -138,6 +150,47 @@ export function recordApiCall(
   if (tokenSource && (prompt === null || completion === null)) {
     throw new Error("tokenSource requires both promptTokens and completionTokens");
   }
+  return { prompt, completion, tokenSource };
+}
+
+function appendRow(file, row) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${JSON.stringify(row)}\n`, "utf8");
+  return file;
+}
+
+function newUsageItem() {
+  return {
+    calls: 0, prompt_tokens: 0, completion_tokens: 0, has_tokens: false,
+    token_source: "", has_actual: false, has_estimated: false,
+  };
+}
+
+function addTokens(item, row, count) {
+  for (const field of ["prompt_tokens", "completion_tokens"]) {
+    const raw = row[field];
+    const tokens = cleanTokens(raw);
+    if (raw !== undefined && raw !== null && tokens !== null) {
+      // Token fields are per attempt; a batch row with n>1 totals n*x tokens.
+      item[field] += tokens * count;
+      item.has_tokens = true;
+    }
+  }
+  if (TOKEN_SOURCES.has(row.token_source)) {
+    item[`has_${row.token_source}`] = true;
+    item.token_source = item.has_actual && item.has_estimated ? "mixed" : row.token_source;
+  }
+}
+
+export function recordApiCall(
+  apiType,
+  { n = 1, promptTokens, completionTokens, tokenSource, root } = {},
+) {
+  const type = cleanType(apiType);
+  if (!type) throw new Error("apiType must be a non-empty, single-line string");
+  const count = cleanCount(n);
+  if (count === null) throw new Error("n must be an integer between 1 and 1000000");
+  const fields = cleanTokenFields(promptTokens, completionTokens, tokenSource);
 
   // Reserve before touching the ledger: the request must be stopped here, before
   // any caller can send the 101st outbound attempt.
@@ -146,19 +199,69 @@ export function recordApiCall(
   const day = localDay();
   const directory = ledgerDirectory(root);
   const file = path.join(directory, `${day}.jsonl`);
-  fs.mkdirSync(directory, { recursive: true });
   const row = { ts: new Date().toISOString(), type, n: count };
-  if (prompt !== null) row.prompt_tokens = prompt;
-  if (completion !== null) row.completion_tokens = completion;
-  if (tokenSource) row.token_source = tokenSource;
-  fs.appendFileSync(file, `${JSON.stringify(row)}\n`, "utf8");
-  return file;
+  if (fields.prompt !== null) row.prompt_tokens = fields.prompt;
+  if (fields.completion !== null) row.completion_tokens = fields.completion;
+  if (fields.tokenSource) row.token_source = fields.tokenSource;
+  return appendRow(file, row);
+}
+
+export function beginApiCall(apiType, { n = 1, root } = {}) {
+  const type = cleanType(apiType);
+  if (!type) throw new Error("apiType must be a non-empty, single-line string");
+  const count = cleanCount(n);
+  if (count === null) throw new Error("n must be an integer between 1 and 1000000");
+
+  reserveExecutionBudget(count);
+  const attemptId = randomUUID();
+  const day = localDay();
+  const file = path.join(ledgerDirectory(root), `${day}.jsonl`);
+  const row = {
+    ts: new Date().toISOString(),
+    type,
+    n: count,
+    event: "start",
+    attempt_id: attemptId,
+  };
+  appendRow(file, row);
+  pendingAttempts.set(attemptId, { type, n: count, file });
+  return attemptId;
+}
+
+export function finishApiCall(
+  attemptId,
+  { promptTokens, completionTokens, tokenSource, status = "ok" } = {},
+) {
+  const cleanId = cleanAttemptId(attemptId);
+  if (!cleanId) throw new Error("attemptId must be a safe identifier");
+  if (typeof status !== "string" || !status.trim() || status.length > 40 || /[\r\n]/.test(status)) {
+    throw new Error("status must be a short single-line string");
+  }
+  const fields = cleanTokenFields(promptTokens, completionTokens, tokenSource);
+  const pending = pendingAttempts.get(cleanId);
+  if (!pending) {
+    throw new Error("unknown attemptId; beginApiCall and finishApiCall must run in the same process");
+  }
+  const row = {
+    ts: new Date().toISOString(),
+    type: pending.type,
+    attempt_id: cleanId,
+    event: "finish",
+    status: status.trim(),
+  };
+  if (fields.prompt !== null) row.prompt_tokens = fields.prompt;
+  if (fields.completion !== null) row.completion_tokens = fields.completion;
+  if (fields.tokenSource) row.token_source = fields.tokenSource;
+  const result = appendRow(pending.file, row);
+  pendingAttempts.delete(cleanId);
+  return result;
 }
 
 export function readUsage(day = localDay(), { root } = {}) {
   if (!validDay(day)) throw new Error("day must be a real date in YYYY-MM-DD form");
   const file = path.join(ledgerDirectory(root), `${day}.jsonl`);
   const usage = {};
+  const attempts = new Map();
   if (!fs.existsSync(file)) return usage;
   const text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
   for (const line of text.split(/\r?\n/)) {
@@ -170,30 +273,26 @@ export function readUsage(day = localDay(), { root } = {}) {
       continue;
     }
     if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    if (row.event === "finish") {
+      const attemptId = cleanAttemptId(row.attempt_id);
+      const started = attemptId ? attempts.get(attemptId) : null;
+      if (!started) continue;
+      if (!usage[started.type]) usage[started.type] = newUsageItem();
+      addTokens(usage[started.type], row, started.n);
+      continue;
+    }
     const type = cleanType(row.type ?? row.api_type);
     const count = cleanCount(row.n ?? row.count ?? 1);
     if (!type || count === null) continue;
-    if (!usage[type]) {
-      usage[type] = {
-        calls: 0, prompt_tokens: 0, completion_tokens: 0, has_tokens: false,
-        token_source: "", has_actual: false, has_estimated: false,
-      };
-    }
+    if (!usage[type]) usage[type] = newUsageItem();
     usage[type].calls += count;
-    for (const field of ["prompt_tokens", "completion_tokens"]) {
-      const raw = row[field];
-      const tokens = cleanTokens(raw);
-      if (raw !== undefined && raw !== null && tokens !== null) {
-        // Token fields are per attempt; a batch row with n>1 totals n*x tokens.
-        usage[type][field] += tokens * count;
-        usage[type].has_tokens = true;
-      }
+    if (row.event === "start") {
+      const attemptId = cleanAttemptId(row.attempt_id);
+      if (attemptId) attempts.set(attemptId, { type, n: count });
+      continue;
     }
-    if (TOKEN_SOURCES.has(row.token_source)) {
-      usage[type][`has_${row.token_source}`] = true;
-      usage[type].token_source = usage[type].has_actual && usage[type].has_estimated
-        ? "mixed" : row.token_source;
-    }
+    // Legacy one-shot row: count and token usage have the same shape.
+    addTokens(usage[type], row, count);
   }
   return usage;
 }

@@ -34,6 +34,7 @@ from api_price import llm_cost_from_tokens, per_call_cost
 DEFAULT_PORT = 8787
 MAX_BODY = 64 * 1024
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 RISK_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
 WRITE_LOCK = threading.Lock()
 
@@ -253,15 +254,43 @@ def _token_count(value: Any) -> Optional[int]:
     return int(amount)
 
 
+def _new_usage_item() -> Dict[str, Any]:
+    return {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "has_tokens": False,
+        "token_source": "",
+        "has_actual": False,
+        "has_estimated": False,
+    }
+
+
+def _add_usage_tokens(item: Dict[str, Any], row: Dict[str, Any], count: int) -> None:
+    for field in ("prompt_tokens", "completion_tokens"):
+        raw_tokens = row.get(field)
+        tokens = _token_count(raw_tokens)
+        if raw_tokens is not None and tokens is not None:
+            # Token fields are per attempt; a batch row with n>1 totals n*x tokens.
+            item[field] += tokens * count
+            item["has_tokens"] = True
+    source = row.get("token_source")
+    if source in {"actual", "estimated"}:
+        item[f"has_{source}"] = True
+        item["token_source"] = "mixed" if item["has_actual"] and item["has_estimated"] else source
+
+
 def read_usage(root: Path, day: str, self_test: bool = False) -> Dict[str, Dict[str, Any]]:
     """Sum calls and optional LLM token usage from one day's JSONL ledger.
 
-    Only ``type``/``api_type``, integer ``n``/``count``, and optional
-    ``prompt_tokens``/``completion_tokens`` fields are used. Malformed lines
-    are ignored rather than taking down the dashboard.
+    Ledger rows may be one-shot records (no ``event``) or two-phase
+    ``start``/``finish`` events. Only ``start`` rows count as calls; a
+    ``finish`` row attaches response-side token usage to its ``start`` row.
+    Malformed lines are ignored rather than taking down the dashboard.
     """
     path = ledger_path(root, day, self_test)
     usage: Dict[str, Dict[str, Any]] = {}
+    attempts: Dict[str, Dict[str, Any]] = {}
     if not path.is_file():
         return usage
     try:
@@ -275,6 +304,16 @@ def read_usage(root: Path, day: str, self_test: bool = False) -> Dict[str, Dict[
                 except (ValueError, TypeError):
                     continue
                 if not isinstance(row, dict):
+                    continue
+                if row.get("event") == "finish":
+                    attempt_id = row.get("attempt_id")
+                    if not isinstance(attempt_id, str) or not ATTEMPT_ID_RE.fullmatch(attempt_id):
+                        continue
+                    started = attempts.get(attempt_id)
+                    if started is None:
+                        continue
+                    item = usage.setdefault(started["type"], _new_usage_item())
+                    _add_usage_tokens(item, row, int(started["n"]))
                     continue
                 api_type = row.get("type", row.get("api_type"))
                 if not isinstance(api_type, str) or not api_type.strip():
@@ -290,29 +329,16 @@ def read_usage(root: Path, day: str, self_test: bool = False) -> Dict[str, Dict[
                 # API attempts are whole calls. Accept integral JSON numbers only.
                 if not amount.is_integer() or amount > 1_000_000_000:
                     continue
-                item = usage.setdefault(api_type, {
-                    "calls": 0,
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "has_tokens": False,
-                    "token_source": "",
-                    "has_actual": False,
-                    "has_estimated": False,
-                })
+                item = usage.setdefault(api_type, _new_usage_item())
                 count = int(amount)
                 item["calls"] += count
-                for field in ("prompt_tokens", "completion_tokens"):
-                    raw_tokens = row.get(field)
-                    tokens = _token_count(raw_tokens)
-                    if raw_tokens is not None and tokens is not None:
-                        # Token fields are per attempt; a batch row with n>1 totals n*x tokens.
-                        item[field] += tokens * count
-                        item["has_tokens"] = True
-                if row.get("token_source") in {"actual", "estimated"}:
-                    item[f"has_{row['token_source']}"] = True
-                    item["token_source"] = (
-                        "mixed" if item["has_actual"] and item["has_estimated"] else row["token_source"]
-                    )
+                if row.get("event") == "start":
+                    attempt_id = row.get("attempt_id")
+                    if isinstance(attempt_id, str) and ATTEMPT_ID_RE.fullmatch(attempt_id):
+                        attempts[attempt_id] = {"type": api_type, "n": count}
+                    continue
+                # Legacy one-shot row: count and token usage have the same shape.
+                _add_usage_tokens(item, row, count)
     except OSError:
         return usage
     return usage
@@ -774,7 +800,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.9.0"
+    server_version = "api-call-guardrail/2.10.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

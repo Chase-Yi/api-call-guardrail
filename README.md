@@ -108,8 +108,10 @@ candidates are never discarded just because one channel missed them.
    at most **100 calls per execution** and terminates the process with exit code `101` before
    attempt 101. User approval for more calls must not remove or raise this guard.
 10. **Count actual attempts** into a daily ledger, start the local dashboard, run once, and
-    report **daily cumulative** totals by API type. There are no per-run call totals. A run
-    stopped by the 100-call guard is reported as truncated and partial.
+    report **daily cumulative** totals by API type. Token-priced calls use a counted `start`
+    event before the request and a matching `finish` event after the response, so provider
+    token usage is attached without counting the call twice. There are no per-run call totals.
+    A run stopped by the 100-call guard is reported as truncated and partial.
 
 ## Contents
 
@@ -223,6 +225,8 @@ registry fields should remain.
   stale warning in the dashboard.
 - Every outbound attempt is counted once; retries count. The 100-call ceiling spans all API
   types and includes retries and failed attempts.
+- Token-priced calls count a `start` event before the request and attach provider usage in a
+  matching `finish` event after the response; the finish event never increments the count.
 - Actual reporting is daily, never per-run.
 - The original source is never instrumented: a copy is created under `.api-guardrail/temp/`,
   run, and retained for inspection. It is ignored by git and can be deleted by the user.

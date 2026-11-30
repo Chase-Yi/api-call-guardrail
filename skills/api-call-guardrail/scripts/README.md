@@ -22,10 +22,12 @@ outbound API attempts in one process**:
 - User approval, a test key, a larger estimate, or a configuration change
   cannot raise it. Work above 100 calls must be split into separately reviewed
   executions; a stopped run is reported as partial/truncated.
-- Call the counter immediately **before** the request. Recording after the
-  request is too late to prevent the spend. The `record` CLI is a one-shot
-  diagnostic and does not maintain a cross-process budget; guarded programs
-  must import `record_api_call` / `recordApiCall`.
+- Call the one-shot recorder, or `beginApiCall` / `begin_api_call`, immediately
+  **before** the request. Recording after the request is too late to prevent the
+  spend. For token-priced calls, the post-response `finishApiCall` /
+  `finish_api_call` attaches usage without consuming another budget slot. The
+  `record` CLI is a one-shot diagnostic and does not maintain a cross-process
+  budget; guarded programs must import the module functions.
 
 ## Mandatory scan toolchain
 
@@ -148,23 +150,41 @@ Never call `per_call_cost` for an LLM token price, and never call
 
 Copy `api_call_counter.py` into the instrumented copy under
 `.api-guardrail/temp/<project>-<time>/`, never into the user's original source tree.
-Call the recorder in the one wrapper that actually sends the request:
+For an ordinary per-call API, record immediately before the request:
 
 ```python
 from api_call_counter import MAX_CALLS_PER_EXECUTION, record_api_call
 
-# The wrapper calls this immediately before every outbound attempt.
 record_api_call("vendor::order_detail")
-
-response = llm_client.chat.completions.create(...)
-usage = response.usage
-record_api_call(
-    "llm::chat_completion",
-    prompt_tokens=usage.prompt_tokens,
-    completion_tokens=usage.completion_tokens,
-    token_source="actual",
-)
+response = client.get(...)
 ```
+
+For an LLM/token-priced call, token usage is only known after the response. Use
+the two-phase form so the attempt is counted before the request and the usage is
+attached to the same attempt afterwards:
+
+```python
+from api_call_counter import begin_api_call, finish_api_call
+
+attempt_id = begin_api_call("llm::chat_completion")
+try:
+    response = llm_client.chat.completions.create(...)
+    usage = response.usage
+    finish_api_call(
+        attempt_id,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        token_source="actual",
+    )
+except Exception:
+    finish_api_call(attempt_id, status="failed")
+    raise
+```
+
+The `begin_api_call` event is the counted attempt. `finish_api_call` never
+increments the count again; it attaches response-side tokens or a failure
+status. If usage is unavailable, estimate tokens from the actual prompt and
+completion text and pass `token_source="estimated"`.
 
 `MAX_CALLS_PER_EXECUTION` is `100`. The 101st call is refused and the process
 exits with `CALL_BUDGET_EXIT_CODE` (`101`); no caller can catch the exit and
@@ -202,25 +222,38 @@ import {
   MAX_CALLS_PER_EXECUTION,
   CALL_BUDGET_EXIT_CODE,
   recordApiCall,
+  beginApiCall,
+  finishApiCall,
   totalCalls,
   executionCallCount,
   remainingCallBudget,
 } from "./scripts/api_call_counter.mjs";
 
 recordApiCall("vendor::order_detail");
-recordApiCall("llm::chat_completion", {
-  promptTokens: 1200,
-  completionTokens: 300,
-  tokenSource: "actual",
-});
+
+const attemptId = beginApiCall("llm::chat_completion");
+try {
+  const response = await llmClient.chat.completions.create({ ... });
+  const usage = response.usage;
+  finishApiCall(attemptId, {
+    promptTokens: usage.prompt_tokens,
+    completionTokens: usage.completion_tokens,
+    tokenSource: "actual",
+  });
+} catch (error) {
+  finishApiCall(attemptId, { status: "failed" });
+  throw error;
+}
 const total = totalCalls();
 ```
 
 `MAX_CALLS_PER_EXECUTION` is `100`; attempt 101 exits with
-`CALL_BUDGET_EXIT_CODE` (`101`) before the ledger write. `readDay()` returns the
-per-type object and `totalCalls()` returns the daily total. `executionCallCount()`
-and `remainingCallBudget()` expose the per-process guard state. Both counters use
-the same ledger and hard-cap rules as the Python template.
+`CALL_BUDGET_EXIT_CODE` (`101`) before the ledger write. A `beginApiCall` start
+event counts once; `finishApiCall` attaches post-response usage or failure
+status without counting again. `readDay()` returns the per-type object and
+`totalCalls()` returns the daily total. `executionCallCount()` and
+`remainingCallBudget()` expose the per-process guard state. Both counters use the
+same ledger and hard-cap rules as the Python template.
 
 ## HTTP fallback
 
@@ -236,27 +269,42 @@ Content-Type: application/json
 
 The file ledger remains the primary method. The dashboard request itself is not
 an API call and must not be counted. HTTP accounting does **not** enforce the
-100-call process ceiling; a program using it must still run a local guard that
-stops before attempt 101, or it must not start.
+100-call process ceiling and cannot attach response-side LLM usage; a program
+using it must still run a local guard that stops before attempt 101, and
+token-priced calls must use the local two-phase counter, or it must not start.
 
 ## Ledger contract
 
-Each line is one JSON object in `.api-guardrail/daily/YYYY-MM-DD.jsonl`:
+Each line is one JSON object in `.api-guardrail/daily/YYYY-MM-DD.jsonl`.
+
+A one-shot per-call attempt:
 
 ```json
 {"ts":"2026-11-29T10:15:02.123Z","type":"vendor::order_detail","n":1}
-{"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
+```
+
+A two-phase LLM attempt, with the response usage attached after the request:
+
+```json
+{"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"event":"start","attempt_id":"0f5c..."}
+{"ts":"2026-11-29T10:16:03.456Z","type":"llm::chat_completion","attempt_id":"0f5c...","event":"finish","status":"ok","prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
 ```
 
 - Use the exact API type from `.api-guardrail/registry.json`.
-- `llm_tokens` rows must record prompt and completion tokens; use provider usage when available,
-  otherwise estimate from the actual text and mark the source `estimated`.
-- Call the recorder immediately before each outbound attempt.
+- Only a one-shot row or a `start` event counts as a call; a `finish` event
+  attaches response-side usage and must not increment the count.
+- `llm_tokens` calls use `beginApiCall`/`begin_api_call` before the request and
+  `finishApiCall`/`finish_api_call` after the response. Use provider usage when
+  available, otherwise estimate from the actual text and mark the source
+  `estimated`. A failed request still gets a `finish` event with
+  `status: "failed"`.
 - Retries and failed attempts count once each.
-- One instrumented process may write at most 100 attempt rows; attempt 101 is refused and the
-  process exits with code `101`.
+- One instrumented process may write at most 100 attempt start rows; attempt 101 is refused and
+  the process exits with code `101`.
 - `n` is normally `1`; it exists only for a batch write. Token fields are per attempt, so a
   batch line with `n > 1` represents `n × tokens`.
 - A non-empty `token_source` requires both prompt and completion token fields.
+- The HTTP fallback records only one-shot rows; it cannot attach response-side
+  LLM token usage. Use the file counter for token-priced calls.
 - Never write a secret value, request payload, or response body.
 - Daily files accumulate; do not create per-run files.

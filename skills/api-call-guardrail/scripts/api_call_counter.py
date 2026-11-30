@@ -2,10 +2,20 @@
 """Daily API-call counter and hard-cap template for the api-call-guardrail skill.
 
 Use this module only in the disposable instrumented copy, never in the user's
-original source tree. Call ``record_api_call("<provider>::<operation>")``
-immediately before every outbound API attempt, including retries and failed
-attempts. The dashboard sums the resulting daily ledger and never reports
-per-run totals.
+original source tree. For an ordinary per-call API, call
+``record_api_call("<provider>::<operation>")`` immediately before every
+outbound attempt, including retries and failed attempts.
+
+For an LLM/token-priced call whose usage is known only after the response, use
+``begin_api_call("<provider>::<operation>")`` before the request and
+``finish_api_call(attempt_id, prompt_tokens=..., completion_tokens=...,
+token_source="actual")`` after the response. The start event counts the
+attempt; the finish event attaches response usage to the same row without
+counting it again. A failed request still calls ``finish_api_call`` with
+``status="failed"`` and remains counted.
+
+The dashboard sums the resulting daily ledger and never reports per-run
+totals.
 
 Every instrumented process also gets an **unconditional 100-call execution
 budget**. The 101st attempt is refused before the ledger is written and the
@@ -40,6 +50,7 @@ import math
 import os
 import sys
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -57,6 +68,8 @@ CALL_BUDGET_EXIT_CODE = 101
 
 _BUDGET_LOCK = threading.Lock()
 _EXECUTION_CALLS = 0
+_PENDING_LOCK = threading.Lock()
+_PENDING_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
 
 
 def execution_call_count() -> int:
@@ -180,6 +193,43 @@ def _valid_tokens(value: Any) -> Optional[int]:
     return count
 
 
+def _valid_attempt_id(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    attempt_id = value.strip()
+    if not attempt_id or len(attempt_id) > 100:
+        return None
+    if any(not (char.isalnum() or char in "-_") for char in attempt_id):
+        return None
+    return attempt_id
+
+
+def _append_row(path: Path, row: Dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(row, separators=(",", ":")) + "\n")
+        handle.flush()
+    return path
+
+
+def _valid_token_fields(
+    prompt_tokens: Optional[int],
+    completion_tokens: Optional[int],
+    token_source: Optional[str],
+) -> tuple[Optional[int], Optional[int], Optional[str]]:
+    prompt = _valid_tokens(prompt_tokens)
+    completion = _valid_tokens(completion_tokens)
+    if prompt_tokens is not None and prompt is None:
+        raise ValueError("prompt_tokens must be a non-negative integer")
+    if completion_tokens is not None and completion is None:
+        raise ValueError("completion_tokens must be a non-negative integer")
+    if token_source is not None and token_source not in TOKEN_SOURCES:
+        raise ValueError("token_source must be actual or estimated")
+    if token_source is not None and (prompt is None or completion is None):
+        raise ValueError("token_source requires both prompt_tokens and completion_tokens")
+    return prompt, completion, token_source
+
+
 def record_api_call(
     api_type: str,
     n: int = 1,
@@ -191,9 +241,9 @@ def record_api_call(
     """Append one daily-ledger line and return the ledger path.
 
     ``n`` is normally 1. Use a larger value only when one batch is recorded as
-    a single write; every attempt still counts once. For LLM calls, pass
-    prompt/completion token counts and mark whether they are provider
-    ``actual`` values or a text-based ``estimated`` value.
+    a single write; every attempt still counts once. For LLM calls whose usage
+    is only known after the response, use ``begin_api_call`` before the request
+    and ``finish_api_call`` after it instead of this one-shot helper.
 
     The call is refused and the process exits with ``CALL_BUDGET_EXIT_CODE``
     when it would exceed ``MAX_CALLS_PER_EXECUTION`` (100) attempts in this
@@ -205,16 +255,9 @@ def record_api_call(
     count = _valid_count(n)
     if count is None:
         raise ValueError("n must be an integer between 1 and 1000000")
-    prompt = _valid_tokens(prompt_tokens)
-    completion = _valid_tokens(completion_tokens)
-    if prompt_tokens is not None and prompt is None:
-        raise ValueError("prompt_tokens must be a non-negative integer")
-    if completion_tokens is not None and completion is None:
-        raise ValueError("completion_tokens must be a non-negative integer")
-    if token_source is not None and token_source not in TOKEN_SOURCES:
-        raise ValueError("token_source must be actual or estimated")
-    if token_source is not None and (prompt is None or completion is None):
-        raise ValueError("token_source requires both prompt_tokens and completion_tokens")
+    prompt, completion, token_source = _valid_token_fields(
+        prompt_tokens, completion_tokens, token_source
+    )
 
     # Reserve before touching the ledger: the request must be stopped here, before
     # any caller can send the 101st outbound attempt.
@@ -222,7 +265,6 @@ def record_api_call(
 
     day = local_day()
     path = ledger_path(day, root)
-    path.parent.mkdir(parents=True, exist_ok=True)
     row: Dict[str, Any] = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "type": clean_type,
@@ -234,22 +276,140 @@ def record_api_call(
         row["completion_tokens"] = completion
     if token_source is not None:
         row["token_source"] = token_source
-    with path.open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(row, separators=(",", ":")) + "\n")
-        handle.flush()
-    return path
+    return _append_row(path, row)
+
+
+def begin_api_call(
+    api_type: str,
+    n: int = 1,
+    root: Optional[os.PathLike[str] | str] = None,
+) -> str:
+    """Reserve and count one attempt before an outbound request.
+
+    Returns an ``attempt_id`` that must be passed to ``finish_api_call`` after
+    the response (or failure) so token usage can be attached to the same
+    attempt without counting it twice. The 100-call execution ceiling applies
+    here, before the request is sent.
+    """
+    clean_type = _valid_type(api_type)
+    if clean_type is None:
+        raise ValueError("api_type must be a non-empty, single-line string")
+    count = _valid_count(n)
+    if count is None:
+        raise ValueError("n must be an integer between 1 and 1000000")
+
+    _reserve_execution_budget(count)
+    attempt_id = uuid.uuid4().hex
+    path = ledger_path(local_day(), root)
+    row: Dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "type": clean_type,
+        "n": count,
+        "event": "start",
+        "attempt_id": attempt_id,
+    }
+    _append_row(path, row)
+    with _PENDING_LOCK:
+        _PENDING_ATTEMPTS[attempt_id] = {
+            "type": clean_type,
+            "n": count,
+            "path": path,
+        }
+    return attempt_id
+
+
+def finish_api_call(
+    attempt_id: str,
+    prompt_tokens: Optional[int] = None,
+    completion_tokens: Optional[int] = None,
+    token_source: Optional[str] = None,
+    status: str = "ok",
+) -> Path:
+    """Attach response-side usage or failure status to a started attempt.
+
+    This appends a ``finish`` event; it never increments the call count again.
+    Use provider usage when available and set ``token_source="actual"``; use
+    ``api_price.estimate_tokens`` when usage is unavailable and set
+    ``token_source="estimated"``. A failed request still counts as one attempt.
+    """
+    clean_id = _valid_attempt_id(attempt_id)
+    if clean_id is None:
+        raise ValueError("attempt_id must be a safe identifier")
+    if not isinstance(status, str) or not status.strip() or len(status) > 40:
+        raise ValueError("status must be a short single-line string")
+    status = status.strip()
+    if "\n" in status or "\r" in status:
+        raise ValueError("status must be a short single-line string")
+    prompt, completion, token_source = _valid_token_fields(
+        prompt_tokens, completion_tokens, token_source
+    )
+
+    with _PENDING_LOCK:
+        pending = _PENDING_ATTEMPTS.get(clean_id)
+        if pending is None:
+            raise ValueError("unknown attempt_id; begin and finish must run in the same process")
+        path = pending["path"]
+    row: Dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "type": pending["type"],
+        "attempt_id": clean_id,
+        "event": "finish",
+        "status": status,
+    }
+    if prompt is not None:
+        row["prompt_tokens"] = prompt
+    if completion is not None:
+        row["completion_tokens"] = completion
+    if token_source is not None:
+        row["token_source"] = token_source
+    result = _append_row(path, row)
+    with _PENDING_LOCK:
+        _PENDING_ATTEMPTS.pop(clean_id, None)
+    return result
+
+
+def _new_usage_item() -> Dict[str, Any]:
+    return {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "has_tokens": False,
+        "token_source": "",
+        "has_actual": False,
+        "has_estimated": False,
+    }
+
+
+def _add_tokens(item: Dict[str, Any], row: Dict[str, Any], count: int) -> None:
+    for field in ("prompt_tokens", "completion_tokens"):
+        raw_tokens = row.get(field)
+        tokens = _valid_tokens(raw_tokens)
+        if raw_tokens is not None and tokens is not None:
+            # Token fields are per attempt; a batch row with n>1 totals n*x tokens.
+            item[field] += tokens * count
+            item["has_tokens"] = True
+    source = row.get("token_source")
+    if source in TOKEN_SOURCES:
+        item[f"has_{source}"] = True
+        item["token_source"] = "mixed" if item["has_actual"] and item["has_estimated"] else source
 
 
 def read_usage(
     day: Optional[str] = None,
     root: Optional[os.PathLike[str] | str] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Return calls and optional LLM token usage per API type for one day."""
+    """Return calls and optional LLM token usage per API type for one day.
+
+    Ledger rows may be one-shot records (no ``event``) or two-phase
+    ``start``/``finish`` events. Only ``start`` rows count as calls; a
+    ``finish`` row attaches response-side token usage to its ``start`` row.
+    """
     day = day or local_day()
     if not valid_day(day):
         raise ValueError("day must be a real date in YYYY-MM-DD form")
     path = ledger_path(day, root)
     usage: Dict[str, Dict[str, Any]] = {}
+    attempts: Dict[str, Dict[str, Any]] = {}
     if not path.is_file():
         return usage
     with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
@@ -263,33 +423,30 @@ def read_usage(
                 continue
             if not isinstance(row, dict):
                 continue
+            event = row.get("event")
+            if event == "finish":
+                attempt_id = _valid_attempt_id(row.get("attempt_id"))
+                started = attempts.get(attempt_id) if attempt_id else None
+                if started is None:
+                    continue
+                item = usage.setdefault(started["type"], _new_usage_item())
+                _add_tokens(item, row, int(started["n"]))
+                continue
             api_type = _valid_type(row.get("type", row.get("api_type")))
             if api_type is None:
                 continue
             count = _valid_count(row.get("n", row.get("count", 1)))
             if count is None:
                 continue
-            item = usage.setdefault(api_type, {
-                "calls": 0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "has_tokens": False,
-                "token_source": "",
-                "has_actual": False,
-                "has_estimated": False,
-            })
+            item = usage.setdefault(api_type, _new_usage_item())
             item["calls"] += count
-            for field in ("prompt_tokens", "completion_tokens"):
-                raw_tokens = row.get(field)
-                tokens = _valid_tokens(raw_tokens)
-                if raw_tokens is not None and tokens is not None:
-                    # Token fields are per attempt; a batch row with n>1 totals n*x tokens.
-                    item[field] += tokens * count
-                    item["has_tokens"] = True
-            source = row.get("token_source")
-            if source in TOKEN_SOURCES:
-                item[f"has_{source}"] = True
-                item["token_source"] = "mixed" if item["has_actual"] and item["has_estimated"] else source
+            if event == "start":
+                attempt_id = _valid_attempt_id(row.get("attempt_id"))
+                if attempt_id is not None:
+                    attempts[attempt_id] = {"type": api_type, "n": count}
+                continue
+            # Legacy one-shot row: count and token usage have the same shape.
+            _add_tokens(item, row, count)
     return usage
 
 

@@ -100,8 +100,10 @@ license: MIT
 >    executions; never claim a truncated run is complete.
 > 9. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
 >    the original program), count every outbound attempt (retries included) once, and report
->    daily cumulative totals by API type after the run. For token-priced LLM calls, record
->    prompt/completion tokens and use the LLM token cost function, never a per-call price.
+>    daily cumulative totals by API type after the run. For token-priced LLM calls, count the
+>    start before the request and attach prompt/completion tokens in the matching finish event
+>    after the response; never count the finish event again. Use the LLM token cost function,
+>    never a per-call price.
 > 10. Never store or print secret values; never invent a price; never present a per-run total.
 > 11. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >     project path, scan times, and daily totals, so the next task starts from the same
@@ -997,13 +999,18 @@ makes the count reproducible, and leaves the edited copy available for inspectio
 4. Before editing the copy, verify the original is clean: `git status`/`git diff` must show no
    changes caused by you, or record source-file hashes for a non-git project.
 5. Add the counter to the **copy's** central wrapper only. Call it once immediately before each
-   outbound attempt, including retries and failed attempts. Do not add counters at every caller.
-   The instrumentation must use the provided in-process counter/guard, which enforces
-   `MAX_CALLS_PER_EXECUTION = 100` and exits with code `101` before the 101st attempt. Do not
-   reimplement the counter, do not wrap it in a retry loop, and do not catch the budget exit
-   code. Add a short `INSTRUMENTATION.md` in the copy listing the original path, date, files
-   changed, counter insertion points, the `API_GUARDRAIL_ROOT` value, and the
-   `MAX_CALLS_PER_EXECUTION=100` / `CALL_BUDGET_EXIT_CODE=101` guard.
+   outbound attempt, including retries and failed attempts. For an ordinary per-call API use
+   the one-shot recorder. For an LLM/token-priced API use the two-phase form:
+   `begin_api_call` / `beginApiCall` before the request, then `finish_api_call` /
+   `finishApiCall` after the response to attach provider usage or a failure status to the same
+   attempt. The start event counts the call; the finish event must not count it again.
+   Do not add counters at every caller. The instrumentation must use the provided in-process
+   counter/guard, which enforces `MAX_CALLS_PER_EXECUTION = 100` and exits with code `101`
+   before the 101st attempt. Do not reimplement the counter, do not wrap it in a retry loop,
+   and do not catch the budget exit code. Add a short `INSTRUMENTATION.md` in the copy listing
+   the original path, date, files changed, counter insertion points, the
+   `API_GUARDRAIL_ROOT` value, and the `MAX_CALLS_PER_EXECUTION=100` /
+   `CALL_BUDGET_EXIT_CODE=101` guard.
 6. Run the copy with `API_GUARDRAIL_ROOT` set to the **original project root**, so the ledger
    stays in the original project's `.api-guardrail/daily/` directory.
 7. Keep the dashboard running for the report. Keep the copy under `.api-guardrail/temp/` for
@@ -1023,48 +1030,96 @@ For local mock, replay, or self-check traffic, set `API_GUARDRAIL_SELF_TEST=1` (
 `.api-guardrail/daily/` billable ledger. The self-check ledger is disposable and stays under
 the ignored temp directory.
 
-Append one JSON line per attempt from the **copy** to the original project ledger
-`.api-guardrail/daily/<local-date>.jsonl`:
+Append one JSON line per event from the **copy** to the original project ledger
+`.api-guardrail/daily/<local-date>.jsonl`.
+
+A one-shot per-call attempt:
 
 ```json
 {"ts":"2026-11-29T10:15:02.123Z","type":"vendor::order_detail","n":1}
-{"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
+```
+
+A two-phase LLM attempt:
+
+```json
+{"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"event":"start","attempt_id":"0f5c..."}
+{"ts":"2026-11-29T10:16:03.456Z","type":"llm::chat_completion","attempt_id":"0f5c...","event":"finish","status":"ok","prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
 ```
 
 `n` is the number of attempts represented by the line; normally `1`. Use the exact API type
-from the registry. For `llm_tokens` types, record prompt and completion tokens as well. Token
-fields are **per attempt**; a batch line with `n > 1` represents `n × tokens`. Prefer the
-provider's usage fields; if unavailable, estimate from the actual input and output text with
-`api_price.estimate_tokens` and set `token_source` to `estimated`. A non-empty `token_source`
-requires both token fields. Do not write key values or request payloads. Do not create per-run
-files.
+from the registry. Only a one-shot row or a `start` event counts as a call. For `llm_tokens`
+types, write the response usage in the matching `finish` event; never count a finish event as
+another call. Token fields are **per attempt**; a batch line with `n > 1` represents
+`n × tokens`. Prefer the provider's usage fields; if unavailable, estimate from the actual input
+and output text with `api_price.estimate_tokens` and set `token_source` to `estimated`. A
+non-empty `token_source` requires both token fields. A failed request is still counted and gets
+a `finish` event with `status: "failed"`. Do not write key values or request payloads. Do not
+create per-run files.
 
-The ledger contains at most 100 rows from one guarded execution because attempt 101 is refused
-before the ledger write. A truncated run is still partial; do not imply that all requested work
-completed.
+The ledger contains at most 100 attempt start rows from one guarded execution because attempt
+101 is refused before the ledger write. A truncated run is still partial; do not imply that all
+requested work completed.
 
 ### 7.3 Python template
 
-Use `scripts/api_call_counter.py` in the copy. Import `record_api_call` and call it immediately
-before the single shared outbound wrapper. The function takes the API type from the registry,
-appends one line to the current local day's ledger, and returns the ledger path. It also
-enforces the hard ceiling: the 101st reservation writes a diagnostic to stderr and terminates
-the process with `CALL_BUDGET_EXIT_CODE` (101) via `os._exit`, so a caught exception cannot
-continue. For an `llm_tokens` type, also pass `prompt_tokens`, `completion_tokens`, and
-`token_source` (`actual` or `estimated`); a non-empty `token_source` requires both token counts.
-Prefer provider usage, otherwise use `api_price.estimate_tokens` on the actual prompt and
-completion text. Token fields are per attempt; a batch line with `n > 1` totals `n × tokens`.
-The module also exposes `MAX_CALLS_PER_EXECUTION`, `CALL_BUDGET_EXIT_CODE`,
-`execution_call_count`, `remaining_call_budget`, `read_day`, `read_usage`, and `total_calls`
-for reconciliation, and honors `API_GUARDRAIL_SELF_TEST=1` for isolated mock tests.
-Never import the counter from the original source tree; copy it into the retained copy.
+Use `scripts/api_call_counter.py` in the copy. For an ordinary per-call API, import
+`record_api_call` and call it immediately before the shared outbound wrapper. For an
+`llm_tokens` API, use the two-phase form:
+
+```python
+attempt_id = begin_api_call("llm::chat_completion")
+try:
+    response = client.chat.completions.create(...)
+    usage = response.usage
+    finish_api_call(
+        attempt_id,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        token_source="actual",
+    )
+except Exception:
+    finish_api_call(attempt_id, status="failed")
+    raise
+```
+
+`begin_api_call` writes the counted `start` event before the request;
+`finish_api_call` attaches response-side usage or failure status to the same attempt. Prefer
+provider usage, otherwise use `api_price.estimate_tokens` on the actual prompt and completion
+text and set `token_source="estimated"`. Token fields are per attempt; a batch start with
+`n > 1` totals `n × tokens`. The module also enforces the hard ceiling: the 101st reservation
+writes a diagnostic to stderr and terminates the process with `CALL_BUDGET_EXIT_CODE` (101)
+via `os._exit`, so a caught exception cannot continue. It exposes `MAX_CALLS_PER_EXECUTION`,
+`CALL_BUDGET_EXIT_CODE`, `execution_call_count`, `remaining_call_budget`, `read_day`,
+`read_usage`, and `total_calls` for reconciliation, and honors
+`API_GUARDRAIL_SELF_TEST=1` for isolated mock tests. Never import the counter from the
+original source tree; copy it into the retained copy.
 
 ### 7.4 Node.js template
 
-Use `scripts/api_call_counter.mjs` in the copy. Import `recordApiCall` and call it immediately
-before the outbound request. It enforces the same `MAX_CALLS_PER_EXECUTION = 100` ceiling and
-calls `process.exit(CALL_BUDGET_EXIT_CODE)` before attempt 101. For `llm_tokens` types pass
-`promptTokens`, `completionTokens`, and `tokenSource` in the options. It exports
+Use `scripts/api_call_counter.mjs` in the copy. For an ordinary per-call API, import
+`recordApiCall` and call it immediately before the outbound request. For an `llm_tokens` API,
+use the two-phase form:
+
+```js
+const attemptId = beginApiCall("llm::chat_completion");
+try {
+  const response = await client.chat.completions.create({ ... });
+  const usage = response.usage;
+  finishApiCall(attemptId, {
+    promptTokens: usage.prompt_tokens,
+    completionTokens: usage.completion_tokens,
+    tokenSource: "actual",
+  });
+} catch (error) {
+  finishApiCall(attemptId, { status: "failed" });
+  throw error;
+}
+```
+
+`beginApiCall` writes the counted `start` event before the request;
+`finishApiCall` attaches response-side usage or failure status to the same attempt. It enforces
+the same `MAX_CALLS_PER_EXECUTION = 100` ceiling and calls
+`process.exit(CALL_BUDGET_EXIT_CODE)` before attempt 101. It exports
 `MAX_CALLS_PER_EXECUTION`, `CALL_BUDGET_EXIT_CODE`, `executionCallCount`,
 `remainingCallBudget`, `readDay`, `readUsage`, and `totalCalls` with the same ledger semantics.
 
@@ -1076,9 +1131,10 @@ dashboard accepts an HTTP record. The exact request and all runnable examples ar
 
 The file is the primary method; the HTTP endpoint is available when the dashboard is running.
 Never count the dashboard request itself. HTTP accounting alone does not enforce the
-in-process 100-call ceiling: if the program uses this fallback, it must still import a local
-counter/guard that stops before attempt 101, and the agent must record that guard in
-`INSTRUMENTATION.md`. If no local guard can run, stop instead of starting a paid execution.
+in-process 100-call ceiling and cannot attach response-side LLM usage: if the program uses this
+fallback, it must still import a local counter/guard that stops before attempt 101, and
+token-priced calls must use the local two-phase counter. If no local guard can run, stop
+instead of starting a paid execution.
 
 If the project cannot be copied or instrumented safely, stop and tell the user that actual
 counts are not available. Do not present estimates as actuals.
@@ -1224,7 +1280,7 @@ response body in project memory.
 - [ ] The retained copy has `INSTRUMENTATION.md` and is excluded from git.
 - [ ] The retained copy enforces `MAX_CALLS_PER_EXECUTION = 100` and exits with code `101` before the 101st outbound attempt, even if the user approved more.
 - [ ] The central counter records every outbound attempt in the daily ledger.
-- [ ] LLM types are marked `llm_tokens`, record prompt/completion tokens, and use `llm_cost_from_tokens` or `llm_cost_from_text`—not `per_call_cost`.
+- [ ] LLM types are marked `llm_tokens`, use `begin_api_call`/`finish_api_call` (or Node equivalents) so response-side tokens attach to the counted start event, and use `llm_cost_from_tokens` or `llm_cost_from_text`—not `per_call_cost`.
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
 - [ ] A run that hit the hard stop was reported as truncated/partial; the remaining calls were not silently retried.
