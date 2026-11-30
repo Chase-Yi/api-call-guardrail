@@ -109,8 +109,11 @@ python scripts/dashboard_template.py --root . --port 8787
 
 The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the
 selected day's ledger, and keeps the EPAM dark/cyan liquid-glass presentation.
-Use `--no-open` when the coding agent will give the URL to the user instead of
-launching a browser. Use `--self-test` to read/write the isolated
+The **Recorded day** dropdown contains only dates with at least one recorded API
+call in this project and defaults to the latest recorded date. The table becomes
+a stacked card layout at narrow viewport widths so browser zoom never squeezes
+columns or overlaps text. Use `--no-open` when the coding agent will give the URL
+to the user instead of launching a browser. Use `--self-test` to read/write the isolated
 `.api-guardrail/temp/selfcheck/` ledger for mock/self-check runs. Price and cost fields are always visible; an unknown price is
 shown as `Unknown`, never as zero or omitted. Prices use the user's supplied unit
 (`CNY`, `USD`, etc.) without conversion. The dashboard rereads the registry on

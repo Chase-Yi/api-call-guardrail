@@ -349,6 +349,53 @@ def read_counts(root: Path, day: str, self_test: bool = False) -> Dict[str, int]
     return {api_type: item["calls"] for api_type, item in read_usage(root, day, self_test).items()}
 
 
+def _ledger_has_calls(path: Path) -> bool:
+    """Return True when a ledger has at least one counted call row."""
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("event") == "finish":
+                    continue
+                api_type = row.get("type", row.get("api_type"))
+                if not isinstance(api_type, str) or not api_type.strip():
+                    continue
+                raw_n = row.get("n", row.get("count", 1))
+                try:
+                    amount = float(raw_n)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(amount) and amount.is_integer() and 0 < amount <= 1_000_000_000:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def available_days(root: Path, self_test: bool = False) -> List[str]:
+    """List calendar days that contain at least one counted API call."""
+    directory = ledger_path(root, today_local(), self_test).parent
+    if not directory.is_dir():
+        return []
+    days: List[str] = []
+    try:
+        for path in directory.glob("*.jsonl"):
+            day = path.stem
+            if valid_day(day) and _ledger_has_calls(path):
+                days.append(day)
+    except OSError:
+        return []
+    return sorted(days, reverse=True)
+
+
 def scan_review_status(root: Path, scan: Dict[str, Any], api_calls: Dict[str, Dict[str, Any]]) -> Tuple[bool, str]:
     """Return (is_stale, reason) for the latest code scan."""
     last_ts = parse_review_time(scan.get("last_scan_at"))
@@ -374,9 +421,16 @@ def scan_review_status(root: Path, scan: Dict[str, Any], api_calls: Dict[str, Di
     return False, ""
 
 
-def build_state(root: Path, day: str, self_test: bool = False) -> Dict[str, Any]:
+def build_state(
+    root: Path,
+    day: str,
+    self_test: bool = False,
+    available: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     registry = load_registry(root)
     usage = read_usage(root, day, self_test)
+    if available is None:
+        available = available_days(root, self_test)
     api_calls: Dict[str, Dict[str, Any]] = registry["api_calls"]
     keys: Dict[str, Dict[str, Any]] = registry["keys"]
     types = sorted(set(api_calls) | set(usage))
@@ -468,6 +522,7 @@ def build_state(root: Path, day: str, self_test: bool = False) -> Dict[str, Any]
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "registry_present": registry["present"],
         "ledger_present": ledger_path(root, day, self_test).is_file(),
+        "available_days": available,
         "rows": rows,
         "total_calls": total_calls,
         "total_cost": total_cost,
@@ -574,6 +629,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   @keyframes pulse{0%,100%{opacity:1;box-shadow:0 0 0 4px rgba(0,246,255,.14),0 0 14px rgba(0,246,255,.6)}
                    50%{opacity:.45;box-shadow:0 0 0 7px rgba(0,246,255,.06),0 0 6px rgba(0,246,255,.25)}}
   .controls{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+  #day{min-width:160px;max-width:220px}
   input,select,button{background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.03));
         -webkit-backdrop-filter:blur(14px) saturate(160%);backdrop-filter:blur(14px) saturate(160%);
         color:var(--fg);border:1px solid rgba(255,255,255,.18);
@@ -617,7 +673,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   th{text-align:left;color:var(--fg2);font-weight:600;font-size:11px;text-transform:uppercase;
      letter-spacing:.7px;padding:7px 9px;border-bottom:1px solid var(--line2);white-space:nowrap}
   td{padding:8px 9px;border-bottom:1px solid rgba(0,246,255,.08);font-variant-numeric:tabular-nums;
-     text-align:left;vertical-align:top}
+     text-align:left;vertical-align:top;overflow-wrap:anywhere}
   td:first-child{font-family:var(--mono);font-size:12.5px;color:#dff9fb}
   tr:last-child td{border-bottom:none}
   tr:hover td{background:rgba(0,246,255,.055)}
@@ -649,18 +705,35 @@ INDEX_HTML = r"""<!DOCTYPE html>
     header{align-items:stretch}
     .controls{width:100%}
   }
-  @media(max-width:900px){
-    table{min-width:0;table-layout:fixed}
-    th,td{font-size:11px;padding:5px 4px}
-    th{white-space:normal;overflow-wrap:anywhere}
-    .price,.num{white-space:normal}
-    .risk-reason{max-width:170px}
+  @media(max-width:1400px){
+    .tablewrap{overflow:visible}
+    table{min-width:0}
+    thead{display:none}
+    tbody{display:grid;gap:12px}
+    tbody tr{display:block;padding:12px 14px;border:1px solid rgba(255,255,255,.11);
+      border-radius:14px;background:rgba(255,255,255,.035)}
+    tbody tr:hover{background:rgba(0,246,255,.055)}
+    tbody td{display:block;padding:7px 0;border-bottom:none;font-size:12px;
+      text-align:left;overflow-wrap:anywhere}
+    tbody td::before{content:attr(data-label);display:block;color:var(--fg3);font-size:10px;
+      font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:4px}
+    tbody td.num,tbody td.price{text-align:left;white-space:normal}
+    tbody td.cost{padding-left:0}
+    .risk-reason{max-width:none;display:block;overflow:visible;-webkit-line-clamp:unset}
+    tbody tr.empty-row{padding:0;border:0;background:none}
+    tbody td.empty{display:block;padding:34px 10px}
+    tbody td.empty::before{display:none}
   }
   @media(max-width:700px){
     body{padding:16px 14px 48px}
     h1{font-size:17px}
-    th,td{padding:7px 6px;font-size:12px}
     .card .v{font-size:22px}
+    .controls{width:100%}
+    #day{min-width:0;flex:1 1 160px;max-width:none}
+  }
+  @media(max-width:520px){
+    tbody tr{padding:10px 11px}
+    tbody td{font-size:11.5px}
   }
 </style>
 </head>
@@ -675,8 +748,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
   <div class="controls">
-    <label class="sub" for="day">Day</label>
-    <input id="day" type="date">
+    <label class="sub" for="day">Recorded day</label>
+    <select id="day" aria-label="Day with recorded API calls"></select>
     <button id="refresh" type="button">Refresh</button>
     <span class="pill low" id="live">local</span>
   </div>
@@ -695,7 +768,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="tablewrap">
     <table>
       <thead><tr><th>API type</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th>unit price</th><th class="num" id="costHead">estimated cost · selected day</th><th>core call logic</th></tr></thead>
-      <tbody id="rows"><tr><td colspan="7" class="empty">waiting for the first record…</td></tr></tbody>
+      <tbody id="rows"><tr class="empty-row"><td colspan="7" class="empty">waiting for the first record…</td></tr></tbody>
     </table>
   </div>
 </div>
@@ -703,13 +776,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <script>
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const params = new URLSearchParams(location.search);
-let selectedDay = params.get("day") || "";
-const dayInput = document.getElementById("day");
+let selectedDay = DAY_RE.test(params.get("day") || "") ? params.get("day") : "";
+const daySelect = document.getElementById("day");
 const live = document.getElementById("live");
 function localDay(){const d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");}
-if(!DAY_RE.test(selectedDay)) selectedDay = localDay();
-dayInput.value = selectedDay;
 function esc(s){return String(s===undefined||s===null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function renderDays(days, selected){
+  const list = Array.isArray(days) ? days : [];
+  if(!list.length){
+    daySelect.innerHTML = '<option value="">No recorded days</option>';
+    daySelect.disabled = true;
+    return;
+  }
+  daySelect.disabled = false;
+  daySelect.innerHTML = list.map((day) =>
+    `<option value="${esc(day)}"${day === selected ? " selected" : ""}>${esc(day)}</option>`
+  ).join("");
+}
 function num(n){return (n===null||n===undefined)?"—":Number(n).toLocaleString();}
 function amount(n){return (n===null||n===undefined)?"—":Number(n).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:6});}
 function money(n,unit){if(n===null||n===undefined)return "—";return `${unit?esc(unit)+" ":""}${amount(n)}`;}
@@ -756,22 +839,26 @@ function render(d){
   if(stale.length) banners.push(`Risk review is stale for: ${stale.join(", ")}. Re-read the current code and update registry before running.`);
   document.getElementById("banner").innerHTML = banners.length ? `<div class="banner">${banners.map(esc).join("<br>")}</div>` : "";
   const body=document.getElementById("rows");
-  if(!d.rows.length){body.innerHTML='<tr><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
+  if(!d.rows.length){body.innerHTML='<tr class="empty-row"><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
   body.innerHTML=d.rows.map(r=>`<tr>
-    <td class="mono">${esc(r.type)}</td>
-    <td><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env risk-reason" title="${esc(r.risk_reason)}">${esc(r.risk_reason)}</div>`:""}<div class="env">${r.risk_reviewed_at?`reviewed ${esc(r.risk_reviewed_at)}`:"risk review time missing"}</div>${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}</td>
-    <td>${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
-    <td class="num">${num(r.calls)}${tokenLabel(r)}</td>
-    <td class="price">${priceLabel(r)}</td>
-    <td class="num cost">${r.cost===null?"Unknown":money(r.cost,r.price_unit)}</td>
-    <td class="mono">${esc(r.core_logic||"—")}</td>
+    <td class="mono" data-label="API type">${esc(r.type)}</td>
+    <td data-label="Risk"><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env risk-reason" title="${esc(r.risk_reason)}">${esc(r.risk_reason)}</div>`:""}<div class="env">${r.risk_reviewed_at?`reviewed ${esc(r.risk_reviewed_at)}`:"risk review time missing"}</div>${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}</td>
+    <td data-label="Key / environment">${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
+    <td class="num" data-label="Calls">${num(r.calls)}${tokenLabel(r)}</td>
+    <td class="price" data-label="Unit price">${priceLabel(r)}</td>
+    <td class="num cost" data-label="Estimated cost">${r.cost===null?"Unknown":money(r.cost,r.price_unit)}</td>
+    <td class="mono" data-label="Core call logic">${esc(r.core_logic||"—")}</td>
   </tr>`).join("");
 }
 async function load(){
   try{
-    const response=await fetch(`/api/state?day=${encodeURIComponent(selectedDay)}`,{cache:"no-store"});
+    const query = selectedDay ? `?day=${encodeURIComponent(selectedDay)}` : "";
+    const response=await fetch(`/api/state${query}`,{cache:"no-store"});
     if(!response.ok) throw new Error(`HTTP ${response.status}`);
     const d=await response.json();
+    if(Array.isArray(d.available_days) && d.available_days.length) selectedDay=d.day;
+    else selectedDay="";
+    renderDays(d.available_days,d.day);
     render(d);
     live.textContent="live";live.className="pill low";
   }catch(err){
@@ -779,7 +866,7 @@ async function load(){
     document.getElementById("banner").innerHTML=`<div class="banner">Could not read the dashboard state: ${esc(err.message)}</div>`;
   }
 }
-dayInput.addEventListener("change",()=>{selectedDay=dayInput.value;load();});
+daySelect.addEventListener("change",()=>{selectedDay=daySelect.value;load();});
 document.getElementById("refresh").addEventListener("click",load);
 load();
 setInterval(load,3000);
@@ -800,7 +887,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.10.0"
+    server_version = "api-call-guardrail/2.10.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -834,11 +921,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/state":
             query = parse_qs(parsed.query)
-            day = (query.get("day") or [today_local()])[0]
-            if not valid_day(day):
+            requested = (query.get("day") or [""])[0]
+            if requested and not valid_day(requested):
                 self._json(400, {"error": "day must be a valid YYYY-MM-DD date"})
                 return
-            self._json(200, build_state(self.root, day, self.server.self_test))  # type: ignore[attr-defined]
+            available = available_days(self.root, self.server.self_test)  # type: ignore[attr-defined]
+            if requested in available:
+                day = requested
+            elif available:
+                day = available[0]
+            else:
+                day = requested or today_local()
+            self._json(200, build_state(self.root, day, self.server.self_test, available))  # type: ignore[attr-defined]
             return
         self._json(404, {"error": "not found"})
 

@@ -1143,9 +1143,12 @@ counts are not available. Do not present estimates as actuals.
 
 Start the dashboard before the approved program with `scripts/dashboard_template.py` and
 `--root .` (the usage command is in `scripts/README.md`). It serves a local UI at
-`http://127.0.0.1:8787/` and reads the project record and today's ledger. Open the URL for the
-user. The template keeps the EPAM dark/cyan glass UI; the coding agent may adapt columns for a
-project, but it must keep the daily aggregation and the registry fields.
+`http://127.0.0.1:8787/` and reads the project record and today's ledger. The **Recorded day**
+control lists only days that contain recorded API calls in this project, defaults to the latest
+recorded day, and shows that day's records when selected. Open the URL for the user. The
+template keeps the EPAM dark/cyan glass UI; the coding agent may adapt columns for a project,
+but it must keep the daily aggregation, recorded-day filtering, responsive layout, and registry
+fields.
 
 Run the program once, within the confirmed scope. Do not retry a paid run after a failure
 without a new estimate and confirmation.

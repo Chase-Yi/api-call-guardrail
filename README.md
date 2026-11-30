@@ -197,9 +197,13 @@ off the machine. Price and cost fields are always visible: an unknown price is s
 the counters) to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for mock and
 self-check runs; mock traffic must never enter the real daily billable ledger. A supplied price is shown in the user's own unit (`CNY`,
 `USD`, etc.). The dashboard rereads the registry and daily ledger on every refresh, so a later
-price update is reflected without rerunning the program. The EPAM dark/cyan liquid-glass
-template can be adapted for a project, but the daily aggregation, local-only binding, and
-registry fields should remain.
+price update is reflected without rerunning the program. The **Recorded day** control is a
+dropdown populated only with calendar days that contain at least one recorded API call in this
+project's ledger (or the self-test ledger under `--self-test`); it defaults to the latest
+recorded day and never offers empty dates. The table switches to a stacked card layout at
+narrow viewport widths, so browser zoom does not squeeze columns or overlap text. The EPAM
+dark/cyan liquid-glass template can be adapted for a project, but the daily aggregation,
+local-only binding, and registry fields should remain.
 
 ## Core guarantees
 
