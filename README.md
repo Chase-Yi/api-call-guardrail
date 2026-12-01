@@ -98,9 +98,11 @@ candidates are never discarded just because one channel missed them.
 6. **Recommend one call then mock for production keys** in every relevant reply, question, and
    suggestion: verify authentication and response shape with at most one real production call,
    save a sanitized fixture under `.api-guardrail/mocks/`, and use local mock/replay with
-   `API_GUARDRAIL_SELF_TEST=1` for later development. Repeated production calls are allowed
-   only after an explicit decline such as "I decline the one-call/mock recommendation; run N
-   production calls per run"; silence or "ok" is not a decline.
+   `API_GUARDRAIL_SELF_TEST=1` for later development. Record the completed verification and
+   fixture in `production_decision`; later estimates allow 0 production calls. Repeated
+   production calls are allowed only after an explicit decline such as "I decline the
+   one-call/mock recommendation; run N production calls per run"; silence or "ok" is not a
+   decline.
 7. **Save the answers** in `.api-guardrail/registry.json`, including the per-key
    `production_decision` (accepted or explicitly declined) and the standing policy. Later tasks
    read this record first.
@@ -231,7 +233,9 @@ local-only binding, and registry fields should remain.
   discussion. Only an explicit decline permits repeated production calls; the override is
   recorded in the registry and repeated before every estimate. On acceptance, exactly one
   production call runs, its sanitized fixture is stored under `.api-guardrail/mocks/`, and
-  subsequent development/tests use local mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
+  `verification_call_completed_at`/`mock_fixture` are recorded; later estimates use 0
+  production calls, and subsequent development/tests use local mock/replay with
+  `API_GUARDRAIL_SELF_TEST=1`.
 - Confirmation is based on estimated call counts; a missing price never blocks a run.
 - Price and cost are always visible; a missing price is shown as `Unknown`, never omitted or
   treated as zero.

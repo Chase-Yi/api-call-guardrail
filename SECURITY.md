@@ -23,11 +23,13 @@ project's** agent memory document, as required by the skill; it never writes use
   happen only in a copy retained under `.api-guardrail/temp/`; the original source remains
   unchanged.
 - For production keys, the agent recommends one real verification call followed by a sanitized
-  mock/replay path before discussing run counts. Repeated production calls run only after the
-  user explicitly declines that recommendation; the override is recorded in
-  `.api-guardrail/registry.json` and repeated in estimates. A sanitized fixture is written
-  under `.api-guardrail/mocks/` and must never contain credentials, tokens, request headers, or
-  personal data. The 100-call cap is unchanged for production and test keys.
+  mock/replay path before discussing run counts. After that call, the registry records
+  `verification_call_completed_at` and `mock_fixture`; later estimates allow 0 production calls
+  and use the fixture. Repeated production calls run only after the user explicitly declines
+  that recommendation; the override is recorded in `.api-guardrail/registry.json` and repeated
+  in estimates. A sanitized fixture is written under `.api-guardrail/mocks/` and must never
+  contain credentials, tokens, request headers, or personal data. The 100-call cap is unchanged
+  for production and test keys.
 - No execution can exceed **100 outbound API attempts** through the provided counter/guard.
   Attempt 101 exits the instrumented process with code `101` before the ledger write and before
   the request. The ceiling is fixed; user approval, a test key, or a larger estimate cannot
@@ -76,7 +78,7 @@ under `.api-guardrail/temp/selfcheck/`, never the real daily ledger.
 
 | File | Contents |
 |---|---|
-| `.api-guardrail/registry.json` | API types, key names, test/production classification, risk, optional prices, and standing policy. |
+| `.api-guardrail/registry.json` | API types, key names, test/production classification, production decision and verification/fixture state, risk, optional prices, and standing policy. |
 | `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, `daily/`, and `mocks/` out of the project's Git history; `registry.json` stays reviewable. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count, plus optional `start`/`finish` events that attach response-side token usage without recounting. A guarded execution writes at most 100 attempt start rows. No payloads or secrets. |
 | `.api-guardrail/temp/selfcheck/daily/YYYY-MM-DD.jsonl` | Isolated mock/self-test ledger; ignored and never part of billable totals. |

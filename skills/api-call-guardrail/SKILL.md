@@ -87,9 +87,11 @@ license: MIT
 >    make **at most one real production call** to verify the integration, capture a sanitized
 >    mock response, and use a local mock/replay path for all subsequent development and tests.
 >    Ask for an explicit decision: accept the one-call-then-mock recommendation, or explicitly
->    decline it. Silence, "ok", or a previous approval is not a decline. Only after a clear
->    decline may the agent ask for and follow the user's production call count per run; record
->    the override. Test keys keep the normal flow (optional price, estimate, explicit Run).
+>    decline it. Silence, "ok", or a previous approval is not a decline. After the one verified
+>    call, record its completion and sanitized fixture; later estimates use 0 production calls.
+>    Only after a clear decline may the agent ask for and follow the user's production call
+>    count per run; record the override. Test keys keep the normal flow (optional price,
+>    estimate, explicit Run).
 > 7. Save the approved classifications, prices, and production decision/override in the
 >    project's `.api-guardrail/registry.json`.
 > 8. Before every execution: re-read the current core logic and refresh risk and risk evidence
@@ -270,9 +272,10 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
    approval is not a decline. Only after a clear decline may the agent ask for and honor the
    user's production call count. Until the user accepts or explicitly declines, repeat the
    recommendation in every pre-run reply, question, and suggestion; after acceptance, remind
-   the user that remaining work uses the mock; after a decline, show the recorded production
-   override before every later run. The fixed 100-call hard cap applies to both test and
-   production keys regardless of any override.
+   the user that remaining work uses the mock, and after verification is recorded, later
+   estimates use 0 production calls; after a decline, show the recorded production override
+   before every later run. The fixed 100-call hard cap applies to both test and production keys
+   regardless of any override.
 9. **Treat an unclassified key as production.** A production key in a dev/test/retry path is
    a HIGH or CRITICAL risk.
 10. **Project writes stay inside `.api-guardrail/` except one project memory document.** Do not
@@ -722,10 +725,12 @@ Rules:
 - Do not ask for price or run count until the user chooses A or explicitly chooses B for that
   key. Record the decision separately for each production key; one key's acceptance or decline
   never applies to another key.
-- If A: after the one verified call, save a sanitized mock response/fixture (redact secrets,
-  tokens, personal data, and request headers), use it through a local mock or replay path, set
-  `API_GUARDRAIL_SELF_TEST=1` for mock traffic so it stays out of the billable ledger, and do
-  not call production again for development or tests unless the user starts a new guarded task.
+- If A: make the one verified call, then save a sanitized mock response/fixture (redact secrets,
+  tokens, personal data, and request headers), set
+  `production_decision.verification_call_completed_at` and `mock_fixture` in the registry, use
+  the fixture through a local mock or replay path, set `API_GUARDRAIL_SELF_TEST=1` for mock
+  traffic so it stays out of the billable ledger, and do not call production again for
+  development or tests unless the user starts a new guarded task and re-approves it.
 - If B: record the explicit production override in the registry, then follow the user's
   per-run count. Repeat a one-line override reminder with every estimate: "Production override
   recorded; hard cap remains 100 calls per execution."
@@ -773,6 +778,8 @@ existing record; do not erase previously approved entries.
         "recommended_calls_before_mock": 1,
         "mock_strategy": "sanitized fixture/replay",
         "decided_at": "2026-11-29T10:00:00Z",
+        "verification_call_completed_at": null,
+        "mock_fixture": null,
         "declined_at": null,
         "decline_scope": null
       }
@@ -870,7 +877,7 @@ existing record; do not erase previously approved entries.
     "rules": [
       "Show estimated calls and optional cost before every run; wait for explicit confirmation.",
       "For every production key, recommend one verified production call then a sanitized mock/replay before asking for price or run count; only a clear user decline may authorize repeated production calls, and the override must be recorded.",
-      "Repeat the production recommendation in every pre-run reply, question, and suggestion until the user accepts or explicitly declines; after acceptance, remind that remaining work uses the mock; after a decline, show the recorded override with every estimate.",
+      "Repeat the production recommendation in every pre-run reply, question, and suggestion until the user accepts or explicitly declines; after acceptance, remind that remaining work uses the mock; after the one verification call and sanitized fixture are recorded in production_decision, later estimates use 0 production calls; after a decline, show the recorded override with every estimate.",
       "Derive the estimate from the actual invocation parameters and show the formula and multipliers.",
       "Allow at most 100 API attempts per instrumented execution and force-stop with exit code 101 before attempt 101; user approval cannot raise this ceiling.",
       "The approval gate is call counts; a missing price never blocks a run.",
@@ -891,9 +898,12 @@ the project's agent memory document (`AGENTS.md` or the host agent's project ins
 Never put a secret value in it. For `production_decision.status`, use
 `accepted_one_call_then_mock` or `declined_mock_recommendation`; for a decline, set
 `declined_at` and record the user's exact requested count/policy in `decline_scope` (for example
-`"decline_scope": "3 production calls per run"`). Never infer a decline from silence, "ok", or a
-previous approval. Clear a stale acceptance or decline when the user starts a new guarded task
-and makes a new explicit decision.
+`"decline_scope": "3 production calls per run"`). For an acceptance, set
+`verification_call_completed_at` and `mock_fixture` only after the single production
+verification call succeeds and the sanitized fixture is stored. Never infer a decline from
+silence, "ok", or a previous approval. Clear a stale acceptance or decline when the user starts
+a new guarded task and makes a new explicit decision; a new acceptance must also clear
+`verification_call_completed_at` and `mock_fixture` until the new verification call is done.
 
 If a policy already exists, do not silently weaken it. If the user explicitly changes a rule,
 record the change and continue.
@@ -1019,9 +1029,14 @@ Before the estimate table, inspect the keys used by this execution:
 - **Production key, no recorded decision:** do not show a Run confirmation yet. Start the reply
   with the production recommendation, ask for the explicit one-call-then-mock accept/decline
   decision, and stop. Do not ask for a price or run count in that message.
-- **Production key, recommendation accepted:** make the estimate exactly **1 production call**,
-  then state that the agent will capture a sanitized mock and use mock/replay for subsequent
-  development. Ask for the explicit Run for that one call.
+- **Production key, recommendation accepted, verification not yet completed:** make the
+  estimate exactly **1 production call**, then state that the agent will capture a sanitized
+  mock and use mock/replay for subsequent development. Ask for the explicit Run for that one
+  call.
+- **Production key, accepted and verification completed:** estimate **0 production calls**.
+  Use the recorded `.api-guardrail/mocks/` fixture through mock/replay with
+  `API_GUARDRAIL_SELF_TEST=1`; do not ask for another production Run. If the fixture is missing
+  or unusable, stop and ask the user; do not silently call production again.
 - **Production key, explicit decline recorded:** show a one-line
   `Production override recorded: <scope>; hard cap remains 100 calls per execution.` before the
   estimate. Then use the user's requested count, never above 100 per execution, and keep the
@@ -1131,11 +1146,12 @@ makes the count reproducible, and leaves the edited copy available for inspectio
 **Production accepted path (one call then mock).** When the user accepts the production
 recommendation, instrument the copy normally and run only the single approved production
 call. Save a sanitized response fixture under `.api-guardrail/mocks/` (redact credentials,
-tokens, personal data, and request headers; never save the production key). Then switch the
-development/test path to a local mock or replay server, set `API_GUARDRAIL_SELF_TEST=1` so mock
-attempts do not enter the billable ledger, and do not call production again for that task unless
-the user starts a new guarded task and re-approves it. If a response cannot be safely sanitized,
-do not store it; ask the user how to proceed.
+tokens, personal data, and request headers; never save the production key), then record
+`production_decision.verification_call_completed_at` and `mock_fixture` in the registry. Switch
+the development/test path to a local mock or replay server, set `API_GUARDRAIL_SELF_TEST=1` so
+mock attempts do not enter the billable ledger, and do not call production again for that task
+unless the user starts a new guarded task and re-approves it. If a response cannot be safely
+sanitized, do not store it or mark verification complete; ask the user how to proceed.
 
 If the copy cannot run because the program uses absolute paths, private system state, or an
 irreproducible environment, stop and ask the user. Do not fall back to editing the original.
@@ -1272,10 +1288,11 @@ Run the program once, within the confirmed scope. Do not retry a paid run after 
 without a new estimate and confirmation.
 
 For the accepted production one-call path, after the single successful production call, save
-the sanitized response under `.api-guardrail/mocks/`, switch development and tests to the local
-mock/replay path with `API_GUARDRAIL_SELF_TEST=1`, and report that production will not be called
-again for this task. For a recorded production override, repeat the override line and the
-100-call cap in the report.
+the sanitized response under `.api-guardrail/mocks/`, record
+`verification_call_completed_at` and `mock_fixture` in `production_decision`, switch
+development and tests to the local mock/replay path with `API_GUARDRAIL_SELF_TEST=1`, and report
+that production will not be called again for this task. For a recorded production override,
+repeat the override line and the 100-call cap in the report.
 
 After it finishes, read the dashboard state and report the **daily cumulative** table:
 
@@ -1400,7 +1417,8 @@ response body in project memory.
 - [ ] Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence was cross-validated; dependency-cruiser module relationships are recorded in `module_dependencies`; `found_by` and `verification` are correct.
 - [ ] `last_scan_at`, `last_full_scan_at`, `last_pre_run_scan_at`, `scan.status`, and `changed_files` are current in the registry.
 - [ ] Every production key received the one-call-then-mock recommendation before any run-count discussion; acceptance or explicit decline is recorded in `production_decision`.
-- [ ] On acceptance, exactly one production call ran and its sanitized fixture is under `.api-guardrail/mocks/`; subsequent development/tests used mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
+- [ ] On acceptance, exactly one production call ran and its sanitized fixture is under `.api-guardrail/mocks/`; `verification_call_completed_at` and `mock_fixture` are recorded, and subsequent development/tests used mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
+- [ ] After verification is recorded, every later estimate uses 0 production calls and the mock fixture; a missing/unusable fixture stops the work instead of silently calling production again.
 - [ ] On explicit decline, the override is recorded in the registry and repeated in the report; silence was never treated as a decline.
 - [ ] Keys found by name; no values stored or printed.
 - [ ] Every paid API type has a core call location, risk, and key.

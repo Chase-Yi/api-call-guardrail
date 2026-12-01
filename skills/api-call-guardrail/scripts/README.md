@@ -128,9 +128,11 @@ for a price or run count:
 
 1. **Accept (recommended):** make exactly one real production call after the
    explicit Run confirmation, verify authentication and the response shape, sanitize
-   the response, save it under `.api-guardrail/mocks/` (git-ignored), and switch
-   development/tests to a local mock or replay path with
-   `API_GUARDRAIL_SELF_TEST=1`. Do not call production again for that task.
+   the response, save it under `.api-guardrail/mocks/` (git-ignored), record
+   `verification_call_completed_at` and `mock_fixture` in `production_decision`, and
+   switch development/tests to a local mock or replay path with
+   `API_GUARDRAIL_SELF_TEST=1`. Later estimates use 0 production calls. Do not call
+   production again for that task.
 2. **Explicitly decline:** only a statement such as "I decline the one-call/mock
    recommendation; run N production calls per run" authorizes repeated production
    calls. Record `production_decision` in `.api-guardrail/registry.json`, and repeat
