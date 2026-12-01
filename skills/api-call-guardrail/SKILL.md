@@ -13,7 +13,7 @@ description: >
   incremental scan and explicit confirmation before every execution; force-open the local daily
   dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
-version: 2.13.6
+version: 2.13.7
 ---
 
 # API Call Guardrail
@@ -1064,8 +1064,8 @@ existing record; do not erase previously approved entries.
   },
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.13.6",
-    "remote_version": "2.13.6",
+    "installed_version": "2.13.7",
+    "remote_version": "2.13.7",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1547,8 +1547,10 @@ run, do not merely give the user a URL, and do not skip this because a dashboard
 earlier. If the browser cannot be launched, open the printed URL with the host browser and say
 so; if the dashboard itself cannot start, report the failure and do not claim the user saw a
 panel. On Windows the detached server runs under `pythonw.exe` with `CREATE_NO_WINDOW` and a
-hidden startup window, so no console window appears; the command returns as soon as the health
-check passes.
+hidden startup window, so no console window appears. On macOS and Linux the child uses
+`start_new_session=True` with stdin/stdout/stderr redirected, so no terminal window is created
+and closing the parent shell does not stop it. In both cases the command returns as soon as the
+health check passes.
 
 The dashboard serves the EPAM dark/cyan glass UI and reads the project record and selected
 day's ledger. The **Recorded day** control lists only days that contain recorded API calls in

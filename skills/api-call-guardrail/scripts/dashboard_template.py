@@ -43,6 +43,8 @@ from api_price import llm_cost_from_tokens, per_call_cost
 DEFAULT_PORT = 8787
 MAX_BODY = 64 * 1024
 TEST_MODE_ENV = "API_GUARDRAIL_TEST_MODE"
+# Never send 127.0.0.1 health probes through an HTTP proxy.
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 RISK_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
@@ -914,7 +916,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.13.6"
+    server_version = "api-call-guardrail/2.13.7"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -999,7 +1001,7 @@ def probe_dashboard(port: int, timeout: float = 0.02) -> Optional[Dict[str, Any]
     """Return the health payload for a local dashboard, or None when absent."""
     url = f"http://127.0.0.1:{port}/api/health"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        with LOCAL_OPENER.open(url, timeout=timeout) as response:
             if response.status != 200:
                 return None
             payload = json.loads(response.read().decode("utf-8"))

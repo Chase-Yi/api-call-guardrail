@@ -121,8 +121,10 @@ Run this immediately after every instrumented program exits, including failures 
 exits. `--reuse` always returns: it reuses an already-running dashboard for this project, or
 starts one as a detached background process, waits for its health endpoint, opens the browser,
 prints the URL and log path, and exits 0. On Windows the detached server uses `pythonw.exe`
-with `CREATE_NO_WINDOW`, so no console window appears. Do not leave it in a foreground
-terminal; use `--stop` to terminate the dashboard when it is no longer needed. The default action opens a new
+with `CREATE_NO_WINDOW`, so no console window appears. On macOS/Linux it uses
+`start_new_session=True` with redirected stdio, so no terminal window appears and the parent
+shell can close safely. Do not leave it in a foreground terminal; use `--stop` to terminate
+the dashboard when it is no longer needed. The default action opens a new
 browser window/tab on the local URL. **Do not use `--no-open` for a guarded run**; it exists only
 for automated tests and is rejected unless `--self-test` is active or
 `API_GUARDRAIL_TEST_MODE=1` is explicitly set. If the OS browser cannot launch, open the printed

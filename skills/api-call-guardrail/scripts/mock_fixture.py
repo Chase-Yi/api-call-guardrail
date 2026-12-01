@@ -122,7 +122,12 @@ def atomic_write(target: Path, data: bytes, retries: int = 3) -> None:
                     directory_fd = -1
                 if directory_fd >= 0:
                     try:
-                        os.fsync(directory_fd)
+                        # Best-effort only: some filesystems (including some
+                        # macOS/Linux configurations) reject fsync on a directory.
+                        try:
+                            os.fsync(directory_fd)
+                        except OSError:
+                            pass
                     finally:
                         os.close(directory_fd)
             return

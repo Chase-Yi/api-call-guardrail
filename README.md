@@ -31,7 +31,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.13.6
+## What the skill does — v2.13.7
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
@@ -310,9 +310,11 @@ python skills/api-call-guardrail/scripts/dashboard_template.py --root . --reuse
 `--reuse` always returns: it reuses the running dashboard, or starts a detached background
 process, waits for the local health endpoint, opens the browser, prints the URL and log path,
 and exits 0. On Windows the background server runs under `pythonw.exe` with
-`CREATE_NO_WINDOW` and a hidden startup window, so no console window is shown. It must never
-be left running in a foreground terminal; `--stop` terminates the dashboard for the project
-when it is no longer needed. The default browser action creates a new
+`CREATE_NO_WINDOW` and a hidden startup window, so no console window is shown. On macOS/Linux
+it uses a new session via `start_new_session=True` with redirected stdio, so no terminal window
+is created and closing the parent shell does not stop it. It must never be left running in a
+foreground terminal; `--stop` terminates the dashboard for the project when it is no longer
+needed. The default browser action creates a new
 window/tab at `http://127.0.0.1:8787/` (or the next free local port). `--no-open` is rejected
 outside explicit test mode (`--self-test` or `API_GUARDRAIL_TEST_MODE=1`); it is never valid for
 a guarded run. If the OS browser cannot open, the agent must open the printed URL with its

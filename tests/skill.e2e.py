@@ -166,6 +166,7 @@ def check_skill_contract() -> None:
         ("never_repeat_verification_call_after_fixture_save_failure", "no-recall policy flag"),
         ("pythonw.exe", "windowless dashboard interpreter"),
         ("CREATE_NO_WINDOW", "windowless dashboard creation flag"),
+        ("start_new_session", "POSIX detached dashboard session"),
     ]
     for needle, label in required:
         require(needle in text, f"SKILL.md: {label}")
@@ -282,9 +283,19 @@ def check_registry_example() -> None:
         "secret_isolation: {" in node_scanner,
         "TypeScript scanner marks env values as not emitted",
     )
+    fixture = read(SKILL_DIR / "scripts" / "mock_fixture.py")
     require(
         (SKILL_DIR / "scripts" / "mock_fixture.py").is_file(),
         "mock fixture helper is shipped",
+    )
+    require(
+        "except OSError:\n                            pass" in fixture,
+        "directory fsync is best-effort on POSIX",
+    )
+    dashboard_source = read(DASHBOARD)
+    require(
+        "ProxyHandler({})" in dashboard_source and "LOCAL_OPENER.open" in dashboard_source,
+        "dashboard health probes bypass HTTP proxies",
     )
 
 
