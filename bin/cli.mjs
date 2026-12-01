@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // api-call-guardrail updater
 //
-//   npx -y github:Y-Chase/api-call-guardrail update
+//   npx --allow-git=all -y github:Y-Chase/api-call-guardrail update
+//
+// `--allow-git=all` is required because npm 11.6 and newer refuse git
+// dependencies by default (EALLOWGIT). Older npm versions ignore the flag.
 //
 // Finds installed copies of the skill, compares them with the newest content on
 // GitHub, and overwrites older copies in place (backup + skills-lock.json
@@ -174,9 +177,12 @@ function printHelp(style) {
     `${title} ${UPDATER_VERSION}`,
     '',
     'Usage:',
-    '  npx -y github:Y-Chase/api-call-guardrail update [options]',
-    '  npx -y github:Y-Chase/api-call-guardrail check  [options]',
-    '  npx -y github:Y-Chase/api-call-guardrail list   [options]',
+    '  npx --allow-git=all -y github:Y-Chase/api-call-guardrail update [options]',
+    '  npx --allow-git=all -y github:Y-Chase/api-call-guardrail check  [options]',
+    '  npx --allow-git=all -y github:Y-Chase/api-call-guardrail list   [options]',
+    '',
+    'npm 11.6+ blocks git dependencies by default, so --allow-git=all is required;',
+    'older npm versions accept and ignore it.',
     '',
     'Commands:',
     '  update (default)   Overwrite every installed copy that is older than GitHub',
@@ -280,8 +286,8 @@ async function run(options) {
       console.error('  Install it first:');
       console.error(style(`    npx skills add https://github.com/${DEFAULT_REPO} --skill ${SKILL_NAME}`, 'cyan'));
       console.error('  Or point the updater at a specific folder, project, or global scope:');
-      console.error(style(`    npx -y github:${DEFAULT_REPO} update --dir <path-to-skill>`, 'cyan'));
-      console.error(style(`    npx -y github:${DEFAULT_REPO} update --global`, 'cyan'));
+      console.error(style(`    npx --allow-git=all -y github:${DEFAULT_REPO} update --dir <path-to-skill>`, 'cyan'));
+      console.error(style(`    npx --allow-git=all -y github:${DEFAULT_REPO} update --global`, 'cyan'));
     }
     return EXIT.NOT_FOUND;
   }

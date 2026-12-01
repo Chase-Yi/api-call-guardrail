@@ -80,8 +80,11 @@ The update command is a separate tool that only replaces skill files; it is not 
 skill's runtime and it installs nothing:
 
 ```bash
-npx -y github:Y-Chase/api-call-guardrail update
+npx --allow-git=all -y github:Y-Chase/api-call-guardrail update
 ```
+
+`--allow-git=all` is required because npm 11.6+ blocks git dependencies by default; it only
+permits this one fetch and does not install a package into any project.
 
 | Step | Source | Result |
 |---|---|---|

@@ -14,8 +14,12 @@ Already installed? Upgrade in place — this checks GitHub, compares versions, a
 only copies that are older (a timestamped backup is kept):
 
 ```bash
-npx -y github:Y-Chase/api-call-guardrail update
+npx --allow-git=all -y github:Y-Chase/api-call-guardrail update
 ```
+
+`--allow-git=all` is required because npm 11.6+ blocks git dependencies by default
+(`EALLOWGIT`); npm versions that predate the setting ignore it. To drop the flag, run
+`npm config set allow-git=all` once.
 
 `--check` reports whether an update exists without writing anything, `--dir <path>` targets one
 specific copy, and `--help` lists every flag. It finds project installs
@@ -229,8 +233,11 @@ The updater is an npm package in this repository, so `npx` runs it straight from
 not fetched from an npm registry, and it installs nothing:
 
 ```bash
-npx -y github:Y-Chase/api-call-guardrail update
+npx --allow-git=all -y github:Y-Chase/api-call-guardrail update
 ```
+
+`--allow-git=all` is needed because npm 11.6 and newer refuse to fetch git dependencies unless
+allowed (`npm error code EALLOWGIT`). npm releases before that setting simply ignore the flag.
 
 What it does, in order:
 
@@ -262,7 +269,7 @@ Exit codes: `0` ok, `1` update available (with `--check`) or a copy skipped (dri
 `2` error, `3` no installed copy found. `update` never prompts: an older copy is replaced
 directly, and the backup path is printed so the change can be reverted.
 
-If `SKILL.md` has no `version:` field (installs made before 2.13.0), the copy is treated as
+If `SKILL.md` has no `version:` field (installs made before 2.13.x), the copy is treated as
 older and updated. A same-version copy whose content differs — upstream changed without a bump,
 or the file was edited locally — is reported as **content drift** and left alone unless
 `--force` is passed. A copy newer than the source is never downgraded without `--force`.
