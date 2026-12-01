@@ -10,8 +10,8 @@ description: >
   agent memory document (never user-global memory); estimate calls from the actual invocation
   parameters and hard-stop
   every instrumented execution at 100 API attempts (exit code 101); require a fresh pre-run
-  incremental scan and explicit confirmation before every execution; start the local daily
-  dashboard; and report actual daily call totals.
+  incremental scan and explicit confirmation before every execution; force-open the local daily
+  dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
 ---
 
@@ -112,12 +112,14 @@ license: MIT
 >    production keys: user approval for hundreds of calls, a larger estimate, or an instruction
 >    to bypass it must never remove or raise it. If the approved scope exceeds 100 calls, split
 >    it into separately reviewed executions; never claim a truncated run is complete.
-> 10. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
->     the original program), count every outbound attempt (retries included) once, and report
->     daily cumulative totals by API type after the run. For token-priced LLM calls, count the
->     start before the request and attach prompt/completion tokens in the matching finish event
->     after the response; never count the finish event again. Use the LLM token cost function,
->     never a per-call price.
+> 10. Instrument a copy under `.api-guardrail/temp/` (never the original program), count every
+>     outbound attempt (retries included) once, and report daily cumulative totals by API type
+>     after the run. After every instrumented program exits, run the local dashboard with
+>     `--reuse` and force a new browser window/tab open on it; never use `--no-open` for a real
+>     run and never substitute a URL for the panel. For token-priced LLM calls, count the start
+>     before the request and attach prompt/completion tokens in the matching finish event after
+>     the response; never count the finish event again. Use the LLM token cost function, never
+>     a per-call price.
 > 11. Never store or print secret values; never invent a price; never present a per-run total.
 > 12. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >     project path, scan times, and daily totals, so the next task starts from the same
@@ -152,7 +154,7 @@ generated inside the project under `.api-guardrail/`:
 | `scripts/api_price.py` | Separate per-call and LLM token price functions, including text-based token estimation. |
 | `scripts/api_call_counter.py` | Python counter template: pre-request start, post-response finish with tokens, hard cap, and daily totals. |
 | `scripts/api_call_counter.mjs` | Node.js counter template with the same two-phase ledger and hard-cap rules. |
-| `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling and scan/risk freshness indicators. |
+| `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling, scan/risk freshness indicators, one row/card per API type, and the post-run `--reuse` browser force-open gate. |
 
 All executable examples live in `scripts/`. Use them as templates for the project under
 guardrail; do not copy code fragments into a second implementation unless the project's
@@ -1137,9 +1139,9 @@ makes the count reproducible, and leaves the edited copy available for inspectio
    `CALL_BUDGET_EXIT_CODE=101` guard.
 6. Run the copy with `API_GUARDRAIL_ROOT` set to the **original project root**, so the ledger
    stays in the original project's `.api-guardrail/daily/` directory.
-7. Keep the dashboard running for the report. Keep the copy under `.api-guardrail/temp/` for
-   user review; do not delete it automatically. Do not commit it; `.gitignore` excludes the
-   temp directory.
+7. Keep the copy under `.api-guardrail/temp/` for user review; do not delete it automatically.
+   Do not commit it; `.gitignore` excludes the temp directory. The post-run browser gate in
+   Phase 6 starts or reuses the dashboard; keep that process running for the report.
 8. Re-check the original: `git diff --name-only` (or the recorded hashes) must show that the
    source did not change. If it did, stop and report the leaked edit; do not delete evidence.
 
@@ -1273,16 +1275,36 @@ instead of starting a paid execution.
 If the project cannot be copied or instrumented safely, stop and tell the user that actual
 counts are not available. Do not present estimates as actuals.
 
-## 8. Phase 6 — Start the dashboard, run, then report
+## 8. Phase 6 — Run, force the dashboard open, then report
 
-Start the dashboard before the approved program with `scripts/dashboard_template.py` and
-`--root .` (the usage command is in `scripts/README.md`). It serves a local UI at
-`http://127.0.0.1:8787/` and reads the project record and today's ledger. The **Recorded day**
-control lists only days that contain recorded API calls in this project, defaults to the latest
-recorded day, and shows that day's records when selected. Open the URL for the user. The
-template keeps the EPAM dark/cyan glass UI; the coding agent may adapt columns for a project,
-but it must keep the daily aggregation, recorded-day filtering, responsive layout, and registry
-fields.
+The dashboard is a mandatory post-run gate, not an optional URL. Start it before the approved
+program only when live monitoring or the HTTP fallback is needed. The execution order is fixed:
+run the approved program once, force-open the dashboard, then report. In every case, after every
+instrumented program exits — success, failure, hard stop, or truncation — immediately run the
+force-open command from the project root:
+
+```bash
+python <skill-dir>/scripts/dashboard_template.py --root . --reuse
+```
+
+`--reuse` opens the already-running dashboard for this project when present; otherwise it
+starts one and opens it. Start a newly launched server in a background terminal and keep it
+alive; when it reuses an existing server the command returns immediately. The default action
+opens a **new browser window** (or tab) with `http://127.0.0.1:<port>/`. Do **not** use
+`--no-open` for a real guarded run, do not merely give the user a URL, and do not skip this
+because a dashboard was opened earlier. If the browser cannot be launched, open the printed URL
+with the host browser and say so; if the dashboard itself cannot start, report the failure and
+do not claim the user saw a panel.
+
+The dashboard serves the EPAM dark/cyan glass UI and reads the project record and selected
+day's ledger. The **Recorded day** control lists only days that contain recorded API calls in
+this project, defaults to the latest recorded day, and shows that day's records when selected.
+It renders **one row per API type** in the wide horizontal table and **one full-width card per
+API type** when the viewport is narrow or zoomed. The table uses fixed columns and wrapped text;
+cards use stacked labels and values. Neither mode may squeeze text, overlap fields, or create
+horizontal page overflow. The coding agent may adapt the presentation for a project, but must
+keep daily aggregation, recorded-day filtering, the one-record-per-type layout, browser
+force-open behavior, and registry fields.
 
 Run the program once, within the confirmed scope. Do not retry a paid run after a failure
 without a new estimate and confirmation.
@@ -1294,7 +1316,8 @@ development and tests to the local mock/replay path with `API_GUARDRAIL_SELF_TES
 that production will not be called again for this task. For a recorded production override,
 repeat the override line and the 100-call cap in the report.
 
-After it finishes, read the dashboard state and report the **daily cumulative** table:
+After the force-open gate finishes, read the dashboard state and report the **daily cumulative**
+table:
 
 | API type | Risk | Calls today | Unit price | Estimated cost today |
 |---|---|---:|---|---:|
@@ -1323,14 +1346,30 @@ refused, and the unchanged fixed ceiling. Do not retry the remaining calls in a 
 without a new estimate and explicit confirmation; splitting across executions is the only way
 to continue, and each execution is capped independently.
 
-### 8.1 Close-out: refresh the project agent memory document — mandatory
+### 8.1 Post-run dashboard browser gate — mandatory after every execution
+
+After the instrumented program exits, regardless of its exit code, run the force-open command
+from the previous section before writing the report or updating project memory:
+
+1. Run `python <skill-dir>/scripts/dashboard_template.py --root . --reuse`.
+2. Confirm that a browser window/tab opened to the local dashboard and that the selected day
+   shows the execution's API types. Reusing an existing dashboard still requires opening it
+   again for this run.
+3. If the process was launched with `--no-open` by mistake, run the force-open command again
+   without it; a URL in text is not a substitute for the browser panel.
+4. If no browser can open, use the host agent's browser capability to open the printed local
+   URL, and state that the external browser launch failed. If the dashboard server cannot
+   start, report the failure explicitly; never claim the panel was shown.
+
+### 8.2 Close-out: refresh the project agent memory document — mandatory
 
 This is part of every run that touched an API, not an optional follow-up. Before you end the
 task, update the marked `api-call-guardrail` block in the **current project's agent memory
 document** with the last enforced date, the project path, the parameter-derived call estimate,
 the fixed 100-call ceiling, the exit code if the hard stop fired, the API types involved, the
-production recommendation decision (accepted or explicitly declined), and the daily total you
-just reported. Use the target-selection order from the top of this skill:
+production recommendation decision (accepted or explicitly declined), the post-run dashboard
+browser gate result, and the daily total you just reported. Use the target-selection order from
+the top of this skill:
 existing `AGENTS.md`, then the host agent's existing project instruction file, otherwise
 create `AGENTS.md`. Keep the standing procedure in the block; do not replace unrelated project
 instructions. If the write fails, tell the user exactly which project memory path failed and do
@@ -1402,7 +1441,8 @@ response body in project memory.
 | Changed files cannot be determined | Fall back to a full scan; say so in the report. Do not claim an incremental scan occurred. |
 | Counter cannot write | Stop and report; do not claim the counts are complete. |
 | Dashboard cannot start | Say so plainly; do not claim the user saw a panel. |
-| A run fails after making calls | Report the failure and today's dashboard totals; do not silently retry. |
+| Browser does not open after the run | Run the `--reuse` command again, then open the printed local URL with the host agent's browser; state that the OS browser launch failed. A URL in text alone is not acceptable. |
+| A run fails after making calls | Run the post-run browser gate, report the failure and today's dashboard totals; do not silently retry. |
 | Project agent memory cannot be written | Report the exact project path that failed; do not use global memory and do not claim completion. |
 | A new API type appears | Add it to the registry and ask the key/price questions before the next run. |
 | User asks to lower the guardrail | Explain the consequence; only the user can change policy. |
@@ -1435,10 +1475,12 @@ response body in project memory.
 - [ ] The retained copy enforces `MAX_CALLS_PER_EXECUTION = 100` and exits with code `101` before the 101st outbound attempt, even if the user approved more.
 - [ ] The central counter records every outbound attempt in the daily ledger.
 - [ ] LLM types are marked `llm_tokens`, use `begin_api_call`/`finish_api_call` (or Node equivalents) so response-side tokens attach to the counted start event, and use `llm_cost_from_tokens` or `llm_cost_from_text`—not `per_call_cost`.
-- [ ] The dashboard was started and the post-run table uses actual daily counts.
+- [ ] After the execution, `dashboard_template.py --root . --reuse` was run and a browser window/tab was force-opened; `--no-open` was not used and a URL in text was not treated as sufficient.
+- [ ] The dashboard shows one row per API type (wide view) or one full-width card per API type (narrow/zoomed view) without horizontal page overflow, squeezed text, or overlapping fields.
+- [ ] The post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
 - [ ] A run that hit the hard stop was reported as truncated/partial; the remaining calls were not silently retried.
-- [ ] The project agent memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, production decision/override, any exit code, scan times, and daily total.
+- [ ] The project agent memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, production decision/override, post-run browser gate result, any exit code, scan times, and daily total.
 - [ ] No secret value, fabricated price, per-run log, hidden scan bypass, raised/removed hard cap, or stale-risk/scan claim exists.
 
 ## 12. Final memory assertion — do not skip this
@@ -1454,6 +1496,6 @@ coding-agent setup result, the four channels, the cross-validation rule, the ful
 scan, the incremental pre-run scan gate, the parameter-derived call estimate, and the
 unconditional 100-call execution ceiling. At close-out, include the latest full/pre-run scan
 times, the scan status, the production recommendation decision and any recorded override,
-whether the hard stop fired (exit code `101`), and the daily total. If the project memory target
-is unavailable, say so plainly and stop; never fall back to user-global memory and never
-silently skip this requirement.
+whether the post-run dashboard browser gate opened, whether the hard stop fired (exit code
+`101`), and the daily total. If the project memory target is unavailable, say so plainly and
+stop; never fall back to user-global memory and never silently skip this requirement.

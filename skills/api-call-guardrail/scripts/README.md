@@ -103,23 +103,33 @@ confidence. The output is only a candidate list. Read the enclosing function,
 follow its callers, and confirm the transport before grouping an API type or
 estimating calls. `UNREAD` does not prove a key is unused.
 
-## Dashboard
+## Dashboard — mandatory after every execution
 
 ```bash
-python scripts/dashboard_template.py --root . --port 8787
+python scripts/dashboard_template.py --root . --reuse
 ```
 
-The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the
-selected day's ledger, and keeps the EPAM dark/cyan liquid-glass presentation.
-The **Recorded day** dropdown contains only dates with at least one recorded API
-call in this project and defaults to the latest recorded date. The table becomes
-a stacked card layout at narrow viewport widths so browser zoom never squeezes
-columns or overlaps text. Use `--no-open` when the coding agent will give the URL
-to the user instead of launching a browser. Use `--self-test` to read/write the isolated
-`.api-guardrail/temp/selfcheck/` ledger for mock/self-check runs. Price and cost fields are always visible; an unknown price is
-shown as `Unknown`, never as zero or omitted. Prices use the user's supplied unit
-(`CNY`, `USD`, etc.) without conversion. The dashboard rereads the registry on
-every refresh, so a price added later updates the cost without rerunning the program.
+Run this immediately after every instrumented program exits, including failures and hard-stop
+exits. `--reuse` opens an already-running dashboard for this project or starts a new one. If it
+starts a new server, keep it running in a background terminal; if it reuses an existing server,
+the command returns immediately. The default action opens a new browser window/tab on the local
+URL. **Do not use `--no-open` for a guarded run**; it exists only for automated tests and is
+rejected unless `--self-test` is active or `API_GUARDRAIL_TEST_MODE=1` is explicitly set. If the
+OS browser cannot launch, open the printed URL with the host agent's browser and say so. A URL
+in text is not a substitute for the panel.
+
+The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the selected day's
+ledger, and keeps the EPAM dark/cyan liquid-glass presentation. It displays **one row per API
+type** in the wide horizontal table and **one full-width card per API type** in the narrow or
+zoomed layout. The table uses fixed columns and wrapped text; cards stack labels and values.
+Test every change at multiple viewport widths and zoom levels: no horizontal page overflow,
+squeezed text, or overlapping fields is acceptable. The **Recorded day** dropdown contains only
+dates with at least one recorded API call in this project and defaults to the latest recorded
+date. Use `--self-test` to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for
+mock/self-check runs. Price and cost fields are always visible; an unknown price is shown as
+`Unknown`, never as zero or omitted. Prices use the user's supplied unit (`CNY`, `USD`, etc.)
+without conversion. The dashboard rereads the registry on every refresh, so a price added later
+updates the cost without rerunning the program.
 
 ## Production keys: one call, then mock
 

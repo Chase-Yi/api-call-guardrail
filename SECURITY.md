@@ -96,9 +96,12 @@ agent's project instruction file); the user can edit that block at any time.
 ## Audit-friendly boundaries
 
 - The only local network surface is `127.0.0.1`, used to display the dashboard and optionally
-  accept a local call record.
+  accept a local call record. After each instrumented run the agent opens that local URL in a
+  browser window/tab; no external service receives the data.
 - The dashboard has no authentication because it is localhost-only and read-mostly; do not
-  expose it on a public interface.
+  expose it on a public interface. The test-only `--no-open` flag is rejected unless
+  `--self-test` or `API_GUARDRAIL_TEST_MODE=1` is active, so a guarded run cannot silently
+  suppress the browser panel.
 - If the user does not provide a price, the report shows no cost rather than a guessed one.
 - The memory update is a narrow, marked block; the skill instructs the agent not to replace
   unrelated memory content.

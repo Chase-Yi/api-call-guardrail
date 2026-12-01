@@ -19,7 +19,8 @@ mock/replay path; only an explicit decline permits repeated production calls. Th
 procedure is written only into the current project's agent memory document
 (`AGENTS.md` or the host agent's existing project instruction file), never into user-global
 memory. The skill then counts every outbound attempt in a daily ledger and reports daily totals
-from a local dashboard. Other languages are out of scope for now.
+from a local dashboard that is force-opened in a browser after every instrumented run. Other
+languages are out of scope for now.
 
 The skill is **one instruction file plus runnable code in `scripts/`**. Its only install step is
 the mandatory, project-local scan toolchain setup under `.api-guardrail/tools/`; discovery and
@@ -121,8 +122,11 @@ candidates are never discarded just because one channel missed them.
     at most **100 calls per execution** and terminates the process with exit code `101` before
     attempt 101. User approval for more calls must not remove or raise this guard; this is true
     for test and production keys.
-11. **Count actual attempts** into a daily ledger, start the local dashboard, run once, and
-    report **daily cumulative** totals by API type. Token-priced calls use a counted `start`
+11. **Count actual attempts** into a daily ledger, run once, and report **daily cumulative**
+    totals by API type. Immediately after every instrumented program exits, force the local
+    dashboard open with `dashboard_template.py --root . --reuse`; this reuses or starts the
+    panel and opens a new browser window/tab. Never use `--no-open` for a real run and never
+    substitute a URL in text for the browser panel. Token-priced calls use a counted `start`
     event before the request and a matching `finish` event after the response, so provider
     token usage is attached without counting the call twice. There are no per-run call totals.
     A run stopped by the 100-call guard is reported as truncated and partial.
@@ -194,31 +198,45 @@ incompatible, or use `--node <path>` / `API_GUARDRAIL_NODE`. The `--check` outpu
 exact pinned versions and selected runtimes; a mismatch is a failure. PATH tools are not used
 unless `--allow-global-tools` is explicitly passed (and even then their versions are checked).
 The scanner invokes the AST channels as explicit runtime subprocess calls and never silently
-falls back to regex-only discovery. The dashboard is optional to run, but it is the reference UI
-for daily totals and scan/risk freshness.
+falls back to regex-only discovery. The dashboard is a mandatory post-run step: the agent
+force-opens it in a browser after every instrumented execution, and it is the reference UI for
+daily totals and scan/risk freshness.
 
-## Dashboard
+## Dashboard — mandatory and browser-opened after every run
 
-From the project root:
+From the project root, immediately after every instrumented program exits (success or failure):
 
 ```bash
-python skills/api-call-guardrail/scripts/dashboard_template.py --root .
+python skills/api-call-guardrail/scripts/dashboard_template.py --root . --reuse
 ```
 
-It binds to `127.0.0.1:8787`, reads the project record and the selected day's ledger, and
-displays daily totals by API type. It uses only the Python standard library and sends nothing
-off the machine. Price and cost fields are always visible: an unknown price is shown as
-`Unknown`, never as zero or omitted. Add `--self-test` (or set `API_GUARDRAIL_SELF_TEST=1` for
-the counters) to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for mock and
-self-check runs; mock traffic must never enter the real daily billable ledger. A supplied price is shown in the user's own unit (`CNY`,
-`USD`, etc.). The dashboard rereads the registry and daily ledger on every refresh, so a later
-price update is reflected without rerunning the program. The **Recorded day** control is a
-dropdown populated only with calendar days that contain at least one recorded API call in this
-project's ledger (or the self-test ledger under `--self-test`); it defaults to the latest
-recorded day and never offers empty dates. The table switches to a stacked card layout at
-narrow viewport widths, so browser zoom does not squeeze columns or overlap text. The EPAM
-dark/cyan liquid-glass template can be adapted for a project, but the daily aggregation,
-local-only binding, and registry fields should remain.
+`--reuse` opens an already-running dashboard for this project, or starts one if absent. When it
+starts a new server, run it in a background terminal and keep it alive; when it reuses an
+existing server the command returns immediately. The default browser action creates a new
+window/tab at `http://127.0.0.1:8787/` (or the next free local port). `--no-open` is rejected
+outside explicit test mode (`--self-test` or `API_GUARDRAIL_TEST_MODE=1`); it is never valid for
+a guarded run. If the OS browser cannot open, the agent must open the printed URL with its
+browser tool and say so; giving the user a URL without a panel is not sufficient.
+
+It binds to `127.0.0.1`, reads the project record and the selected day's ledger, and displays
+daily totals by API type. It uses only the Python standard library and sends nothing off the
+machine. Price and cost fields are always visible: an unknown price is shown as `Unknown`,
+never as zero or omitted. Add `--self-test` (or set `API_GUARDRAIL_SELF_TEST=1` for the
+counters) to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for mock and
+self-check runs; mock traffic must never enter the real daily billable ledger. A supplied price
+is shown in the user's own unit (`CNY`, `USD`, etc.). The dashboard rereads the registry and
+daily ledger on every refresh, so a later price update is reflected without rerunning the
+program. The **Recorded day** control is a dropdown populated only with calendar days that
+contain at least one recorded API call in this project's ledger (or the self-test ledger under
+`--self-test`); it defaults to the latest recorded day and never offers empty dates.
+
+The wide layout is a horizontal table with **one row per API type**. At narrow widths or higher
+browser zoom it becomes **one full-width card per API type**, with the same fields stacked as
+label/value pairs. The table uses fixed column widths and wrapped text; cards use `min-width:0`
+and wrapped values. At every zoom level there must be no horizontal page overflow, overlapping
+fields, or squeezed text. The EPAM dark/cyan liquid-glass template can be adapted for a
+project, but the daily aggregation, one-record-per-type layout, responsive behavior,
+local-only binding, browser force-open gate, and registry fields must remain.
 
 ## Core guarantees
 
@@ -255,6 +273,12 @@ local-only binding, and registry fields should remain.
 - Token-priced calls count a `start` event before the request and attach provider usage in a
   matching `finish` event after the response; the finish event never increments the count.
 - Actual reporting is daily, never per-run.
+- After every instrumented program exits, the agent runs the dashboard with `--reuse` and
+  force-opens a new browser window/tab. `--no-open` is reserved for automated tests, and a URL
+  in text is not a substitute for the panel.
+- The dashboard shows one row per API type on wide screens and one full-width card per type
+  when narrow or zoomed; fixed columns, wrapped values, and zero horizontal page overflow keep
+  text from crowding at any zoom level.
 - The original source is never instrumented: a copy is created under `.api-guardrail/temp/`,
   run, and retained for inspection. It is ignored by git and can be deleted by the user.
 - Project writes stay inside `.api-guardrail/`; the only outside write is the single

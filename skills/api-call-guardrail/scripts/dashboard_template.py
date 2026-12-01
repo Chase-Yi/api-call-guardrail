@@ -10,8 +10,10 @@ Data read:
   .api-guardrail/registry.json
   .api-guardrail/daily/YYYY-MM-DD.jsonl
 
-Run:
-  python scripts/dashboard_template.py --root . [--port 8787] [--no-open]
+Run after every guarded program:
+  python scripts/dashboard_template.py --root . --reuse
+The default action opens a new browser window/tab. ``--no-open`` is for automated tests only and
+is rejected unless ``--self-test`` or ``API_GUARDRAIL_TEST_MODE=1`` is active.
 """
 
 from __future__ import annotations
@@ -19,9 +21,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import threading
+import urllib.request
 import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +37,7 @@ from api_price import llm_cost_from_tokens, per_call_cost
 
 DEFAULT_PORT = 8787
 MAX_BODY = 64 * 1024
+TEST_MODE_ENV = "API_GUARDRAIL_TEST_MODE"
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 RISK_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
@@ -576,6 +581,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>API call guardrail — daily totals</title>
 <style>
   :root{
@@ -605,8 +611,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
        -webkit-mask-image:radial-gradient(1100px 560px at 50% -4%,#000 0%,transparent 76%);
        mask-image:radial-gradient(1100px 560px at 50% -4%,#000 0%,transparent 76%)}
   body>*{position:relative;z-index:1}
-  h1{font-size:19px;margin:0;letter-spacing:.3px;font-weight:650}
-  .sub{color:var(--fg2);font-size:12.5px;margin-top:3px}
+  h1{font-size:19px;margin:0;letter-spacing:.3px;font-weight:650;line-height:1.3;overflow-wrap:anywhere}
+  .sub{color:var(--fg2);font-size:12.5px;margin-top:3px;overflow-wrap:anywhere}
   header{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;
          flex-wrap:wrap;padding:16px 20px;margin-bottom:20px;border-radius:20px;
          background:
@@ -618,7 +624,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   header::after{content:"";position:absolute;left:12%;right:12%;top:0;height:1px;
          background:linear-gradient(90deg,transparent,rgba(255,255,255,.65),transparent);
          opacity:.5;pointer-events:none}
-  .brand{display:flex;gap:12px;align-items:center}
+  .brand{display:flex;gap:12px;align-items:center;min-width:0}
+  .brand>div{min-width:0}
   .brandmark{width:26px;height:26px;border-radius:7px;display:grid;place-items:center;flex:none;
          background:linear-gradient(140deg,var(--accent2),var(--accent) 55%,#0e6d72);
          box-shadow:0 0 18px rgba(0,246,255,.45);color:#04211f;font-weight:800;font-size:11px;
@@ -640,14 +647,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
   input:hover,select:hover,button:hover{border-color:var(--accent);
         box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 0 18px rgba(0,246,255,.28)}
   input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin-bottom:20px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr));gap:14px;margin-bottom:20px}
   .card{background:
           radial-gradient(140% 110% at 6% -40%, rgba(255,255,255,.20), transparent 46%),
           radial-gradient(90% 80% at 100% 130%, rgba(0,246,255,.10), transparent 58%),
           linear-gradient(160deg, rgba(255,255,255,.055), rgba(20,16,17,.60));
         border:1px solid var(--glass-line);border-radius:20px;padding:16px 18px;
         -webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
-        box-shadow:var(--glass-shadow);position:relative;overflow:hidden;
+        box-shadow:var(--glass-shadow);position:relative;overflow:hidden;min-width:0;
         transition:transform .25s ease,box-shadow .25s ease}
   .card::after{content:"";position:absolute;left:14%;right:14%;top:0;height:1px;
         background:linear-gradient(90deg,transparent,rgba(255,255,255,.7),transparent);
@@ -668,18 +675,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
          -webkit-backdrop-filter:var(--glass-blur);backdrop-filter:var(--glass-blur);
          box-shadow:var(--glass-shadow)}
   .tablewrap{overflow-x:auto;min-width:0}
-  h2{font-size:13px;margin:0 0 14px;color:var(--accent3);text-transform:uppercase;letter-spacing:.9px;font-weight:600}
-  table{width:100%;border-collapse:collapse;font-size:13px;min-width:980px}
+  h2{font-size:13px;margin:0 0 14px;color:var(--accent3);text-transform:uppercase;letter-spacing:.9px;font-weight:600;overflow-wrap:anywhere}
+  table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px;min-width:1180px}
   th{text-align:left;color:var(--fg2);font-weight:600;font-size:11px;text-transform:uppercase;
-     letter-spacing:.7px;padding:7px 9px;border-bottom:1px solid var(--line2);white-space:nowrap}
+     letter-spacing:.7px;padding:7px 9px;border-bottom:1px solid var(--line2);
+     white-space:normal;overflow-wrap:anywhere}
+  th:nth-child(1){width:17%}
+  th:nth-child(2){width:22%}
+  th:nth-child(3){width:12%}
+  th:nth-child(4){width:13%}
+  th:nth-child(5){width:13%}
+  th:nth-child(6){width:10%}
+  th:nth-child(7){width:13%}
   td{padding:8px 9px;border-bottom:1px solid rgba(0,246,255,.08);font-variant-numeric:tabular-nums;
-     text-align:left;vertical-align:top;overflow-wrap:anywhere}
+     text-align:left;vertical-align:top;overflow-wrap:anywhere;word-break:break-word}
   td:first-child{font-family:var(--mono);font-size:12.5px;color:#dff9fb}
   tr:last-child td{border-bottom:none}
   tr:hover td{background:rgba(0,246,255,.055)}
-  .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
-  .price{white-space:nowrap;padding-right:26px}
-  .cost{padding-left:18px}
+  .num{text-align:right;font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
+  .price{white-space:normal;padding-right:12px;overflow-wrap:anywhere;word-break:break-word}
+  .cost{padding-left:12px}
   .mono{font-family:var(--mono);font-size:12px;color:#cfe9ee}
   .pill{display:inline-block;border-radius:999px;padding:2px 8px;font-size:10.5px;font-weight:700;
         letter-spacing:.3px;white-space:nowrap}
@@ -691,6 +706,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .env{color:var(--fg2);font-size:11px}.env.production{color:#ff9aaa}.env.test{color:var(--accent3)}
   .risk-reason{max-width:420px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
     overflow:hidden;overflow-wrap:anywhere;line-height:1.35}
+  .panel-note{color:var(--fg3);font-size:11.5px;line-height:1.45;margin:-6px 0 12px;overflow-wrap:anywhere}
   .empty{color:var(--fg3);text-align:center;padding:34px 10px;font-size:13px}
   .banner{border-radius:12px;padding:11px 14px;margin-bottom:18px;font-size:12.5px;
           border:1px solid rgba(255,176,32,.3);background:rgba(255,176,32,.08);color:#f5d58a;
@@ -707,16 +723,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   @media(max-width:1400px){
     .tablewrap{overflow:visible}
-    table{min-width:0}
+    table{min-width:0;table-layout:auto}
     thead{display:none}
     tbody{display:grid;gap:12px}
-    tbody tr{display:block;padding:12px 14px;border:1px solid rgba(255,255,255,.11);
+    tbody tr{display:block;min-width:0;padding:12px 14px;border:1px solid rgba(255,255,255,.11);
       border-radius:14px;background:rgba(255,255,255,.035)}
     tbody tr:hover{background:rgba(0,246,255,.055)}
-    tbody td{display:block;padding:7px 0;border-bottom:none;font-size:12px;
-      text-align:left;overflow-wrap:anywhere}
+    tbody td{display:block;min-width:0;padding:7px 0;border-bottom:none;font-size:12px;
+      text-align:left;overflow-wrap:anywhere;word-break:break-word}
     tbody td::before{content:attr(data-label);display:block;color:var(--fg3);font-size:10px;
-      font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:4px}
+      font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:4px;
+      overflow-wrap:anywhere}
     tbody td.num,tbody td.price{text-align:left;white-space:normal}
     tbody td.cost{padding-left:0}
     .risk-reason{max-width:none;display:block;overflow:visible;-webkit-line-clamp:unset}
@@ -734,6 +751,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   @media(max-width:520px){
     tbody tr{padding:10px 11px}
     tbody td{font-size:11.5px}
+    .controls{align-items:stretch}
+    .controls .sub{flex-basis:100%}
+    #day{flex:1 1 100%;width:100%}
+    #refresh{width:100%}
   }
 </style>
 </head>
@@ -765,6 +786,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </div>
 <div class="panel">
   <h2>Daily API call totals</h2>
+  <div class="panel-note">One row per API type on wide screens; one full-width card per type when the view is narrow or zoomed.</div>
   <div class="tablewrap">
     <table>
       <thead><tr><th>API type</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th>unit price</th><th class="num" id="costHead">estimated cost · selected day</th><th>core call logic</th></tr></thead>
@@ -887,7 +909,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.11.1"
+    server_version = "api-call-guardrail/2.12.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -917,7 +939,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if parsed.path == "/api/health":
-            self._json(200, {"ok": True, "day": today_local()})
+            self._json(200, {
+                "ok": True,
+                "day": today_local(),
+                "root": str(self.root.resolve()),
+                "self_test": bool(self.server.self_test),  # type: ignore[attr-defined]
+                "version": self.server_version,
+            })
             return
         if parsed.path == "/api/state":
             query = parse_qs(parsed.query)
@@ -960,6 +988,49 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._json(200 if ok else 400, {"ok": ok, "message": message, "day": today_local()})
 
 
+def probe_dashboard(port: int, timeout: float = 0.2) -> Optional[Dict[str, Any]]:
+    """Return the health payload for a local dashboard, or None when absent."""
+    url = f"http://127.0.0.1:{port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            if response.status != 200:
+                return None
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) and payload.get("ok") is True else None
+
+
+def find_existing_dashboard(root: Path, port: int, self_test: bool = False) -> Optional[str]:
+    """Find a healthy dashboard for this project, including a later fallback port."""
+    expected_root = os.path.normcase(str(root.resolve()))
+    for candidate in range(port, port + 40):
+        payload = probe_dashboard(candidate)
+        if payload is None:
+            continue
+        raw_root = payload.get("root")
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            continue
+        try:
+            same_root = os.path.normcase(str(Path(raw_root).resolve())) == expected_root
+        except (OSError, ValueError):
+            same_root = False
+        if same_root and bool(payload.get("self_test")) is bool(self_test):
+            return f"http://127.0.0.1:{candidate}/"
+    return None
+
+
+def open_dashboard(url: str) -> bool:
+    """Open a new browser window (or a new tab) for the dashboard URL."""
+    for opener in (webbrowser.open_new, webbrowser.open):
+        try:
+            if opener(url):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def make_server(root: Path, port: int, self_test: bool = False) -> DashboardServer:
     last: Optional[OSError] = None
     for candidate in range(port, port + 40):
@@ -975,9 +1046,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--root", default=".", help="project root (default: current directory)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--self-test", action="store_true", help="read/write .api-guardrail/temp/selfcheck instead of the real daily ledger")
-    parser.add_argument("--no-open", action="store_true", help="do not open a browser")
+    parser.add_argument("--reuse", action="store_true", help="open an already-running dashboard for this project instead of starting another")
+    parser.add_argument("--no-open", action="store_true", help="do not open a browser (automated tests only)")
     args = parser.parse_args(argv)
+    if args.no_open and not args.self_test and os.environ.get(TEST_MODE_ENV) != "1":
+        print(
+            "--no-open is reserved for automated tests; run with --reuse so the browser opens",
+            file=sys.stderr,
+        )
+        return 2
     root = Path(args.root).resolve()
+    if args.reuse:
+        existing = find_existing_dashboard(root, args.port, args.self_test)
+        if existing:
+            print(f"API guardrail dashboard already running: {existing}")
+            if not args.no_open and not open_dashboard(existing):
+                print(f"Could not open a browser; open {existing}", file=sys.stderr)
+            return 0
     try:
         server = make_server(root, args.port, args.self_test)
     except OSError as exc:
@@ -987,11 +1072,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     url = f"http://127.0.0.1:{port}/"
     print(f"API guardrail dashboard: {url}")
     print("Press Ctrl+C to stop. Daily totals only; no data leaves this machine.")
-    if not args.no_open:
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
+    if not args.no_open and not open_dashboard(url):
+        print(f"Could not open a browser; open {url}", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
