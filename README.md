@@ -21,6 +21,10 @@ npx --allow-git=all -y github:Y-Chase/api-call-guardrail update
 (`EALLOWGIT`); npm versions that predate the setting ignore it. To drop the flag, run
 `npm config set allow-git=all` once.
 
+The coding agent never upgrades silently: inside a project it runs the read-only check at the
+start of every session, and when a newer release exists it opens a prompt with the installed and
+remote versions; `update` only runs after you choose **Upgrade now**.
+
 `--check` reports whether an update exists without writing anything, `--dir <path>` targets one
 specific copy, and `--help` lists every flag. It finds project installs
 (`./.agents/skills/api-call-guardrail`), agent junctions (`./.claude/skills/api-call-guardrail`),

@@ -13,7 +13,7 @@ description: >
   incremental scan and explicit confirmation before every execution; force-open the local daily
   dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
-version: 2.13.2
+version: 2.13.3
 ---
 
 # API Call Guardrail
@@ -36,6 +36,19 @@ version: 2.13.2
 > partial scan is never permission to continue with regex-only discovery. This is a required
 > action, not a documentation suggestion: many readers skip installation sections, so you must
 > execute it yourself.
+>
+> **SKILL INSTALL / UPDATE GATE — AT THE START OF EVERY SESSION.**
+>
+> If this skill is missing from the current project, install it yourself — never ask the user to
+> copy files:
+> `npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-guardrail`.
+> Then run the read-only version check before the first guarded task:
+> `npx --allow-git=all -y github:Y-Chase/api-call-guardrail check`. When it reports a newer
+> version, you must open a blocking user prompt (GitHub Copilot: the ask-questions tool;
+> Claude Code: `AskUserQuestion`; other hosts: a direct question) that shows the installed and
+> remote versions and offers **Upgrade now** / **Later**. The user decides; never upgrade
+> silently, never skip the prompt, and never let a failed check block real work. Full rules are
+> in "Skill installation and self-update" below.
 >
 > **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
@@ -125,6 +138,9 @@ version: 2.13.2
 > 12. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >     project path, scan times, and daily totals, so the next task starts from the same
 >     discipline.
+> 13. At the start of every session, check this skill for a newer release; when one exists, open
+>     a blocking prompt with the installed and remote versions and let the user choose **Upgrade
+>     now** or **Later**. Never upgrade silently.
 > <!-- api-call-guardrail:end -->
 > ```
 >
@@ -160,6 +176,67 @@ generated inside the project under `.api-guardrail/`:
 All executable examples live in `scripts/`. Use them as templates for the project under
 guardrail; do not copy code fragments into a second implementation unless the project's
 runtime requires an adapter.
+
+### Skill installation and self-update
+
+The skill lives in one GitHub repository and is distributed through the skills CLI. Install it
+with the command below — do not copy the folder by hand, because `skills-lock.json` is what
+keeps `npx skills check`/`list` accurate:
+
+```bash
+npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-guardrail
+```
+
+That writes the canonical copy to `.agents/skills/api-call-guardrail/`, links the host agent's
+folder (for example `.claude/skills/api-call-guardrail`), and records the source in
+`skills-lock.json`. Add `-g` for a user-global install. After installing, run the scan-tool
+setup gate above before the first scan.
+
+#### Version check — read-only, once per session
+
+At the start of every session, before the first guarded task, and again before the final report
+of a long multi-step task, run:
+
+```bash
+npx --allow-git=all -y github:Y-Chase/api-call-guardrail check
+```
+
+`--allow-git=all` is required because npm 11.6+ refuses to fetch git dependencies unless git is
+allowed (`EALLOWGIT`); older npm versions ignore the flag. `check` writes nothing. Exit codes:
+`0` up to date, `1` update available (or a copy skipped), `2` error, `3` no installed copy
+found. Add `--json` for machine-readable output, `-g`/`-p` to limit scope, and `--dir <path>`
+for one copy. Do not run the check more than once per hour per project; reuse the result stored
+in the registry's `skill_update` block.
+
+#### Update gate — the user decides, never the agent
+
+An update overwrites installed files, so it is never silent and never automatic. When the check
+reports a newer remote version:
+
+1. Stop before continuing the guarded task and open a blocking prompt through the host agent's
+   question UI — GitHub Copilot: the ask-questions tool; Claude Code: `AskUserQuestion`; any
+   other host: a direct question in the reply. A sentence in normal output is not a prompt.
+2. Show the installed version, the remote version, and a short summary of the change. Offer two
+   choices: **Upgrade now** and **Later**.
+3. **Upgrade now** — run:
+   ```bash
+   npx --allow-git=all -y github:Y-Chase/api-call-guardrail update
+   ```
+   Wait for it to finish, then record the new version in `skill_update`, re-read the updated
+   `SKILL.md` (its rules may have changed), re-run `setup_scan_tools.py --check`, upgrade the
+   scan toolchain if the pinned versions changed, and continue the original task. The previous
+   copy is kept under `<tmp>/api-call-guardrail-backup/<timestamp>-api-call-guardrail/`.
+4. **Later** — continue with the installed version, store `deferred_version` and `checked_at` in
+   `skill_update`, do not ask again in the same session, and ask again next session.
+5. Never upgrade or downgrade without an explicit user choice, and never hide an available
+   update. If the user asks for a preview, run `update --dry-run` first.
+6. Exit `2` — report the exact error and continue with the installed copy; the check must never
+   block real work. Exit `3` — the skill is running from a raw checkout or an unmanaged copy;
+   skip the gate and say so.
+
+Other flags: `--dir <path>` (one copy), `--repo <owner/repo>` (fork), `--ref <branch|tag|sha>`,
+`--from <dir>` (reviewed checkout), `-f, --force` (same-version drift or downgrade),
+`--no-backup`, `--no-prune`, `-q`, `--json`.
 
 ### Scan tool inventory — what each engine does
 
@@ -847,9 +924,19 @@ existing record; do not erase previously approved entries.
       "node_runtime": "22.14.0"
     }
   },
+  "skill_update": {
+    "checked_at": "2026-11-29T10:00:00Z",
+    "installed_version": "2.13.3",
+    "remote_version": "2.13.3",
+    "status": "up_to_date",
+    "deferred_version": null
+  },
   "policy": {
     "require_explicit_confirmation": true,
     "show_pre_run_table": true,
+    "check_skill_update_each_session": true,
+    "prompt_before_skill_update": true,
+    "never_auto_update_without_user_choice": true,
     "prefer_production_single_call_then_mock": true,
     "production_initial_calls_before_mock": 1,
     "require_explicit_decline_for_production_repeats": true,
@@ -890,7 +977,8 @@ existing record; do not erase previously approved entries.
       "Never store or print a secret value.",
       "Never invent a price or show an unknown price as zero.",
       "Run a full scan at onboarding and a fresh incremental scan before every execution; cross-validate Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence; record dependency-cruiser module relationships separately.",
-      "Do not run when a mandatory scan engine is missing or the scan is partial; fix the toolchain first."
+      "Do not run when a mandatory scan engine is missing or the scan is partial; fix the toolchain first.",
+      "Check for a newer skill release at the start of every session; when one exists, open a blocking prompt with the installed and remote versions and let the user choose Upgrade now or Later; never upgrade silently."
     ]
   }
 }
