@@ -40,7 +40,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.13.7
+## What the skill does — v2.13.8
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
@@ -175,11 +175,11 @@ candidates are never discarded just because one channel missed them.
     attempt 101. User approval for more calls must not remove or raise this guard; this is true
     for test and production keys.
 11. **Count actual attempts** into a daily ledger, run once, and report **daily cumulative**
-    totals by API type. Immediately after every instrumented program exits, force the local
-    dashboard open with `dashboard_template.py --root . --reuse`; the command reuses or starts
-    the panel in the background, opens a new browser window/tab, and returns instead of
-    blocking. Never use `--no-open` for a real run and never substitute a URL in text for the
-    browser panel. Token-priced calls use a counted `start`
+    totals by API type. Immediately after every instrumented program exits, run the local
+    dashboard with `dashboard_template.py --root . --reuse`; the command reuses or starts the
+    panel in the background and returns instead of blocking. The page refreshes itself every 3
+    seconds; it is reopened only when the user closed it. Never use `--no-open` for a real run
+    and never substitute a URL in text for the browser panel. Token-priced calls use a counted `start`
     event before the request and a matching `finish` event after the response, so provider
     token usage is attached without counting the call twice. There are no per-run call totals.
     A run stopped by the 100-call guard is reported as truncated and partial.
@@ -317,13 +317,17 @@ python skills/api-call-guardrail/scripts/dashboard_template.py --root . --reuse
 ```
 
 `--reuse` always returns: it reuses the running dashboard, or starts a detached background
-process, waits for the local health endpoint, opens the browser, prints the URL and log path,
-and exits 0. On Windows the background server runs under `pythonw.exe` with
-`CREATE_NO_WINDOW` and a hidden startup window, so no console window is shown. On macOS/Linux
-it uses a new session via `start_new_session=True` with redirected stdio, so no terminal window
-is created and closing the parent shell does not stop it. It must never be left running in a
-foreground terminal; `--stop` terminates the dashboard for the project when it is no longer
-needed. The default browser action creates a new
+process, waits for the local health endpoint, opens the browser when needed, prints the URL and
+log path, and exits 0. The real dashboard listens on `8787`, the self-test dashboard on `8788`;
+the actual port is recorded in `.api-guardrail/temp/dashboard.json` (real) or
+`dashboard-self-test.json` (self-test) and reused after a restart.
+The page auto-refreshes every 3 seconds, so `--reuse` does not open another tab while a page is
+connected; if the user closed the page, the next run opens it again. On Windows the background
+server runs under `pythonw.exe` with `CREATE_NO_WINDOW` and a hidden startup window, so no
+console window is shown. On macOS/Linux it uses a new session via `start_new_session=True` with
+redirected stdio, so no terminal window is created and closing the parent shell does not stop
+it. It must never be left running in a foreground terminal; `--stop` terminates the dashboard
+for the project when it is no longer needed. The default browser action creates a new
 window/tab at `http://127.0.0.1:8787/` (or the next free local port). `--no-open` is rejected
 outside explicit test mode (`--self-test` or `API_GUARDRAIL_TEST_MODE=1`); it is never valid for
 a guarded run. If the OS browser cannot open, the agent must open the printed URL with its
@@ -385,8 +389,8 @@ local-only binding, browser force-open gate, and registry fields must remain.
   matching `finish` event after the response; the finish event never increments the count.
 - Actual reporting is daily, never per-run.
 - After every instrumented program exits, the agent runs the dashboard with `--reuse` and
-  force-opens a new browser window/tab. `--no-open` is reserved for automated tests, and a URL
-  in text is not a substitute for the panel.
+  ensures its page is open and refreshing (reopening it only if the user closed it). `--no-open`
+  is reserved for automated tests, and a URL in text is not a substitute for the panel.
 - The dashboard shows one row per API type on wide screens and one full-width card per type
   when narrow or zoomed; fixed columns, wrapped values, and zero horizontal page overflow keep
   text from crowding at any zoom level.

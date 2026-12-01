@@ -297,6 +297,18 @@ def check_registry_example() -> None:
         "ProxyHandler({})" in dashboard_source and "LOCAL_OPENER.open" in dashboard_source,
         "dashboard health probes bypass HTTP proxies",
     )
+    require(
+        "DEFAULT_SELF_TEST_PORT = 8788" in dashboard_source,
+        "self-test dashboard has a stable dedicated port",
+    )
+    require(
+        'allow_reuse_address = os.name != "nt"' in dashboard_source,
+        "Windows does not allow duplicate dashboard port binding",
+    )
+    require(
+        "setInterval(load,3000)" in dashboard_source,
+        "dashboard page auto-refreshes",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -433,13 +445,24 @@ def check_dashboard_nonblocking() -> None:
                         "Windows background dashboard uses pythonw.exe",
                     )
 
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=1) as response:
+                response.read()
+            payload = health(port)
+            require(
+                payload.get("page_connected") is True,
+                "health reports a connected/refreshing page",
+            )
+
             second_started = time.monotonic()
             second = subprocess.run(
                 [*base, "--reuse", "--no-open"],
                 text=True, capture_output=True, env=env, timeout=30, check=False,
             )
             require(second.returncode == 0, "second --reuse exits 0", second.stderr[-800:])
-            require("already running" in second.stdout, "second --reuse reuses the server")
+            require(
+                "already open and refreshing" in second.stdout,
+                "second --reuse refreshes instead of opening another tab",
+            )
             require(
                 time.monotonic() - second_started < 10,
                 "second --reuse returns quickly",

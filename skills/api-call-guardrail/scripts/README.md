@@ -120,11 +120,15 @@ python scripts/dashboard_template.py --root . --reuse
 Run this immediately after every instrumented program exits, including failures and hard-stop
 exits. `--reuse` always returns: it reuses an already-running dashboard for this project, or
 starts one as a detached background process, waits for its health endpoint, opens the browser,
-prints the URL and log path, and exits 0. On Windows the detached server uses `pythonw.exe`
-with `CREATE_NO_WINDOW`, so no console window appears. On macOS/Linux it uses
-`start_new_session=True` with redirected stdio, so no terminal window appears and the parent
-shell can close safely. Do not leave it in a foreground terminal; use `--stop` to terminate
-the dashboard when it is no longer needed. The default action opens a new
+prints the URL and log path, and exits 0. The real dashboard uses port `8787`, the self-test
+dashboard uses `8788`; the actual port is stored in `.api-guardrail/temp/dashboard.json`
+(real) or `dashboard-self-test.json` (self-test) and reused after a restart. The page refreshes itself every 3 seconds, so `--reuse` does not open
+another tab while a page is connected; if the page was closed, the next run reopens it. On
+Windows the detached server uses `pythonw.exe` with `CREATE_NO_WINDOW`, so no console window
+appears, and `SO_REUSEADDR` is disabled so two processes cannot bind the same port. On
+macOS/Linux it uses `start_new_session=True` with redirected stdio, so no terminal window
+appears and the parent shell can close safely. Do not leave it in a foreground terminal; use
+`--stop` to terminate the dashboard when it is no longer needed. The default action opens a new
 browser window/tab on the local URL. **Do not use `--no-open` for a guarded run**; it exists only
 for automated tests and is rejected unless `--self-test` is active or
 `API_GUARDRAIL_TEST_MODE=1` is explicitly set. If the OS browser cannot launch, open the printed

@@ -41,6 +41,7 @@ from urllib.parse import parse_qs, urlparse
 from api_price import llm_cost_from_tokens, per_call_cost
 
 DEFAULT_PORT = 8787
+DEFAULT_SELF_TEST_PORT = 8788
 MAX_BODY = 64 * 1024
 TEST_MODE_ENV = "API_GUARDRAIL_TEST_MODE"
 # Never send 127.0.0.1 health probes through an HTTP proxy.
@@ -907,16 +908,20 @@ setInterval(load,3000);
 
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second process bind the same port and
+    # shadow the running dashboard, so only use it on POSIX (TIME_WAIT).
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
 
     def __init__(self, address: Tuple[str, int], root: Path, self_test: bool = False):
         self.root = root
         self.self_test = self_test
+        self.last_heartbeat = 0.0
         super().__init__(address, DashboardHandler)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.13.7"
+    server_version = "api-call-guardrail/2.13.8"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -943,6 +948,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/":
+            self.server.last_heartbeat = time.time()  # type: ignore[attr-defined]
             self._send(200, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if parsed.path == "/api/health":
@@ -953,10 +959,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "self_test": bool(self.server.self_test),  # type: ignore[attr-defined]
                 "pid": os.getpid(),
                 "executable": sys.executable,
+                "page_connected": (time.time() - float(getattr(self.server, "last_heartbeat", 0.0))) < 10,
                 "version": self.server_version,
             })
             return
         if parsed.path == "/api/state":
+            self.server.last_heartbeat = time.time()  # type: ignore[attr-defined]
             query = parse_qs(parsed.query)
             requested = (query.get("day") or [""])[0]
             if requested and not valid_day(requested):
@@ -1023,13 +1031,14 @@ def dashboard_matches(payload: Optional[Dict[str, Any]], root: Path, self_test: 
     return same_root and bool(payload.get("self_test")) is bool(self_test)
 
 
-def dashboard_state_path(root: Path) -> Path:
-    return root / ".api-guardrail" / "temp" / "dashboard.json"
+def dashboard_state_path(root: Path, self_test: bool = False) -> Path:
+    name = "dashboard-self-test.json" if self_test else "dashboard.json"
+    return root / ".api-guardrail" / "temp" / name
 
 
 def read_dashboard_state(root: Path, self_test: bool) -> Optional[str]:
     try:
-        data = json.loads(dashboard_state_path(root).read_text(encoding="utf-8-sig"))
+        data = json.loads(dashboard_state_path(root, self_test).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or bool(data.get("self_test")) is not bool(self_test):
@@ -1047,7 +1056,7 @@ def read_dashboard_state(root: Path, self_test: bool) -> Optional[str]:
 
 
 def write_dashboard_state(root: Path, port: int, self_test: bool) -> Path:
-    path = dashboard_state_path(root)
+    path = dashboard_state_path(root, self_test)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "pid": os.getpid(),
@@ -1061,8 +1070,8 @@ def write_dashboard_state(root: Path, port: int, self_test: bool) -> Path:
     return path
 
 
-def clear_dashboard_state(root: Path) -> None:
-    path = dashboard_state_path(root)
+def clear_dashboard_state(root: Path, self_test: bool) -> None:
+    path = dashboard_state_path(root, self_test)
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -1072,6 +1081,11 @@ def clear_dashboard_state(root: Path) -> None:
             path.unlink()
         except OSError:
             pass
+
+
+def remembered_dashboard_port(root: Path, self_test: bool) -> Optional[int]:
+    url = read_dashboard_state(root, self_test)
+    return urlparse(url).port if url else None
 
 
 def find_existing_dashboard(root: Path, port: int, self_test: bool = False) -> Optional[str]:
@@ -1099,10 +1113,10 @@ def open_dashboard(url: str) -> bool:
     return False
 
 
-def dashboard_log_path(root: Path) -> Path:
+def dashboard_log_path(root: Path, self_test: bool = False) -> Path:
     directory = root / ".api-guardrail" / "temp"
     directory.mkdir(parents=True, exist_ok=True)
-    return directory / "dashboard.log"
+    return directory / ("dashboard-self-test.log" if self_test else "dashboard.log")
 
 
 def background_python() -> str:
@@ -1126,10 +1140,10 @@ def spawn_background_dashboard(root: Path, port: int, self_test: bool) -> Option
     if self_test:
         command.append("--self-test")
     try:
-        dashboard_state_path(root).unlink()
+        dashboard_state_path(root, self_test).unlink()
     except OSError:
         pass
-    log_path = dashboard_log_path(root)
+    log_path = dashboard_log_path(root, self_test)
     options: Dict[str, Any] = {
         "cwd": str(root),
         "stdin": subprocess.DEVNULL,
@@ -1211,7 +1225,7 @@ def stop_dashboard(root: Path, port: int, self_test: bool) -> int:
     for _ in range(50):
         if probe_dashboard(target_port) is None:
             try:
-                dashboard_state_path(root).unlink()
+                dashboard_state_path(root, self_test).unlink()
             except OSError:
                 pass
             print(f"API guardrail dashboard stopped: {existing}")
@@ -1234,7 +1248,7 @@ def make_server(root: Path, port: int, self_test: bool = False) -> DashboardServ
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Local daily API call dashboard template")
     parser.add_argument("--root", default=".", help="project root (default: current directory)")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--port", type=int, default=None, help="dashboard port (default: 8787, or 8788 with --self-test)")
     parser.add_argument("--self-test", action="store_true", help="read/write .api-guardrail/temp/selfcheck instead of the real daily ledger")
     parser.add_argument("--reuse", action="store_true", help="open an already-running dashboard for this project, or start one in the background and return")
     parser.add_argument("--stop", action="store_true", help="stop the running dashboard for this project")
@@ -1254,26 +1268,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 2
     root = Path(args.root).resolve()
+    port = args.port if args.port is not None else (
+        DEFAULT_SELF_TEST_PORT if args.self_test else DEFAULT_PORT
+    )
     if args.stop:
-        return stop_dashboard(root, args.port, args.self_test)
+        return stop_dashboard(root, port, args.self_test)
     if args.reuse:
-        existing = find_existing_dashboard(root, args.port, args.self_test)
+        existing = find_existing_dashboard(root, port, args.self_test)
         if existing:
-            print(f"API guardrail dashboard already running: {existing}")
-            if not args.no_open and not open_dashboard(existing):
-                print(f"Could not open a browser; open {existing}", file=sys.stderr)
+            payload = probe_dashboard(urlparse(existing).port or port, timeout=0.3) or {}
+            if payload.get("page_connected"):
+                print(f"API guardrail dashboard is already open and refreshing: {existing}")
+            else:
+                print(f"API guardrail dashboard already running: {existing}")
+                if not args.no_open and not open_dashboard(existing):
+                    print(f"Could not open a browser; open {existing}", file=sys.stderr)
             return 0
-        existing = spawn_background_dashboard(root, args.port, args.self_test)
+        preferred = remembered_dashboard_port(root, args.self_test) or port
+        existing = spawn_background_dashboard(root, preferred, args.self_test)
         if not existing:
             return 1
         print(f"API guardrail dashboard started in the background: {existing}")
-        print(f"Log: {dashboard_log_path(root)}")
+        print(f"Log: {dashboard_log_path(root, args.self_test)}")
         print("The command returned; the dashboard keeps running. Stop it with --stop.")
         if not args.no_open and not open_dashboard(existing):
             print(f"Could not open a browser; open {existing}", file=sys.stderr)
         return 0
     try:
-        server = make_server(root, args.port, args.self_test)
+        server = make_server(root, port, args.self_test)
     except OSError as exc:
         print(f"cannot bind 127.0.0.1: {exc}", file=sys.stderr)
         return 1
@@ -1292,7 +1314,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except KeyboardInterrupt:
         print("\nstopped")
     finally:
-        clear_dashboard_state(root)
+        clear_dashboard_state(root, args.self_test)
         server.server_close()
     return 0
 

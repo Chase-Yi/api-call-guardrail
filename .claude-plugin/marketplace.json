@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Coding-agent guardrail for billable API calls in Python and TypeScript/JavaScript projects, with mandatory AST/regex/Semgrep/dependency-cruiser scans, parameter-based call estimates, production-key one-call-then-mock recommendations with recorded verification completion and explicit-decline overrides, a fixed 100-call execution hard stop for test and production keys, two-phase response-side LLM token accounting, project-scoped agent memory only, pre-run incremental scan gates, separate per-call and LLM token pricing, a host question-tool mandate for every decision, a once-per-API-type price discovery question after the first scan, .env value isolation outside the agent context, SHA-256-verified tool installs with npm lifecycle scripts disabled, a mandatory post-run browser-opened daily dashboard that starts windowless in the background and returns immediately (table/card layouts at every zoom level; --stop shuts it down), preflight + atomic fallback saving for sanitized production mock fixtures (a save failure never repeats the production call), and agent-driven self-install/self-update with a user-approved upgrade prompt.",
-    "version": "2.13.7"
+    "version": "2.13.8"
   },
   "plugins": [
     {
@@ -13,7 +13,7 @@
       "source": "./",
       "skills": ["./skills/api-call-guardrail"],
       "description": "Discover API keys and call types in Python and TypeScript/JavaScript projects with cross-validated AST, regex, and Semgrep call evidence plus a dependency-cruiser module graph; re-scan changed files before every run; estimate calls from real invocation parameters; recommend one production verification call followed by a sanitized mock/replay path, record when verification is complete so later estimates use 0 production calls, and allow repeated production calls only after an explicit decline; hard-stop every instrumented test or production execution at 100 API attempts; assess risk and wasteful calls; attach response-side LLM token usage with two-phase start/finish events; persist the process only to the current project's agent memory document; require call-count confirmation; and force-open a local daily dashboard after every execution; the command starts the dashboard in the background, returns immediately, and keeps a horizontal per-type table on wide screens and full-width per-type cards on narrow or zoomed views.",
-      "version": "2.13.7",
+      "version": "2.13.8",
       "author": {
         "name": "Chase Chen"
       },
