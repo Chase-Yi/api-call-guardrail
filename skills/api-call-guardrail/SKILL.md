@@ -13,6 +13,7 @@ description: >
   incremental scan and explicit confirmation before every execution; force-open the local daily
   dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
+version: 2.13.0
 ---
 
 # API Call Guardrail

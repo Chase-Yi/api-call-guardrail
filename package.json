@@ -1,0 +1,44 @@
+{
+  "name": "api-call-guardrail",
+  "version": "2.13.0",
+  "description": "In-place updater for the api-call-guardrail coding-agent skill: checks GitHub for the newest skill content and overwrites older installed copies, keeping a backup and refreshing skills-lock.json.",
+  "type": "module",
+  "bin": {
+    "api-call-guardrail": "bin/cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "skills/",
+    "tests/",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node tests/updater.e2e.mjs"
+  },
+  "keywords": [
+    "api-call",
+    "coding-agent-skill",
+    "skill-updater",
+    "guardrail",
+    "api-cost",
+    "call-count"
+  ],
+  "author": {
+    "name": "Chase Chen"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Y-Chase/api-call-guardrail.git"
+  },
+  "homepage": "https://github.com/Y-Chase/api-call-guardrail#readme",
+  "bugs": {
+    "url": "https://github.com/Y-Chase/api-call-guardrail/issues"
+  }
+}

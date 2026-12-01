@@ -74,6 +74,29 @@ not evidence of vendor calls or telemetry. To audit offline, inspect `setup_scan
 before running the scan. Mock/self-check traffic uses `API_GUARDRAIL_SELF_TEST=1` and writes
 under `.api-guardrail/temp/selfcheck/`, never the real daily ledger.
 
+## Updater supply chain
+
+The update command is a separate tool that only replaces skill files; it is not part of the
+skill's runtime and it installs nothing:
+
+```bash
+npx -y github:Y-Chase/api-call-guardrail update
+```
+
+| Step | Source | Result |
+|---|---|---|
+| Resolve the package | `github:Y-Chase/api-call-guardrail` (npm git install of the default branch) | `bin/cli.mjs` runs from a cached clone; no npm registry package is used |
+| Download the new skill | `https://codeload.github.com/Y-Chase/api-call-guardrail/tar.gz/<ref>` | the `skills/api-call-guardrail/` subtree only; the rest of the tarball is discarded |
+| Resolve the commit (optional) | `git ls-remote` if a `git` binary exists, otherwise `https://api.github.com/repos/.../commits/<ref>` | recorded in `skills-lock.json`; failure is non-fatal |
+| Write | the detected installed folders | files overwritten in place; files the new version no longer ships are removed |
+| Back up | `<os tmp>/api-call-guardrail-backup/<timestamp>-api-call-guardrail/` | a full copy of the previous folder; disable with `--no-backup` |
+| Lock refresh | `skills-lock.json` next to the project install | only `commit` and `computedHash` (the v3 global `~/.agents/.skill-lock.json` is left to the skills CLI) |
+
+No credentials are used, no environment is modified, and no telemetry is sent. Archive size is
+capped at 64 MB and extraction accepts only relative paths under the skill folder. Pin the
+content by reviewing a checkout and passing `--from <dir>`, or by passing `--ref <tag>`; `--check`
+performs the same download and comparison without writing anything.
+
 ## Files written
 
 | File | Contents |

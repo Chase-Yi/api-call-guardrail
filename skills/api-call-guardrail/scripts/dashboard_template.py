@@ -909,7 +909,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.12.0"
+    server_version = "api-call-guardrail/2.13.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

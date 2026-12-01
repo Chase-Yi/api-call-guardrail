@@ -8,6 +8,21 @@
 npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-guardrail
 ```
 
+## One-line update
+
+Already installed? Upgrade in place — this checks GitHub, compares versions, and overwrites
+only copies that are older (a timestamped backup is kept):
+
+```bash
+npx -y github:Y-Chase/api-call-guardrail update
+```
+
+`--check` reports whether an update exists without writing anything, `--dir <path>` targets one
+specific copy, and `--help` lists every flag. It finds project installs
+(`./.agents/skills/api-call-guardrail`), agent junctions (`./.claude/skills/api-call-guardrail`),
+and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
+then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
+
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
 candidates with Python AST + regex, TypeScript/JavaScript AST + regex, and Semgrep, records
@@ -134,6 +149,12 @@ candidates are never discarded just because one channel missed them.
 ## Contents
 
 ```text
+bin/cli.mjs                    updater CLI behind the one-line update command
+lib/                           updater internals: download, tar reader, target detection,
+                               skills-lock hash, in-place apply, version comparison
+package.json                   npm metadata that makes `npx github:Y-Chase/api-call-guardrail` work
+tests/updater.e2e.mjs          offline end-to-end tests for the updater (`npm test`)
+
 skills/api-call-guardrail/
   SKILL.md                       the complete instructions for the coding agent
   scripts/
@@ -201,6 +222,50 @@ The scanner invokes the AST channels as explicit runtime subprocess calls and ne
 falls back to regex-only discovery. The dashboard is a mandatory post-run step: the agent
 force-opens it in a browser after every instrumented execution, and it is the reference UI for
 daily totals and scan/risk freshness.
+
+### Updating an installed copy
+
+The updater is an npm package in this repository, so `npx` runs it straight from GitHub — it is
+not fetched from an npm registry, and it installs nothing:
+
+```bash
+npx -y github:Y-Chase/api-call-guardrail update
+```
+
+What it does, in order:
+
+1. Finds installed copies: an explicit `--dir`, `skills-lock.json` entries whose source is this
+   repository, the conventional agent folders in every parent of the current directory, and the
+   same folders under the home directory. Junctions/symlinks are resolved to one real folder.
+2. Downloads the skill folder from the newest commit on `main` (codeload tarball, no API token,
+   no `git` required) and reads its `version:` from `SKILL.md` frontmatter.
+3. Compares versions. A newer remote version is written over the installed copy; files the new
+   version no longer ships are removed; the previous folder is copied to
+   `<tmp>/api-call-guardrail-backup/<timestamp>-api-call-guardrail/` first.
+4. Recomputes the `skills-lock.json` `computedHash` (identical algorithm to `npx skills`) so the
+   copy is not reported as locally modified.
+
+| Flag | Effect |
+|---|---|
+| `--check` | Report only; exit `1` when an update exists, `0` when up to date |
+| `-d, --dir <path>` | Skill folder or project root to update; skips discovery |
+| `--repo <owner/repo>` | Different source repository (for a fork) |
+| `-r, --ref <ref>` | Branch, tag, or commit instead of `main` |
+| `--from <dir>` | Use a reviewed local checkout instead of downloading |
+| `-n, --dry-run` | Show what would change; write nothing |
+| `-f, --force` | Overwrite even when the remote is not newer (downgrade or same-version drift) |
+| `--no-backup` / `--no-prune` | Skip the backup copy / keep files the new version dropped |
+| `-g, --global` / `-p, --project` | Limit the scope |
+| `--json` | Machine-readable result for scripts and CI |
+
+Exit codes: `0` ok, `1` update available (with `--check`) or a copy skipped (drift/local-newer),
+`2` error, `3` no installed copy found. `update` never prompts: an older copy is replaced
+directly, and the backup path is printed so the change can be reverted.
+
+If `SKILL.md` has no `version:` field (installs made before 2.13.0), the copy is treated as
+older and updated. A same-version copy whose content differs — upstream changed without a bump,
+or the file was edited locally — is reported as **content drift** and left alone unless
+`--force` is passed. A copy newer than the source is never downgraded without `--force`.
 
 ## Dashboard — mandatory and browser-opened after every run
 
