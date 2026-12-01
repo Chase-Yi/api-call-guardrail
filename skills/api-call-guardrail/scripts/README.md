@@ -118,13 +118,14 @@ python scripts/dashboard_template.py --root . --reuse
 ```
 
 Run this immediately after every instrumented program exits, including failures and hard-stop
-exits. `--reuse` opens an already-running dashboard for this project or starts a new one. If it
-starts a new server, keep it running in a background terminal; if it reuses an existing server,
-the command returns immediately. The default action opens a new browser window/tab on the local
-URL. **Do not use `--no-open` for a guarded run**; it exists only for automated tests and is
-rejected unless `--self-test` is active or `API_GUARDRAIL_TEST_MODE=1` is explicitly set. If the
-OS browser cannot launch, open the printed URL with the host agent's browser and say so. A URL
-in text is not a substitute for the panel.
+exits. `--reuse` always returns: it reuses an already-running dashboard for this project, or
+starts one as a detached background process, waits for its health endpoint, opens the browser,
+prints the URL and log path, and exits 0. Do not leave it in a foreground terminal; use
+`--stop` to terminate the dashboard when it is no longer needed. The default action opens a new
+browser window/tab on the local URL. **Do not use `--no-open` for a guarded run**; it exists only
+for automated tests and is rejected unless `--self-test` is active or
+`API_GUARDRAIL_TEST_MODE=1` is explicitly set. If the OS browser cannot launch, open the printed
+URL with the host agent's browser and say so. A URL in text is not a substitute for the panel.
 
 The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the selected day's
 ledger, and keeps the EPAM dark/cyan liquid-glass presentation. It displays **one row per API

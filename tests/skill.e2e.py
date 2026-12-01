@@ -12,16 +12,21 @@ Covers:
   * the installer verifies the pinned Node SHA-256 and disables npm lifecycle
     scripts;
   * version strings are consistent across every mirror;
-  * the registry example is valid JSON with the new fields.
+  * the registry example is valid JSON with the new fields;
+  * dashboard --reuse starts in the background and returns instead of blocking.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -265,12 +270,88 @@ def check_registry_example() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# 5. Dashboard --reuse must return instead of blocking the agent
+# ---------------------------------------------------------------------------
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def health(port: int) -> dict:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def check_dashboard_nonblocking() -> None:
+    dashboard = SKILL_DIR / "scripts" / "dashboard_template.py"
+    env = os.environ.copy()
+    env["API_GUARDRAIL_TEST_MODE"] = "1"
+    with tempfile.TemporaryDirectory(prefix="acg-dash-e2e-") as temporary:
+        root = Path(temporary)
+        port = free_port()
+        base = [sys.executable, str(dashboard), "--root", str(root), "--port", str(port)]
+        try:
+            started = time.monotonic()
+            result = subprocess.run(
+                [*base, "--reuse", "--no-open"],
+                text=True, capture_output=True, env=env, timeout=30, check=False,
+            )
+            elapsed = time.monotonic() - started
+            require(result.returncode == 0, "dashboard --reuse exits 0", result.stderr[-800:])
+            require(
+                elapsed < 15,
+                "dashboard --reuse returns without blocking",
+                f"took {elapsed:.1f}s",
+            )
+            require(
+                "started in the background" in result.stdout,
+                "dashboard reports a background start",
+            )
+            payload = health(port)
+            require(bool(payload.get("ok")), "background dashboard answers health")
+            require(isinstance(payload.get("pid"), int), "health exposes the dashboard PID")
+
+            second_started = time.monotonic()
+            second = subprocess.run(
+                [*base, "--reuse", "--no-open"],
+                text=True, capture_output=True, env=env, timeout=30, check=False,
+            )
+            require(second.returncode == 0, "second --reuse exits 0", second.stderr[-800:])
+            require("already running" in second.stdout, "second --reuse reuses the server")
+            require(
+                time.monotonic() - second_started < 10,
+                "second --reuse returns quickly",
+            )
+        finally:
+            stop = subprocess.run(
+                [*base, "--stop"],
+                text=True, capture_output=True, env=env, timeout=30, check=False,
+            )
+            require(stop.returncode == 0, "dashboard --stop exits 0", stop.stderr[-800:])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                health(port)
+            except OSError:
+                break
+            time.sleep(0.1)
+        stopped = False
+        try:
+            health(port)
+        except OSError:
+            stopped = True
+        require(stopped, "dashboard stops after --stop")
+
+
 def main() -> int:
     print("api-call-guardrail skill e2e")
     check_env_isolation()
     check_skill_contract()
     check_installer_and_versions()
     check_registry_example()
+    check_dashboard_nonblocking()
     print(f"\nSKILL_E2E_PASS ({checks} checks)")
     return 0
 

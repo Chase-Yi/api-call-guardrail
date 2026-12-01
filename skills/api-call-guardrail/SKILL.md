@@ -13,7 +13,7 @@ description: >
   incremental scan and explicit confirmation before every execution; force-open the local daily
   dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
-version: 2.13.4
+version: 2.13.5
 ---
 
 # API Call Guardrail
@@ -1051,8 +1051,8 @@ existing record; do not erase previously approved entries.
   },
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.13.4",
-    "remote_version": "2.13.4",
+    "installed_version": "2.13.5",
+    "remote_version": "2.13.5",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1512,14 +1512,18 @@ force-open command from the project root:
 python <skill-dir>/scripts/dashboard_template.py --root . --reuse
 ```
 
-`--reuse` opens the already-running dashboard for this project when present; otherwise it
-starts one and opens it. Start a newly launched server in a background terminal and keep it
-alive; when it reuses an existing server the command returns immediately. The default action
-opens a **new browser window** (or tab) with `http://127.0.0.1:<port>/`. Do **not** use
-`--no-open` for a real guarded run, do not merely give the user a URL, and do not skip this
-because a dashboard was opened earlier. If the browser cannot be launched, open the printed URL
-with the host browser and say so; if the dashboard itself cannot start, report the failure and
-do not claim the user saw a panel.
+`--reuse` is non-blocking and must always return: it reuses the running dashboard for this
+project, or starts a detached background process, waits for the local health endpoint, opens
+the browser, prints the URL and log path, and exits 0. Never run the dashboard without
+`--reuse` in a guarded workflow and never keep it in a foreground terminal — a command that
+stays "running" indefinitely is a workflow bug, not a dashboard requirement. If the command
+has not returned within a few seconds, stop waiting and read the printed log; use `--stop` to
+terminate a dashboard that is no longer needed. The default action opens a **new browser
+window** (or tab) with `http://127.0.0.1:<port>/`. Do **not** use `--no-open` for a real guarded
+run, do not merely give the user a URL, and do not skip this because a dashboard was opened
+earlier. If the browser cannot be launched, open the printed URL with the host browser and say
+so; if the dashboard itself cannot start, report the failure and do not claim the user saw a
+panel.
 
 The dashboard serves the EPAM dark/cyan glass UI and reads the project record and selected
 day's ledger. The **Recorded day** control lists only days that contain recorded API calls in
@@ -1576,7 +1580,9 @@ to continue, and each execution is capped independently.
 After the instrumented program exits, regardless of its exit code, run the force-open command
 from the previous section before writing the report or updating project memory:
 
-1. Run `python <skill-dir>/scripts/dashboard_template.py --root . --reuse`.
+1. Run `python <skill-dir>/scripts/dashboard_template.py --root . --reuse` and wait for the
+   command to return. It starts the server detached (or reuses one), opens the browser, and
+   exits; it must not stay in the foreground.
 2. Confirm that a browser window/tab opened to the local dashboard and that the selected day
    shows the execution's API types. Reusing an existing dashboard still requires opening it
    again for this run.
@@ -1700,7 +1706,7 @@ response body in project memory.
 - [ ] The retained copy enforces `MAX_CALLS_PER_EXECUTION = 100` and exits with code `101` before the 101st outbound attempt, even if the user approved more.
 - [ ] The central counter records every outbound attempt in the daily ledger.
 - [ ] LLM types are marked `llm_tokens`, use `begin_api_call`/`finish_api_call` (or Node equivalents) so response-side tokens attach to the counted start event, and use `llm_cost_from_tokens` or `llm_cost_from_text`—not `per_call_cost`.
-- [ ] After the execution, `dashboard_template.py --root . --reuse` was run and a browser window/tab was force-opened; `--no-open` was not used and a URL in text was not treated as sufficient.
+- [ ] After the execution, `dashboard_template.py --root . --reuse` was run, the command returned (background server), and a browser window/tab was force-opened; `--no-open` was not used and a URL in text was not treated as sufficient.
 - [ ] The dashboard shows one row per API type (wide view) or one full-width card per API type (narrow/zoomed view) without horizontal page overflow, squeezed text, or overlapping fields.
 - [ ] The post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.

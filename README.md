@@ -31,7 +31,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.13.4
+## What the skill does — v2.13.5
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
@@ -162,9 +162,10 @@ candidates are never discarded just because one channel missed them.
     for test and production keys.
 11. **Count actual attempts** into a daily ledger, run once, and report **daily cumulative**
     totals by API type. Immediately after every instrumented program exits, force the local
-    dashboard open with `dashboard_template.py --root . --reuse`; this reuses or starts the
-    panel and opens a new browser window/tab. Never use `--no-open` for a real run and never
-    substitute a URL in text for the browser panel. Token-priced calls use a counted `start`
+    dashboard open with `dashboard_template.py --root . --reuse`; the command reuses or starts
+    the panel in the background, opens a new browser window/tab, and returns instead of
+    blocking. Never use `--no-open` for a real run and never substitute a URL in text for the
+    browser panel. Token-priced calls use a counted `start`
     event before the request and a matching `finish` event after the response, so provider
     token usage is attached without counting the call twice. There are no per-run call totals.
     A run stopped by the 100-call guard is reported as truncated and partial.
@@ -301,9 +302,10 @@ From the project root, immediately after every instrumented program exits (succe
 python skills/api-call-guardrail/scripts/dashboard_template.py --root . --reuse
 ```
 
-`--reuse` opens an already-running dashboard for this project, or starts one if absent. When it
-starts a new server, run it in a background terminal and keep it alive; when it reuses an
-existing server the command returns immediately. The default browser action creates a new
+`--reuse` always returns: it reuses the running dashboard, or starts a detached background
+process, waits for the local health endpoint, opens the browser, prints the URL and log path,
+and exits 0. It must never be left running in a foreground terminal; `--stop` terminates the
+dashboard for the project when it is no longer needed. The default browser action creates a new
 window/tab at `http://127.0.0.1:8787/` (or the next free local port). `--no-open` is rejected
 outside explicit test mode (`--self-test` or `API_GUARDRAIL_TEST_MODE=1`); it is never valid for
 a guarded run. If the OS browser cannot open, the agent must open the printed URL with its
