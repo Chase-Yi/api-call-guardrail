@@ -160,6 +160,12 @@ def check_skill_contract() -> None:
         ("use_host_question_tool_when_available", "question-tool policy flag"),
         ("ask_price_once_per_api_type_after_first_scan", "price policy flag"),
         ("isolate_env_values_from_agent_context", "env isolation policy flag"),
+        ("mock_fixture.py preflight", "fixture preflight instruction"),
+        ("mock_fixture.py save", "fixture save instruction"),
+        ("mock_fixture_status", "fixture status field"),
+        ("never_repeat_verification_call_after_fixture_save_failure", "no-recall policy flag"),
+        ("pythonw.exe", "windowless dashboard interpreter"),
+        ("CREATE_NO_WINDOW", "windowless dashboard creation flag"),
     ]
     for needle, label in required:
         require(needle in text, f"SKILL.md: {label}")
@@ -246,8 +252,16 @@ def check_registry_example() -> None:
         "use_host_question_tool_when_available",
         "never_request_secrets_in_chat",
         "isolate_env_values_from_agent_context",
+        "preflight_mock_fixture_before_production_call",
+        "atomic_fixture_write_with_fallback",
+        "record_verification_call_even_if_fixture_save_fails",
+        "never_repeat_verification_call_after_fixture_save_failure",
     ):
         require(policy.get(key) is True, f"registry policy sets {key}")
+    require(
+        registry["keys"][0]["production_decision"].get("mock_fixture_status") == "not_saved",
+        "registry example records mock_fixture_status",
+    )
     require(
         "skill_update" in registry,
         "registry example keeps the skill_update block",
@@ -268,10 +282,94 @@ def check_registry_example() -> None:
         "secret_isolation: {" in node_scanner,
         "TypeScript scanner marks env values as not emitted",
     )
+    require(
+        (SKILL_DIR / "scripts" / "mock_fixture.py").is_file(),
+        "mock fixture helper is shipped",
+    )
 
 
 # ---------------------------------------------------------------------------
-# 5. Dashboard --reuse must return instead of blocking the agent
+# 5. Mock fixtures: preflight, sanitize, atomic save, fallback
+# ---------------------------------------------------------------------------
+def check_mock_fixture_helper() -> None:
+    helper = SKILL_DIR / "scripts" / "mock_fixture.py"
+    secret = "sk-live-FIXTURE-SECRET-1234567890"
+    payload = {
+        "api_key": secret,
+        "headers": {"Authorization": f"Bearer {secret}"},
+        "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+        "items": [{"id": 1, "text": "ok"}],
+    }
+    with tempfile.TemporaryDirectory(prefix="acg-fixture-e2e-") as temporary:
+        root = Path(temporary)
+        source = root / "raw-response.json"
+        source.write_text(json.dumps(payload), encoding="utf-8")
+
+        preflight = subprocess.run(
+            [sys.executable, str(helper), "preflight", "--root", str(root)],
+            text=True, capture_output=True, check=False,
+        )
+        require(preflight.returncode == 0, "mock fixture preflight exits 0", preflight.stderr[-800:])
+        details = json.loads(preflight.stdout)
+        require(details.get("status") == "ok", "mock fixture preflight reports a writable destination")
+
+        saved = subprocess.run(
+            [sys.executable, str(helper), "save", "--root", str(root),
+             "--name", "chat-verification.json", "--input", str(source), "--sanitize"],
+            text=True, capture_output=True, check=False,
+        )
+        require(saved.returncode == 0, "mock fixture save exits 0", saved.stderr[-800:])
+        result = json.loads(saved.stdout)
+        target = Path(result["path"])
+        require(result.get("status") == "saved", "mock fixture save reports saved")
+        require(target.is_file(), "mock fixture file exists")
+        require("mocks" in target.parts, "mock fixture lands in a mocks directory")
+        stored_text = target.read_text(encoding="utf-8")
+        stored = json.loads(stored_text)
+        require(secret not in stored_text, "fixture save redacts the secret value")
+        require(stored["api_key"] == "<redacted>", "fixture save redacts api_key")
+        require(
+            stored["headers"]["Authorization"] == "<redacted>",
+            "fixture save redacts Authorization",
+        )
+        require(
+            stored["usage"]["prompt_tokens"] == 12
+            and stored["usage"]["completion_tokens"] == 3,
+            "fixture sanitizer keeps token-usage fields",
+        )
+
+    # A blocked primary directory must fall back instead of failing the run.
+    with tempfile.TemporaryDirectory(prefix="acg-fixture-fallback-") as temporary:
+        root = Path(temporary)
+        (root / ".api-guardrail").mkdir()
+        (root / ".api-guardrail" / "mocks").write_text("blocked", encoding="utf-8")
+        source = root / "raw.json"
+        source.write_text(json.dumps(payload), encoding="utf-8")
+        saved = subprocess.run(
+            [sys.executable, str(helper), "save", "--root", str(root),
+             "--name", "chat.json", "--input", str(source), "--sanitize"],
+            text=True, capture_output=True, check=False,
+        )
+        require(saved.returncode == 0, "mock fixture save falls back when the primary is blocked")
+        result = json.loads(saved.stdout)
+        require(result.get("fallback") is True, "fallback save is marked as a fallback")
+        require(Path(result["path"]).is_file(), "fallback fixture file exists")
+
+    # Path traversal is rejected.
+    with tempfile.TemporaryDirectory(prefix="acg-fixture-name-") as temporary:
+        root = Path(temporary)
+        source = root / "raw.json"
+        source.write_text("{\"ok\": true}", encoding="utf-8")
+        bad = subprocess.run(
+            [sys.executable, str(helper), "save", "--root", str(root),
+             "--name", "../evil.json", "--input", str(source)],
+            text=True, capture_output=True, check=False,
+        )
+        require(bad.returncode != 0, "mock fixture rejects path traversal names")
+
+
+# ---------------------------------------------------------------------------
+# 6. Dashboard --reuse must return instead of blocking the agent
 # ---------------------------------------------------------------------------
 def free_port() -> int:
     with socket.socket() as sock:
@@ -312,6 +410,17 @@ def check_dashboard_nonblocking() -> None:
             payload = health(port)
             require(bool(payload.get("ok")), "background dashboard answers health")
             require(isinstance(payload.get("pid"), int), "health exposes the dashboard PID")
+            require(
+                isinstance(payload.get("executable"), str) and payload["executable"],
+                "health exposes the background interpreter",
+            )
+            if os.name == "nt":
+                windowless = Path(sys.executable).with_name("pythonw.exe")
+                if windowless.is_file():
+                    require(
+                        Path(payload["executable"]).name.lower() == "pythonw.exe",
+                        "Windows background dashboard uses pythonw.exe",
+                    )
 
             second_started = time.monotonic()
             second = subprocess.run(
@@ -351,6 +460,7 @@ def main() -> int:
     check_skill_contract()
     check_installer_and_versions()
     check_registry_example()
+    check_mock_fixture_helper()
     check_dashboard_nonblocking()
     print(f"\nSKILL_E2E_PASS ({checks} checks)")
     return 0

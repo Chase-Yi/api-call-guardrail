@@ -120,8 +120,9 @@ python scripts/dashboard_template.py --root . --reuse
 Run this immediately after every instrumented program exits, including failures and hard-stop
 exits. `--reuse` always returns: it reuses an already-running dashboard for this project, or
 starts one as a detached background process, waits for its health endpoint, opens the browser,
-prints the URL and log path, and exits 0. Do not leave it in a foreground terminal; use
-`--stop` to terminate the dashboard when it is no longer needed. The default action opens a new
+prints the URL and log path, and exits 0. On Windows the detached server uses `pythonw.exe`
+with `CREATE_NO_WINDOW`, so no console window appears. Do not leave it in a foreground
+terminal; use `--stop` to terminate the dashboard when it is no longer needed. The default action opens a new
 browser window/tab on the local URL. **Do not use `--no-open` for a guarded run**; it exists only
 for automated tests and is rejected unless `--self-test` is active or
 `API_GUARDRAIL_TEST_MODE=1` is explicitly set. If the OS browser cannot launch, open the printed
@@ -139,6 +140,23 @@ mock/self-check runs. Price and cost fields are always visible; an unknown price
 `Unknown`, never as zero or omitted. Prices use the user's supplied unit (`CNY`, `USD`, etc.)
 without conversion. The dashboard rereads the registry on every refresh, so a price added later
 updates the cost without rerunning the program.
+
+## Mock fixtures — preflight, atomic save, fallback
+
+```bash
+python scripts/mock_fixture.py preflight --root .
+python scripts/mock_fixture.py save --root . --name chat-verification.json \
+    --input .api-guardrail/temp/verification-response.json --sanitize --json
+```
+
+Run `preflight` **before** the single production verification call. It creates and fsyncs a
+probe file in `.api-guardrail/mocks/`, `.api-guardrail/temp/mocks/`, and the OS temp fallback;
+if none is writable it exits `2` and the production call must not start. `save` writes a temp
+file, fsyncs, atomically replaces the target, verifies the read-back hash and JSON, retries with
+backoff, and falls back to the temp and OS directories. The `--sanitize` pass redacts sensitive
+keys/headers and secret-like strings but preserves usage fields such as `prompt_tokens` and
+`completion_tokens`; review the result before relying on it. If every destination fails, keep
+the captured payload and retry the save. Never make a second production call to redo a fixture.
 
 ## Production keys: one call, then mock
 

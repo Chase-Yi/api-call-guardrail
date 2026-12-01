@@ -13,7 +13,7 @@ description: >
   incremental scan and explicit confirmation before every execution; force-open the local daily
   dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
-version: 2.13.5
+version: 2.13.6
 ---
 
 # API Call Guardrail
@@ -184,6 +184,7 @@ generated inside the project under `.api-guardrail/`:
 | `scripts/scan_api_calls.py` | Four-channel orchestrator: runs both scanners, Semgrep, and dependency-cruiser; cross-validates call evidence, records module relationships, and writes the scan report. |
 | `scripts/semgrep_api_rules.yml` | Local Semgrep AST-pattern rules for Python and TypeScript/JavaScript call/env candidates. |
 | `scripts/api_price.py` | Separate per-call and LLM token price functions, including text-based token estimation. |
+| `scripts/mock_fixture.py` | Preflights fixture destinations and saves sanitized mock responses atomically with retries and fallback directories; a save failure never authorizes another production call. |
 | `scripts/api_call_counter.py` | Python counter template: pre-request start, post-response finish with tokens, hard cap, and daily totals. |
 | `scripts/api_call_counter.mjs` | Node.js counter template with the same two-phase ledger and hard-cap rules. |
 | `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling, scan/risk freshness indicators, one row/card per API type, and the post-run `--reuse` browser force-open gate. |
@@ -920,12 +921,23 @@ Rules:
 - Do not ask for price or run count until the user chooses A or explicitly chooses B for that
   key. Record the decision separately for each production key; one key's acceptance or decline
   never applies to another key.
-- If A: make the one verified call, then save a sanitized mock response/fixture (redact secrets,
-  tokens, personal data, and request headers), set
-  `production_decision.verification_call_completed_at` and `mock_fixture` in the registry, use
-  the fixture through a local mock or replay path, set `API_GUARDRAIL_SELF_TEST=1` for mock
-  traffic so it stays out of the billable ledger, and do not call production again for
-  development or tests unless the user starts a new guarded task and re-approves it.
+- If A: **preflight before spending the call** — run
+  `python <skill-dir>/scripts/mock_fixture.py preflight --root .`. If no destination is
+  writable, stop and fix the path/permissions before making the production call. Make the one
+  verified call, redact secrets, tokens, personal data, and request headers, and save the
+  sanitized payload with
+  `python <skill-dir>/scripts/mock_fixture.py save --root . --name <name>.json --input <sanitized-json>`.
+  The helper writes atomically with retries and falls back from `.api-guardrail/mocks/` to
+  `.api-guardrail/temp/mocks/` and the OS temp directory, then verifies the stored bytes. Set
+  `production_decision.verification_call_completed_at` as soon as the call returns successfully,
+  even if the fixture write fails; set `mock_fixture` only to the path the helper reports, plus
+  `mock_fixture_status` (`saved`, `save_failed`, `sanitization_failed`, or `not_saved`). On
+  `save_failed`, do **not** make another production call: retry the save from the captured
+  sanitized payload/temp file, or ask the user for a fixture/schema. Only explicit user approval
+  may authorize another verification call. Then use the fixture through a local mock or replay
+  path, set `API_GUARDRAIL_SELF_TEST=1` for mock traffic so it stays out of the billable ledger,
+  and do not call production again for development or tests unless the user starts a new guarded
+  task and re-approves it.
 - If B: record the explicit production override in the registry, then follow the user's
   per-run count. Repeat a one-line override reminder with every estimate: "Production override
   recorded; hard cap remains 100 calls per execution."
@@ -975,6 +987,7 @@ existing record; do not erase previously approved entries.
         "decided_at": "2026-11-29T10:00:00Z",
         "verification_call_completed_at": null,
         "mock_fixture": null,
+        "mock_fixture_status": "not_saved",
         "declined_at": null,
         "decline_scope": null
       }
@@ -1051,8 +1064,8 @@ existing record; do not erase previously approved entries.
   },
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.13.5",
-    "remote_version": "2.13.5",
+    "installed_version": "2.13.6",
+    "remote_version": "2.13.6",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1083,6 +1096,10 @@ existing record; do not erase previously approved entries.
     "use_host_question_tool_when_available": true,
     "never_request_secrets_in_chat": true,
     "isolate_env_values_from_agent_context": true,
+    "preflight_mock_fixture_before_production_call": true,
+    "atomic_fixture_write_with_fallback": true,
+    "record_verification_call_even_if_fixture_save_fails": true,
+    "never_repeat_verification_call_after_fixture_save_failure": true,
     "persist_standing_process_to_project_memory": true,
     "memory_scope": "project",
     "memory_target_precedence": [
@@ -1111,7 +1128,8 @@ existing record; do not erase previously approved entries.
       "Check for a newer skill release at the start of every session; when one exists, open a blocking prompt with the installed and remote versions and let the user choose Upgrade now or Later; never upgrade silently.",
       "Use the host's interactive question tool for every gate when it exists; do not ask required decisions as ordinary reply prose.",
       "After the initial full scan, ask every distinct API type once whether its price is known; record provided or unknown; a missing price never blocks a run.",
-      "Never open or read .env values; use the scanner's names-only inventory and keep secrets out of the model context."
+      "Never open or read .env values; use the scanner's names-only inventory and keep secrets out of the model context.",
+      "Preflight the mock-fixture destination before the one production verification call; save the sanitized response atomically with retries and fallbacks; a save failure never authorizes another production call."
     ]
   }
 }
@@ -1123,11 +1141,13 @@ Never put a secret value in it. For `production_decision.status`, use
 `accepted_one_call_then_mock` or `declined_mock_recommendation`; for a decline, set
 `declined_at` and record the user's exact requested count/policy in `decline_scope` (for example
 `"decline_scope": "3 production calls per run"`). For an acceptance, set
-`verification_call_completed_at` and `mock_fixture` only after the single production
-verification call succeeds and the sanitized fixture is stored. Never infer a decline from
-silence, "ok", or a previous approval. Clear a stale acceptance or decline when the user starts
-a new guarded task and makes a new explicit decision; a new acceptance must also clear
-`verification_call_completed_at` and `mock_fixture` until the new verification call is done.
+`verification_call_completed_at` when the single production verification call returns
+successfully, and `mock_fixture` only after the sanitized fixture is stored; always record
+`mock_fixture_status`. A fixture-save failure keeps the call recorded, so it must never be
+repeated automatically. Never infer a decline from silence, "ok", or a previous approval.
+Clear a stale acceptance or decline when the user starts a new guarded task and makes a new
+explicit decision; a new acceptance must also clear `verification_call_completed_at`,
+`mock_fixture`, and `mock_fixture_status` until the new verification call is done.
 
 If a policy already exists, do not silently weaken it. If the user explicitly changes a rule,
 record the change and continue.
@@ -1371,14 +1391,17 @@ makes the count reproducible, and leaves the edited copy available for inspectio
    source did not change. If it did, stop and report the leaked edit; do not delete evidence.
 
 **Production accepted path (one call then mock).** When the user accepts the production
-recommendation, instrument the copy normally and run only the single approved production
-call. Save a sanitized response fixture under `.api-guardrail/mocks/` (redact credentials,
-tokens, personal data, and request headers; never save the production key), then record
-`production_decision.verification_call_completed_at` and `mock_fixture` in the registry. Switch
-the development/test path to a local mock or replay server, set `API_GUARDRAIL_SELF_TEST=1` so
-mock attempts do not enter the billable ledger, and do not call production again for that task
-unless the user starts a new guarded task and re-approves it. If a response cannot be safely
-sanitized, do not store it or mark verification complete; ask the user how to proceed.
+recommendation, run `mock_fixture.py preflight --root .` first. If it fails, stop before the
+call. Instrument the copy normally and run only the single approved production call. Capture
+the response, redact credentials/tokens/personal data/request headers (never save the production
+key), and save it with `mock_fixture.py save` (atomic, retried, with fallbacks). Record
+`production_decision.verification_call_completed_at` when the call returns and `mock_fixture`
+plus `mock_fixture_status` when the save finishes. If the response cannot be safely sanitized,
+or every save destination fails, do not store it and do not mark the fixture saved; keep the
+call recorded, stop, and ask the user. Never call production again to redo the fixture without
+explicit approval. Then switch development/tests to mock/replay with
+`API_GUARDRAIL_SELF_TEST=1` and do not call production again for that task unless the user
+starts a new guarded task and re-approves it.
 
 If the copy cannot run because the program uses absolute paths, private system state, or an
 irreproducible environment, stop and ask the user. Do not fall back to editing the original.
@@ -1523,7 +1546,9 @@ window** (or tab) with `http://127.0.0.1:<port>/`. Do **not** use `--no-open` fo
 run, do not merely give the user a URL, and do not skip this because a dashboard was opened
 earlier. If the browser cannot be launched, open the printed URL with the host browser and say
 so; if the dashboard itself cannot start, report the failure and do not claim the user saw a
-panel.
+panel. On Windows the detached server runs under `pythonw.exe` with `CREATE_NO_WINDOW` and a
+hidden startup window, so no console window appears; the command returns as soon as the health
+check passes.
 
 The dashboard serves the EPAM dark/cyan glass UI and reads the project record and selected
 day's ledger. The **Recorded day** control lists only days that contain recorded API calls in
@@ -1539,10 +1564,12 @@ Run the program once, within the confirmed scope. Do not retry a paid run after 
 without a new estimate and confirmation.
 
 For the accepted production one-call path, after the single successful production call, save
-the sanitized response under `.api-guardrail/mocks/`, record
-`verification_call_completed_at` and `mock_fixture` in `production_decision`, switch
-development and tests to the local mock/replay path with `API_GUARDRAIL_SELF_TEST=1`, and report
-that production will not be called again for this task. For a recorded production override,
+the sanitized response with `mock_fixture.py save` (atomic/fallback) and record
+`verification_call_completed_at`, `mock_fixture`, and `mock_fixture_status` in
+`production_decision`. A save failure keeps the call recorded and is retried from the captured
+payload; it never triggers another production call. Then switch development and tests to the
+local mock/replay path with `API_GUARDRAIL_SELF_TEST=1`, and report that production will not be
+called again for this task. For a recorded production override,
 repeat the override line and the 100-call cap in the report.
 
 After the force-open gate finishes, read the dashboard state and report the **daily cumulative**
@@ -1666,7 +1693,8 @@ response body in project memory.
 | User insists on more than 100 calls | Explain the fixed ceiling; split into separately reviewed executions or reduce the parameters. The cap is never raised. |
 | Production key found | Give the one-call-then-mock recommendation before discussing run counts; proceed only after acceptance or an explicit decline. |
 | User accepts one-call-then-mock | Run exactly one production call, sanitize and store the response under `.api-guardrail/mocks/`, then use mock/replay with `API_GUARDRAIL_SELF_TEST=1`. |
-| The production response cannot be safely sanitized | Do not store it; stop and ask the user how to proceed. Never keep credentials or personal data in a fixture. |
+| The production response cannot be safely sanitized | Do not store it; record the verification call as completed, stop, and ask the user. Never keep credentials or personal data in a fixture and never repeat the call to retry. |
+| The sanitized fixture cannot be saved | Preflight first; if all destinations fail, keep the call recorded and the sanitized payload/temp file, stop, and retry the save. Never call production again to redo the fixture. |
 | The single production call fails | Report the failure and the count; do not retry production without a new decision and confirmation. |
 | User explicitly declines the production recommendation | Record the decline in the registry, run only the requested count, repeat the override and the 100-call cap in the report. |
 | Changed files cannot be determined | Fall back to a full scan; say so in the report. Do not claim an incremental scan occurred. |
@@ -1688,8 +1716,8 @@ response body in project memory.
 - [ ] Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence was cross-validated; dependency-cruiser module relationships are recorded in `module_dependencies`; `found_by` and `verification` are correct.
 - [ ] `last_scan_at`, `last_full_scan_at`, `last_pre_run_scan_at`, `scan.status`, and `changed_files` are current in the registry.
 - [ ] Every production key received the one-call-then-mock recommendation before any run-count discussion; acceptance or explicit decline is recorded in `production_decision`.
-- [ ] On acceptance, exactly one production call ran and its sanitized fixture is under `.api-guardrail/mocks/`; `verification_call_completed_at` and `mock_fixture` are recorded, and subsequent development/tests used mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
-- [ ] After verification is recorded, every later estimate uses 0 production calls and the mock fixture; a missing/unusable fixture stops the work instead of silently calling production again.
+- [ ] On acceptance, exactly one production call ran and its sanitized fixture is under `.api-guardrail/mocks/` (or the reported fallback); `verification_call_completed_at`, `mock_fixture`, and `mock_fixture_status` are recorded, and subsequent development/tests used mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
+- [ ] After verification is recorded, every later estimate uses 0 production calls and the mock fixture; a missing/unusable fixture stops the work instead of silently calling production again. A failed fixture save was retried from the captured payload, not by another production call.
 - [ ] On explicit decline, the override is recorded in the registry and repeated in the report; silence was never treated as a decline.
 - [ ] Keys found by name; no values stored or printed.
 - [ ] Every paid API type has a core call location, risk, and key.

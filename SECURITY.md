@@ -27,13 +27,17 @@ project's** agent memory document, as required by the skill; it never writes use
   happen only in a copy retained under `.api-guardrail/temp/`; the original source remains
   unchanged.
 - For production keys, the agent recommends one real verification call followed by a sanitized
-  mock/replay path before discussing run counts. After that call, the registry records
-  `verification_call_completed_at` and `mock_fixture`; later estimates allow 0 production calls
-  and use the fixture. Repeated production calls run only after the user explicitly declines
-  that recommendation; the override is recorded in `.api-guardrail/registry.json` and repeated
-  in estimates. A sanitized fixture is written under `.api-guardrail/mocks/` and must never
-  contain credentials, tokens, request headers, or personal data. The 100-call cap is unchanged
-  for production and test keys.
+  mock/replay path before discussing run counts. The fixture destination is preflighted before
+  the call, and the sanitized response is saved with `mock_fixture.py` using an atomic,
+  retried write plus fallback directories. After that call, the registry records
+  `verification_call_completed_at` and, once saved, `mock_fixture` / `mock_fixture_status`;
+  later estimates allow 0 production calls and use the fixture. A save failure keeps the call
+  recorded and never authorizes another production call; the save is retried from the captured
+  payload or the user is asked for a fixture/schema. Repeated production calls run only after
+  the user explicitly declines the recommendation; the override is recorded in
+  `.api-guardrail/registry.json` and repeated in estimates. A sanitized fixture is written under
+  `.api-guardrail/mocks/` and must never contain credentials, tokens, request headers, or
+  personal data. The 100-call cap is unchanged for production and test keys.
 - No execution can exceed **100 outbound API attempts** through the provided counter/guard.
   Attempt 101 exits the instrumented process with code `101` before the ledger write and before
   the request. The ceiling is fixed; user approval, a test key, or a larger estimate cannot

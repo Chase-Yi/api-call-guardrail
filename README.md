@@ -31,7 +31,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.13.5
+## What the skill does — v2.13.6
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
@@ -59,6 +59,11 @@ asked once whether its price is known (per-call or input/output token rates); `u
 recorded in the registry and never blocks a run. `.env` values stay outside the agent context:
 the scanner reads env files in a subprocess and emits variable names only, and the agent is
 forbidden to open, print, or paste them.
+
+The one-call-then-mock path preflights the fixture destination **before** the production call,
+then saves the sanitized response with an atomic, retried write and fallback directories. A
+save failure keeps the verification call recorded and is retried from the captured payload; it
+never triggers another production call.
 
 Setup installs only pinned artifacts from PyPI, the npm registry, and `nodejs.org/dist`. The
 portable Node archive is SHA-256 verified against the official `SHASUMS256.txt` values before
@@ -304,8 +309,10 @@ python skills/api-call-guardrail/scripts/dashboard_template.py --root . --reuse
 
 `--reuse` always returns: it reuses the running dashboard, or starts a detached background
 process, waits for the local health endpoint, opens the browser, prints the URL and log path,
-and exits 0. It must never be left running in a foreground terminal; `--stop` terminates the
-dashboard for the project when it is no longer needed. The default browser action creates a new
+and exits 0. On Windows the background server runs under `pythonw.exe` with
+`CREATE_NO_WINDOW` and a hidden startup window, so no console window is shown. It must never
+be left running in a foreground terminal; `--stop` terminates the dashboard for the project
+when it is no longer needed. The default browser action creates a new
 window/tab at `http://127.0.0.1:8787/` (or the next free local port). `--no-open` is rejected
 outside explicit test mode (`--self-test` or `API_GUARDRAIL_TEST_MODE=1`); it is never valid for
 a guarded run. If the OS browser cannot open, the agent must open the printed URL with its

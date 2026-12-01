@@ -914,7 +914,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.13.5"
+    server_version = "api-call-guardrail/2.13.6"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -950,6 +950,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "root": str(self.root.resolve()),
                 "self_test": bool(self.server.self_test),  # type: ignore[attr-defined]
                 "pid": os.getpid(),
+                "executable": sys.executable,
                 "version": self.server_version,
             })
             return
@@ -1102,10 +1103,19 @@ def dashboard_log_path(root: Path) -> Path:
     return directory / "dashboard.log"
 
 
+def background_python() -> str:
+    """Use the windowless interpreter on Windows so no console window appears."""
+    if os.name == "nt":
+        candidate = Path(sys.executable).with_name("pythonw.exe")
+        if candidate.is_file():
+            return str(candidate)
+    return sys.executable
+
+
 def spawn_background_dashboard(root: Path, port: int, self_test: bool) -> Optional[str]:
     """Start the dashboard detached, wait for health, and return its URL."""
     command = [
-        sys.executable,
+        background_python(),
         str(Path(__file__).resolve()),
         "--root", str(root),
         "--port", str(port),
@@ -1124,7 +1134,15 @@ def spawn_background_dashboard(root: Path, port: int, self_test: bool) -> Option
         "close_fds": True,
     }
     if os.name == "nt":
-        options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        options["creationflags"] = (
+            subprocess.DETACHED_PROCESS
+            | subprocess.CREATE_NEW_PROCESS_GROUP
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+        options["startupinfo"] = startupinfo
     else:
         options["start_new_session"] = True
     try:
