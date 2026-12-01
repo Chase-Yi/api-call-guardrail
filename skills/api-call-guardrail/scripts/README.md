@@ -38,7 +38,9 @@ python scripts/setup_scan_tools.py --root . --yes
 python scripts/setup_scan_tools.py --root . --check
 ```
 
-The installer writes only under `.api-guardrail/tools/` (git-ignored) and pins:
+The installer writes only under `.api-guardrail/tools/` (git-ignored), maintains
+`.api-guardrail/.gitignore` for `tools/`, `scan/`, `temp/`, `daily/`, and `mocks/`,
+and pins:
 
 - Semgrep `1.187.0` in a project-local virtual environment;
 - dependency-cruiser `18.9.0`;
@@ -118,6 +120,28 @@ to the user instead of launching a browser. Use `--self-test` to read/write the 
 shown as `Unknown`, never as zero or omitted. Prices use the user's supplied unit
 (`CNY`, `USD`, etc.) without conversion. The dashboard rereads the registry on
 every refresh, so a price added later updates the cost without rerunning the program.
+
+## Production keys: one call, then mock
+
+For every production key, recommend and request an explicit choice before asking
+for a price or run count:
+
+1. **Accept (recommended):** make exactly one real production call after the
+   explicit Run confirmation, verify authentication and the response shape, sanitize
+   the response, save it under `.api-guardrail/mocks/` (git-ignored), and switch
+   development/tests to a local mock or replay path with
+   `API_GUARDRAIL_SELF_TEST=1`. Do not call production again for that task.
+2. **Explicitly decline:** only a statement such as "I decline the one-call/mock
+   recommendation; run N production calls per run" authorizes repeated production
+   calls. Record `production_decision` in `.api-guardrail/registry.json`, and repeat
+   `Production override recorded; hard cap remains 100 calls per execution.` before
+   every estimate. Silence, "ok", or a previous approval is not a decline.
+
+Sanitize fixtures before writing them: remove credentials, tokens, request
+headers, personal data, and any production secrets. If the response cannot be
+safely sanitized, do not store it; ask the user. Mock attempts must not enter the
+real daily ledger. The 100-call hard stop applies to both test and production
+keys, including a production override.
 
 ## Price calculation
 

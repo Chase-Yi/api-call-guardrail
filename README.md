@@ -13,8 +13,10 @@ visible before they cost money. It installs a project-local scan toolchain, cros
 candidates with Python AST + regex, TypeScript/JavaScript AST + regex, and Semgrep, records
 dependency-cruiser module relationships as context, re-runs an incremental scan before every
 execution, estimates calls from the actual invocation parameters, enforces a fixed 100-call
-hard stop in every instrumented run, and requires an explicit call-count confirmation. The
-standing procedure is written only into the current project's agent memory document
+hard stop in every instrumented run, and requires an explicit call-count confirmation. For
+production keys, it proactively recommends one real verification call followed by a sanitized
+mock/replay path; only an explicit decline permits repeated production calls. The standing
+procedure is written only into the current project's agent memory document
 (`AGENTS.md` or the host agent's existing project instruction file), never into user-global
 memory. The skill then counts every outbound attempt in a daily ledger and reports daily totals
 from a local dashboard. Other languages are out of scope for now.
@@ -90,24 +92,34 @@ candidates are never discarded just because one channel missed them.
 4. **Show a table** of API types, call sites, risk level, duplicate/wasteful-call findings, and
    the related key names. Risk and scan freshness are re-read from the current code before
    every run, not reused from the initial onboarding record.
-5. **Ask** whether each key is a test key or a production key, and optionally ask for a
-   per-call price and unit.
-6. **Save the answers** in `.api-guardrail/registry.json`, a project-level record that later
-   tasks read first. The standing guardrail rules and `scan` timestamps/status are stored there.
-7. **Scan before every run**: write a full scan at onboarding and an incremental changed-file
+5. **Ask** whether each key is a test key or a production key. Test keys keep the original
+   flow; production keys get the mandatory recommendation gate before any price or run-count
+   question.
+6. **Recommend one call then mock for production keys** in every relevant reply, question, and
+   suggestion: verify authentication and response shape with at most one real production call,
+   save a sanitized fixture under `.api-guardrail/mocks/`, and use local mock/replay with
+   `API_GUARDRAIL_SELF_TEST=1` for later development. Repeated production calls are allowed
+   only after an explicit decline such as "I decline the one-call/mock recommendation; run N
+   production calls per run"; silence or "ok" is not a decline.
+7. **Save the answers** in `.api-guardrail/registry.json`, including the per-key
+   `production_decision` (accepted or explicitly declined) and the standing policy. Later tasks
+   read this record first.
+8. **Scan before every run**: write a full scan at onboarding and an incremental changed-file
    scan immediately before each estimate; update `last_scan_at`, `last_pre_run_scan_at`, and
    the scan report, and stop on a partial scan.
-8. **Estimate from the actual parameters**: read the real CLI arguments, environment values,
+9. **Estimate from the actual parameters**: read the real CLI arguments, environment values,
    config, and input dimensions; show the multiplication formula and the calls contributed by
-   each parameter. Then show API type, risk, key environment, estimated calls, the fixed
-   **100-call execution ceiling**, and optional estimated cost. Token-priced LLM calls use
-   input/output token counts and a separate LLM cost function; ordinary calls use a per-call
-   function. Wait for an explicit **Run**. A missing price never blocks the run, but the
-   hard ceiling always applies.
-9. **Hard-cap the instrumented copy**: add a guard at the central outbound wrapper that allows
-   at most **100 calls per execution** and terminates the process with exit code `101` before
-   attempt 101. User approval for more calls must not remove or raise this guard.
-10. **Count actual attempts** into a daily ledger, start the local dashboard, run once, and
+   each parameter. For an accepted production decision the estimate is exactly one production
+   call; for a test key or an explicit production override it is the user-requested count.
+   Then show API type, risk, key environment, estimated calls, the fixed **100-call execution
+   ceiling**, and optional estimated cost. Token-priced LLM calls use input/output token counts
+   and a separate LLM cost function; ordinary calls use a per-call function. Wait for an
+   explicit **Run**. A missing price never blocks the run, but the hard ceiling always applies.
+10. **Hard-cap the instrumented copy**: add a guard at the central outbound wrapper that allows
+    at most **100 calls per execution** and terminates the process with exit code `101` before
+    attempt 101. User approval for more calls must not remove or raise this guard; this is true
+    for test and production keys.
+11. **Count actual attempts** into a daily ledger, start the local dashboard, run once, and
     report **daily cumulative** totals by API type. Token-priced calls use a counted `start`
     event before the request and a matching `finish` event after the response, so provider
     token usage is attached without counting the call twice. There are no per-run call totals.
@@ -136,10 +148,11 @@ Everything else is generated in the project under guardrail:
 
 ```text
 .api-guardrail/
-  .gitignore               generated ignore rules: tools/, scan/, temp/, daily/
+  .gitignore               generated ignore rules: tools/, scan/, temp/, daily/, mocks/
   registry.json            keys, call types, risk, optional prices, scan state, policy
   daily/YYYY-MM-DD.jsonl   actual attempts, one JSON line per call (git-ignored)
   temp/selfcheck/daily/    isolated mock/self-test ledger (git-ignored, never billable)
+  mocks/                   sanitized production-response fixtures for one-call-then-mock (git-ignored)
   scan/latest.json         four-channel scan report with runtime/version evidence (git-ignored)
   tools/                   pinned Semgrep, dependency-cruiser, TypeScript, and compatible runtimes (git-ignored)
   temp/<project>-<time>/   retained instrumented copy for user review (git-ignored)
@@ -212,7 +225,13 @@ local-only binding, and registry fields should remain.
   parameter → multiplier → call-count formula.
 - Every instrumented execution is hard-capped at **100 API attempts** and exits with code
   `101` before attempt 101. Approval for hundreds of calls cannot raise the cap; split work
-  into separately reviewed executions instead. A truncated run is reported as partial.
+  into separately reviewed executions instead. A truncated run is reported as partial. The
+  cap applies to test and production keys.
+- Production keys get a mandatory one-call-then-mock recommendation before any run-count
+  discussion. Only an explicit decline permits repeated production calls; the override is
+  recorded in the registry and repeated before every estimate. On acceptance, exactly one
+  production call runs, its sanitized fixture is stored under `.api-guardrail/mocks/`, and
+  subsequent development/tests use local mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
 - Confirmation is based on estimated call counts; a missing price never blocks a run.
 - Price and cost are always visible; a missing price is shown as `Unknown`, never omitted or
   treated as zero.

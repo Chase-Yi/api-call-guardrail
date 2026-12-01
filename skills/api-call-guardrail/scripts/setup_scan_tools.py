@@ -42,6 +42,7 @@ GUARDRAIL_IGNORE_LINES = [
     "scan/",
     "temp/",
     "daily/",
+    "mocks/",
 ]
 SEMGREP_VERSION = "1.187.0"
 DEPENDENCY_CRUISER_VERSION = "18.9.0"

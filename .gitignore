@@ -10,6 +10,9 @@
 # generated scan reports may contain redacted source snippets; keep local
 .api-guardrail/scan/
 
+# sanitized production fixtures remain local, even after redaction
+.api-guardrail/mocks/
+
 # generated per-project ignore file when a scan is run inside this skill repo
 .api-guardrail/.gitignore
 

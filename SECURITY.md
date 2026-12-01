@@ -22,6 +22,12 @@ project's** agent memory document, as required by the skill; it never writes use
 - No counter injection or source edits in the original project. Counting and the hard guard
   happen only in a copy retained under `.api-guardrail/temp/`; the original source remains
   unchanged.
+- For production keys, the agent recommends one real verification call followed by a sanitized
+  mock/replay path before discussing run counts. Repeated production calls run only after the
+  user explicitly declines that recommendation; the override is recorded in
+  `.api-guardrail/registry.json` and repeated in estimates. A sanitized fixture is written
+  under `.api-guardrail/mocks/` and must never contain credentials, tokens, request headers, or
+  personal data. The 100-call cap is unchanged for production and test keys.
 - No execution can exceed **100 outbound API attempts** through the provided counter/guard.
   Attempt 101 exits the instrumented process with code `101` before the ledger write and before
   the request. The ceiling is fixed; user approval, a test key, or a larger estimate cannot
@@ -71,11 +77,12 @@ under `.api-guardrail/temp/selfcheck/`, never the real daily ledger.
 | File | Contents |
 |---|---|
 | `.api-guardrail/registry.json` | API types, key names, test/production classification, risk, optional prices, and standing policy. |
-| `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, and `daily/` out of the project's Git history; `registry.json` stays reviewable. |
+| `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, `daily/`, and `mocks/` out of the project's Git history; `registry.json` stays reviewable. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count, plus optional `start`/`finish` events that attach response-side token usage without recounting. A guarded execution writes at most 100 attempt start rows. No payloads or secrets. |
 | `.api-guardrail/temp/selfcheck/daily/YYYY-MM-DD.jsonl` | Isolated mock/self-test ledger; ignored and never part of billable totals. |
+| `.api-guardrail/mocks/` | Sanitized production response fixtures used for the recommended one-call-then-mock path. Local and git-ignored; the user should still review a fixture before sharing it. |
 | `.api-guardrail/scan/latest.json` | Four-channel scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
-| Project agent memory | The marked standing procedure plus last-enforced date, project path, scan times, API types, and daily total. Target: existing `AGENTS.md`, the host agent's existing project instruction file, or a newly created `AGENTS.md`. This is project-scoped; there is no user-global fallback. |
+| Project agent memory | The marked standing procedure plus last-enforced date, project path, scan times, API types, production decision/override, and daily total. Target: existing `AGENTS.md`, the host agent's existing project instruction file, or a newly created `AGENTS.md`. This is project-scoped; there is no user-global fallback. |
 | `.api-guardrail/tools/` | Pinned Semgrep, dependency-cruiser, and TypeScript installation; local and git-ignored. |
 | `.api-guardrail/temp/<project>-<time>/` | A retained instrumented copy used only for counting. The original source must remain unchanged; the temp directory is git-ignored and the user can delete it. |
 | `scripts/dashboard_template.py` | The reviewed dashboard UI; the agent may adapt its presentation if needed. |

@@ -4,16 +4,16 @@
     "name": "Chase Chen"
   },
   "metadata": {
-    "description": "Coding-agent guardrail for billable API calls in Python and TypeScript/JavaScript projects, with mandatory AST/regex/Semgrep/dependency-cruiser scans, parameter-based call estimates, a fixed 100-call execution hard stop, two-phase response-side LLM token accounting, project-scoped agent memory only, pre-run incremental scan gates, separate per-call and LLM token pricing, and a local daily dashboard.",
-    "version": "2.10.1"
+    "description": "Coding-agent guardrail for billable API calls in Python and TypeScript/JavaScript projects, with mandatory AST/regex/Semgrep/dependency-cruiser scans, parameter-based call estimates, production-key one-call-then-mock recommendations with explicit-decline overrides, a fixed 100-call execution hard stop for test and production keys, two-phase response-side LLM token accounting, project-scoped agent memory only, pre-run incremental scan gates, separate per-call and LLM token pricing, and a local daily dashboard.",
+    "version": "2.11.0"
   },
   "plugins": [
     {
       "name": "api-call-guardrail",
       "source": "./",
       "skills": ["./skills/api-call-guardrail"],
-      "description": "Discover API keys and call types in Python and TypeScript/JavaScript projects with cross-validated AST, regex, and Semgrep call evidence plus a dependency-cruiser module graph; re-scan changed files before every run; estimate calls from real invocation parameters; hard-stop every instrumented execution at 100 API attempts; assess risk and wasteful calls; attach response-side LLM token usage with two-phase start/finish events; persist the process only to the current project's agent memory document; require call-count confirmation; and report daily actual counts from a local dashboard.",
-      "version": "2.10.1",
+      "description": "Discover API keys and call types in Python and TypeScript/JavaScript projects with cross-validated AST, regex, and Semgrep call evidence plus a dependency-cruiser module graph; re-scan changed files before every run; estimate calls from real invocation parameters; recommend one production verification call followed by a sanitized mock/replay path, allowing repeated production calls only after an explicit decline; hard-stop every instrumented test or production execution at 100 API attempts; assess risk and wasteful calls; attach response-side LLM token usage with two-phase start/finish events; persist the process only to the current project's agent memory document; require call-count confirmation; and report daily actual counts from a local dashboard.",
+      "version": "2.11.0",
       "author": {
         "name": "Chase Chen"
       },
@@ -27,6 +27,8 @@
         "ast-scan",
         "semgrep",
         "dependency-cruiser",
+        "production-key",
+        "mock-replay",
         "daily-dashboard"
       ]
     }

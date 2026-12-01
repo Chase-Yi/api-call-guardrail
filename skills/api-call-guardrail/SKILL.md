@@ -80,32 +80,44 @@ license: MIT
 >    before every execution. Write `last_full_scan_at`, `last_pre_run_scan_at`, scan status,
 >    report path, and changed files into the registry. Revalidate risk against the current code
 >    every time; stale scan/risk evidence must be shown and fixed before the estimate.
-> 5. Show the discovery and risk tables, then ask whether each key is test or production and
->    optionally ask for the user's per-call price and unit.
-> 6. Save the approved answers in the project's `.api-guardrail/registry.json`.
-> 7. Before every execution: re-read the current core logic and refresh risk and risk evidence
+> 5. Show the discovery and risk tables, then ask only whether each key is test or production.
+>    Do not ask for a price or a run count in the same message when any key may be production.
+> 6. **Production-key recommendation gate.** If any key is production, the agent must
+>    proactively recommend the production-safe path in every reply, question, and suggestion:
+>    make **at most one real production call** to verify the integration, capture a sanitized
+>    mock response, and use a local mock/replay path for all subsequent development and tests.
+>    Ask for an explicit decision: accept the one-call-then-mock recommendation, or explicitly
+>    decline it. Silence, "ok", or a previous approval is not a decline. Only after a clear
+>    decline may the agent ask for and follow the user's production call count per run; record
+>    the override. Test keys keep the normal flow (optional price, estimate, explicit Run).
+> 7. Save the approved classifications, prices, and production decision/override in the
+>    project's `.api-guardrail/registry.json`.
+> 8. Before every execution: re-read the current core logic and refresh risk and risk evidence
 >    if bounds or waste changed; show estimated calls by API type and any known estimated cost;
 >    wait for an explicit "Run"; price is optional and a missing price never blocks a run.
->    If a price arrives later, merge it into the registry and refresh the dashboard; do not
->    rerun the program just to price it.
-> 8. **Estimate from the actual invocation parameters, then hard-cap the execution.** Before
+>    For production keys, repeat the one-call-then-mock recommendation in every pre-run reply,
+>    question, and suggestion until the user accepts or explicitly declines; after acceptance,
+>    remind that remaining work uses the mock; after a recorded decline, still show the
+>    production override and the hard cap before every run. If a price arrives later, merge it
+>    into the registry and refresh the dashboard; do not rerun the program just to price it.
+> 9. **Estimate from the actual invocation parameters, then hard-cap the execution.** Before
 >    any run, read the real CLI arguments, environment values, config, and input dimensions
 >    that the program will receive, and compute the expected call count with an explicit
 >    formula (for example `--rows 250 × 1 request/row × 2 retries = 500`). Show that formula,
 >    not only the static code bound. In the disposable copy, instrument the central outbound
 >    wrapper with code that allows **at most 100 API calls per execution** and force-stops the
->    process (exit code 101) before attempt 101. This cap is unconditional: user approval for
->    hundreds of calls, a larger estimate, or an instruction to bypass it must never remove or
->    raise it. If the approved scope exceeds 100 calls, split it into separately reviewed
->    executions; never claim a truncated run is complete.
-> 9. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
->    the original program), count every outbound attempt (retries included) once, and report
->    daily cumulative totals by API type after the run. For token-priced LLM calls, count the
->    start before the request and attach prompt/completion tokens in the matching finish event
->    after the response; never count the finish event again. Use the LLM token cost function,
->    never a per-call price.
-> 10. Never store or print secret values; never invent a price; never present a per-run total.
-> 11. At the end of every API-call task, refresh this memory entry with the last enforced date,
+>    process (exit code 101) before attempt 101. This cap is unconditional for test and
+>    production keys: user approval for hundreds of calls, a larger estimate, or an instruction
+>    to bypass it must never remove or raise it. If the approved scope exceeds 100 calls, split
+>    it into separately reviewed executions; never claim a truncated run is complete.
+> 10. Start the local daily dashboard, instrument a copy under `.api-guardrail/temp/` (never
+>     the original program), count every outbound attempt (retries included) once, and report
+>     daily cumulative totals by API type after the run. For token-priced LLM calls, count the
+>     start before the request and attach prompt/completion tokens in the matching finish event
+>     after the response; never count the finish event again. Use the LLM token cost function,
+>     never a per-call price.
+> 11. Never store or print secret values; never invent a price; never present a per-run total.
+> 12. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >     project path, scan times, and daily totals, so the next task starts from the same
 >     discipline.
 > <!-- api-call-guardrail:end -->
@@ -125,9 +137,10 @@ generated inside the project under `.api-guardrail/`:
 | `.api-guardrail/registry.json` | The project record: keys, API call types, risk, optional prices, scan timestamps/status, and the standing monitoring policy. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | One line per actual outbound API attempt. Counts are accumulated **per day**, never per run. |
 | `.api-guardrail/scan/latest.json` | Latest four-channel candidate report, including cross-validation and inspectable snippets. |
-| `.api-guardrail/.gitignore` | Generated ignore rules for `tools/`, `scan/`, `temp/`, and `daily/`; `registry.json` stays reviewable and is not ignored. |
+| `.api-guardrail/.gitignore` | Generated ignore rules for `tools/`, `scan/`, `temp/`, `daily/`, and `mocks/`; `registry.json` stays reviewable and is not ignored. |
 | `.api-guardrail/tools/` | Project-local, git-ignored installation of Semgrep, dependency-cruiser, TypeScript, and compatible scanner runtimes. |
 | `.api-guardrail/temp/selfcheck/daily/` | Isolated ledger for mock/self-check runs; never participates in billable totals. |
+| `.api-guardrail/mocks/` | Sanitized production-response fixtures for the recommended one-call-then-mock path; git-ignored and never used for billable counts. |
 | `scripts/setup_scan_tools.py` | Mandatory first-run installer for Semgrep, dependency-cruiser, TypeScript, and compatible scanner runtimes. |
 | `scripts/scan_policy.py` | Shared generated/skill-directory exclusion policy for all scan channels. |
 | `scripts/api_call_scanner.py` | Python AST + Python regex candidate scanner and `.env` name mapper. |
@@ -135,8 +148,8 @@ generated inside the project under `.api-guardrail/`:
 | `scripts/scan_api_calls.py` | Four-channel orchestrator: runs both scanners, Semgrep, and dependency-cruiser; cross-validates call evidence, records module relationships, and writes the scan report. |
 | `scripts/semgrep_api_rules.yml` | Local Semgrep AST-pattern rules for Python and TypeScript/JavaScript call/env candidates. |
 | `scripts/api_price.py` | Separate per-call and LLM token price functions, including text-based token estimation. |
-| `scripts/api_call_counter.py` | Python counter template: append an attempt, optional LLM tokens, and read the daily total. |
-| `scripts/api_call_counter.mjs` | Node.js counter template with the same ledger and optional LLM token rules. |
+| `scripts/api_call_counter.py` | Python counter template: pre-request start, post-response finish with tokens, hard cap, and daily totals. |
+| `scripts/api_call_counter.mjs` | Node.js counter template with the same two-phase ledger and hard-cap rules. |
 | `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling and scan/risk freshness indicators. |
 
 All executable examples live in `scripts/`. Use them as templates for the project under
@@ -248,29 +261,41 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
 7. **Never invent a price, and never require one.** A price is optional; if it is missing,
    show `Unknown` in the price/cost fields and continue. Missing price must not block, delay,
    or cause a refusal to run. Never show `$0` or "free" for an unknown price.
-8. **Treat an unclassified key as production.** A production key in a dev/test/retry path is
+8. **Production-key recommendation gate.** Treat every production key as stronger than a
+   test key. Before asking for a price, run count, or approval, the agent must proactively
+   recommend the production-safe path in the reply, the question, and the suggestion:
+   **make at most one real production call to verify the integration, capture a sanitized mock
+   response, then use a local mock/replay for subsequent development and tests.** Ask the user
+   to either accept this recommendation or explicitly decline it; silence, "ok", or a previous
+   approval is not a decline. Only after a clear decline may the agent ask for and honor the
+   user's production call count. Until the user accepts or explicitly declines, repeat the
+   recommendation in every pre-run reply, question, and suggestion; after acceptance, remind
+   the user that remaining work uses the mock; after a decline, show the recorded production
+   override before every later run. The fixed 100-call hard cap applies to both test and
+   production keys regardless of any override.
+9. **Treat an unclassified key as production.** A production key in a dev/test/retry path is
    a HIGH or CRITICAL risk.
-9. **Project writes stay inside `.api-guardrail/` except one project memory document.** Do not
-   change project files, settings, or the host environment outside that folder. The only
-   permitted outside write is the single project memory target described at the top of this
-   skill: `AGENTS.md` or the host agent's existing project instruction file. Never write
-   user-level/global memory. The project record and the project memory entry are separate: the
-   record carries project facts, while memory carries the standing process.
-10. **Project memory before execution.** Every API-call task must write or refresh the standing
+10. **Project writes stay inside `.api-guardrail/` except one project memory document.** Do not
+    change project files, settings, or the host environment outside that folder. The only
+    permitted outside write is the single project memory target described at the top of this
+    skill: `AGENTS.md` or the host agent's existing project instruction file. Never write
+    user-level/global memory. The project record and the project memory entry are separate: the
+    record carries project facts, while memory carries the standing process.
+11. **Project memory before execution.** Every API-call task must write or refresh the standing
     procedure in the project's agent memory before discovery and again after the final daily
     report. A task is not complete until that close-out write is done or the user has been told
     plainly that the project memory target is unavailable. Do not use a global-memory fallback.
-11. **Prices come only from the user or their invoice.** No other source is used.
-12. **Never delete or edit the daily ledger to make a result look better.** Only the user may
+12. **Prices come only from the user or their invoice.** No other source is used.
+13. **Never delete or edit the daily ledger to make a result look better.** Only the user may
     reset it.
-13. **Never instrument the original program.** Copy the working tree to
+14. **Never instrument the original program.** Copy the working tree to
     `.api-guardrail/temp/<project>-<timestamp>/`, instrument only that retained copy, and run
     the copy. The original source must be byte-for-byte unchanged when the run finishes; never
     put the instrumented copy in the source tree.
-14. **Risk must be revalidated against the current code on every run.** The registry risk is a
+15. **Risk must be revalidated against the current code on every run.** The registry risk is a
     cache, not proof. Re-read the core logic, recount bounds, retries and waste, and update
     `risk`, `risk_reason`, `risk_evidence`, and `risk_reviewed_at` before showing the estimate.
-15. **Scan before every run, every time.** Run a full scan at onboarding and a fresh
+16. **Scan before every run, every time.** Run a full scan at onboarding and a fresh
     incremental scan of changed files immediately before every execution. The four channels
     are Python AST, Python regex, TypeScript/JavaScript AST, and TypeScript/JavaScript regex;
     Semgrep must run and its call evidence must be cross-validated; dependency-cruiser must run
@@ -278,7 +303,7 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     call confirmation). Treat the scan as a gate: if a mandatory engine is missing or failed, stop and fix setup;
     do not claim the project is fully reviewed. Record the scan timestamps, status, changed
     files, and report path in the registry and show scan/risk freshness before the estimate.
-16. **A scanner miss is not proof of absence, and a regex hit is not proof of a call.** Read
+17. **A scanner miss is not proof of absence, and a regex hit is not proof of a call.** Read
     the enclosing function and caller chain for every candidate that could reach a paid
     endpoint.
 
@@ -658,28 +683,74 @@ pretend that an interrupted, regex-only, or guessed scan is complete.
 
 ## 4. Phase 2 — Ask the user
 
-Ask one compact set of questions, using a table. Do not ask the user to edit code or reveal a
-secret value.
+Do not ask the user to edit code or reveal a secret value. Ask about key classification first,
+before any price or run-count question.
 
-| API type | Key name | Test or production? | Optional price |
-|---|---|---|---|
-| `vendor::order_detail` | `VENDOR_API_KEY` | test / production | amount + unit, or blank |
-| `llm::chat_completion` | `LLM_API_KEY` | test / production | amount + unit, or blank |
+### 4.1 Classification only
 
-Ask:
+| API type | Key name | Test or production? |
+|---|---|---|
+| `vendor::order_detail` | `VENDOR_API_KEY` | test / production |
+| `llm::chat_completion` | `LLM_API_KEY` | test / production |
 
-1. For every key: **is this a test key or a production key?**
-2. For a `per_call` API type: **what is the price for one call, and in what unit?**
-   This is optional. Use the user's unit verbatim (for example `CNY`, `USD`, `credits`).
-   Do not convert it to another currency. A blank price is a complete answer.
-3. For an `llm_tokens` API type: **what are the input and output prices, and in what token
+If the user does not answer, mark the key **production** and say so.
+
+### 4.2 Production-key recommendation gate — mandatory before price or run count
+
+If any key is production, do **not** immediately ask for a price or "how many calls". First
+give the production recommendation in the reply, then ask the decision question **for each
+production key**. The recommendation must appear in every production-related reply, question,
+and suggestion:
+
+> **Production key recommendation:** this is a production API key. I recommend making at most
+> **one real production call** to verify authentication and the response shape, saving a
+> sanitized mock response, and using a local mock/replay path for all subsequent development
+> and tests. This avoids repeated production spend and protects the production system.
+
+Offer exactly these choices:
+
+| Choice | Meaning |
+|---|---|
+| **A. Run once, then mock (recommended)** | Make exactly one real production call after approval; capture a sanitized fixture; use mock/replay for later tests. |
+| **B. I explicitly decline the mock recommendation** | Use the production key for the user's requested count per run, subject to the fixed 100-call cap. |
+
+Rules:
+
+- A user's silence, "ok", "sure", or a previous run approval is **not** a decline. Require an
+  explicit statement such as "I decline the one-call/mock recommendation; run N production
+  calls per run."
+- Do not ask for price or run count until the user chooses A or explicitly chooses B for that
+  key. Record the decision separately for each production key; one key's acceptance or decline
+  never applies to another key.
+- If A: after the one verified call, save a sanitized mock response/fixture (redact secrets,
+  tokens, personal data, and request headers), use it through a local mock or replay path, set
+  `API_GUARDRAIL_SELF_TEST=1` for mock traffic so it stays out of the billable ledger, and do
+  not call production again for development or tests unless the user starts a new guarded task.
+- If B: record the explicit production override in the registry, then follow the user's
+  per-run count. Repeat a one-line override reminder with every estimate: "Production override
+  recorded; hard cap remains 100 calls per execution."
+- The hard cap is unchanged for test and production keys: **100 API attempts per instrumented
+  execution**, exit code `101` before attempt 101. A production override never raises it.
+
+### 4.3 Price and run-count questions after classification
+
+For test keys, keep the original flow: ask the optional price, show the estimate, then wait for
+an explicit **Run**.
+
+For production keys after an explicit decline, or for the one-call/mock option, ask the optional
+price first. A blank price is a complete answer. Then proceed to Phase 4 for the estimate and
+run confirmation.
+
+1. For a `per_call` API type: **what is the price for one call, and in what unit?** This is
+   optional. Use the user's unit verbatim (for example `CNY`, `USD`, `credits`). Do not convert
+   it to another currency.
+2. For an `llm_tokens` API type: **what are the input and output prices, and in what token
    unit?** Ask for both rates. If the user gives a price per 1K tokens or per token, convert
    it to a per-1M rate with `scripts/api_price.py`'s `to_per_million`; do not convert currency.
    A blank LLM price is also a complete answer.
 
-If the user does not answer the key question, mark it **production** and say so. If the user
-does not supply a price, leave the price blank; the run remains count-only. Do not ask again
-and do not block the run because the price is unavailable.
+If the user does not supply a price, leave the price blank; the run remains count-only. Do not
+ask again and do not block the run because the price is unavailable.
 
 ## 5. Phase 3 — Write the project record
 
@@ -696,7 +767,15 @@ existing record; do not erase previously approved entries.
       "name": "VENDOR_API_KEY",
       "environment": "production",
       "declared_at": ".env:2",
-      "used_by": ["vendor::order_detail"]
+      "used_by": ["vendor::order_detail"],
+      "production_decision": {
+        "status": "accepted_one_call_then_mock",
+        "recommended_calls_before_mock": 1,
+        "mock_strategy": "sanitized fixture/replay",
+        "decided_at": "2026-11-29T10:00:00Z",
+        "declined_at": null,
+        "decline_scope": null
+      }
     }
   ],
   "api_calls": [
@@ -761,6 +840,11 @@ existing record; do not erase previously approved entries.
   "policy": {
     "require_explicit_confirmation": true,
     "show_pre_run_table": true,
+    "prefer_production_single_call_then_mock": true,
+    "production_initial_calls_before_mock": 1,
+    "require_explicit_decline_for_production_repeats": true,
+    "repeat_production_recommendation_in_messages": true,
+    "hard_cap_applies_to_test_and_production": true,
     "estimate_calls_from_runtime_parameters": true,
     "max_calls_per_execution": 100,
     "hard_stop_on_call_budget_exceeded": true,
@@ -785,6 +869,8 @@ existing record; do not erase previously approved entries.
     "fail_closed_when_scan_engine_missing": true,
     "rules": [
       "Show estimated calls and optional cost before every run; wait for explicit confirmation.",
+      "For every production key, recommend one verified production call then a sanitized mock/replay before asking for price or run count; only a clear user decline may authorize repeated production calls, and the override must be recorded.",
+      "Repeat the production recommendation in every pre-run reply, question, and suggestion until the user accepts or explicitly declines; after acceptance, remind that remaining work uses the mock; after a decline, show the recorded override with every estimate.",
       "Derive the estimate from the actual invocation parameters and show the formula and multipliers.",
       "Allow at most 100 API attempts per instrumented execution and force-stop with exit code 101 before attempt 101; user approval cannot raise this ceiling.",
       "The approval gate is call counts; a missing price never blocks a run.",
@@ -802,7 +888,12 @@ existing record; do not erase previously approved entries.
 
 This file is the project's registry for later tasks. Keep it in the project; it does not replace
 the project's agent memory document (`AGENTS.md` or the host agent's project instruction file).
-Never put a secret value in it.
+Never put a secret value in it. For `production_decision.status`, use
+`accepted_one_call_then_mock` or `declined_mock_recommendation`; for a decline, set
+`declined_at` and record the user's exact requested count/policy in `decline_scope` (for example
+`"decline_scope": "3 production calls per run"`). Never infer a decline from silence, "ok", or a
+previous approval. Clear a stale acceptance or decline when the user starts a new guarded task
+and makes a new explicit decision.
 
 If a policy already exists, do not silently weaken it. If the user explicitly changes a rule,
 record the change and continue.
@@ -921,6 +1012,24 @@ reviewed executions whose estimate is at most 100. If the user insists on the la
 still instrument the copy with the same 100-call hard stop, run only the first 100 calls, and
 report the run as partial and truncated. Never describe it as a completed larger run.
 
+### 6.3 Production-key gate in every pre-run message
+
+Before the estimate table, inspect the keys used by this execution:
+
+- **Production key, no recorded decision:** do not show a Run confirmation yet. Start the reply
+  with the production recommendation, ask for the explicit one-call-then-mock accept/decline
+  decision, and stop. Do not ask for a price or run count in that message.
+- **Production key, recommendation accepted:** make the estimate exactly **1 production call**,
+  then state that the agent will capture a sanitized mock and use mock/replay for subsequent
+  development. Ask for the explicit Run for that one call.
+- **Production key, explicit decline recorded:** show a one-line
+  `Production override recorded: <scope>; hard cap remains 100 calls per execution.` before the
+  estimate. Then use the user's requested count, never above 100 per execution, and keep the
+  override reminder on every later estimate.
+
+The 100-call hard cap applies identically to test and production keys. A production override
+changes only how many calls the user asks for, not the cap.
+
 Read the registry, rescan the current code for new or changed call types, and show the estimated
 call counts. **The approval gate is the call-count estimate; price is supplementary.** Never
 ask for a price, wait for a price, or refuse to run because a price is missing. Always show the
@@ -1018,6 +1127,15 @@ makes the count reproducible, and leaves the edited copy available for inspectio
    temp directory.
 8. Re-check the original: `git diff --name-only` (or the recorded hashes) must show that the
    source did not change. If it did, stop and report the leaked edit; do not delete evidence.
+
+**Production accepted path (one call then mock).** When the user accepts the production
+recommendation, instrument the copy normally and run only the single approved production
+call. Save a sanitized response fixture under `.api-guardrail/mocks/` (redact credentials,
+tokens, personal data, and request headers; never save the production key). Then switch the
+development/test path to a local mock or replay server, set `API_GUARDRAIL_SELF_TEST=1` so mock
+attempts do not enter the billable ledger, and do not call production again for that task unless
+the user starts a new guarded task and re-approves it. If a response cannot be safely sanitized,
+do not store it; ask the user how to proceed.
 
 If the copy cannot run because the program uses absolute paths, private system state, or an
 irreproducible environment, stop and ask the user. Do not fall back to editing the original.
@@ -1153,6 +1271,12 @@ fields.
 Run the program once, within the confirmed scope. Do not retry a paid run after a failure
 without a new estimate and confirmation.
 
+For the accepted production one-call path, after the single successful production call, save
+the sanitized response under `.api-guardrail/mocks/`, switch development and tests to the local
+mock/replay path with `API_GUARDRAIL_SELF_TEST=1`, and report that production will not be called
+again for this task. For a recorded production override, repeat the override line and the
+100-call cap in the report.
+
 After it finishes, read the dashboard state and report the **daily cumulative** table:
 
 | API type | Risk | Calls today | Unit price | Estimated cost today |
@@ -1187,8 +1311,9 @@ to continue, and each execution is capped independently.
 This is part of every run that touched an API, not an optional follow-up. Before you end the
 task, update the marked `api-call-guardrail` block in the **current project's agent memory
 document** with the last enforced date, the project path, the parameter-derived call estimate,
-the fixed 100-call ceiling, the exit code if the hard stop fired, the API types involved, and
-the daily total you just reported. Use the target-selection order from the top of this skill:
+the fixed 100-call ceiling, the exit code if the hard stop fired, the API types involved, the
+production recommendation decision (accepted or explicitly declined), and the daily total you
+just reported. Use the target-selection order from the top of this skill:
 existing `AGENTS.md`, then the host agent's existing project instruction file, otherwise
 create `AGENTS.md`. Keep the standing procedure in the block; do not replace unrelated project
 instructions. If the write fails, tell the user exactly which project memory path failed and do
@@ -1252,6 +1377,11 @@ response body in project memory.
 | Real invocation parameters are unknown | Do not guess and do not run; ask for the argument, config, or row count needed to compute calls. |
 | 100-call hard stop fires (exit 101) | Report the run as truncated at the ceiling; do not retry the remainder in the same approval, and never remove the guard. |
 | User insists on more than 100 calls | Explain the fixed ceiling; split into separately reviewed executions or reduce the parameters. The cap is never raised. |
+| Production key found | Give the one-call-then-mock recommendation before discussing run counts; proceed only after acceptance or an explicit decline. |
+| User accepts one-call-then-mock | Run exactly one production call, sanitize and store the response under `.api-guardrail/mocks/`, then use mock/replay with `API_GUARDRAIL_SELF_TEST=1`. |
+| The production response cannot be safely sanitized | Do not store it; stop and ask the user how to proceed. Never keep credentials or personal data in a fixture. |
+| The single production call fails | Report the failure and the count; do not retry production without a new decision and confirmation. |
+| User explicitly declines the production recommendation | Record the decline in the registry, run only the requested count, repeat the override and the 100-call cap in the report. |
 | Changed files cannot be determined | Fall back to a full scan; say so in the report. Do not claim an incremental scan occurred. |
 | Counter cannot write | Stop and report; do not claim the counts are complete. |
 | Dashboard cannot start | Say so plainly; do not claim the user saw a panel. |
@@ -1269,6 +1399,9 @@ response body in project memory.
 - [ ] A fresh incremental scan of changed files ran immediately before the estimate; its status is `ok`.
 - [ ] Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence was cross-validated; dependency-cruiser module relationships are recorded in `module_dependencies`; `found_by` and `verification` are correct.
 - [ ] `last_scan_at`, `last_full_scan_at`, `last_pre_run_scan_at`, `scan.status`, and `changed_files` are current in the registry.
+- [ ] Every production key received the one-call-then-mock recommendation before any run-count discussion; acceptance or explicit decline is recorded in `production_decision`.
+- [ ] On acceptance, exactly one production call ran and its sanitized fixture is under `.api-guardrail/mocks/`; subsequent development/tests used mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
+- [ ] On explicit decline, the override is recorded in the registry and repeated in the report; silence was never treated as a decline.
 - [ ] Keys found by name; no values stored or printed.
 - [ ] Every paid API type has a core call location, risk, and key.
 - [ ] Risk was revalidated against the current code; `risk_reviewed_at` and `risk_evidence` are current.
@@ -1287,7 +1420,7 @@ response body in project memory.
 - [ ] The dashboard was started and the post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
 - [ ] A run that hit the hard stop was reported as truncated/partial; the remaining calls were not silently retried.
-- [ ] The project agent memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, any exit code, scan times, and daily total.
+- [ ] The project agent memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, production decision/override, any exit code, scan times, and daily total.
 - [ ] No secret value, fabricated price, per-run log, hidden scan bypass, raised/removed hard cap, or stale-risk/scan claim exists.
 
 ## 12. Final memory assertion — do not skip this
@@ -1302,6 +1435,7 @@ and the dashboard report. The block must also record the mandatory scan toolchai
 coding-agent setup result, the four channels, the cross-validation rule, the full-onboarding
 scan, the incremental pre-run scan gate, the parameter-derived call estimate, and the
 unconditional 100-call execution ceiling. At close-out, include the latest full/pre-run scan
-times, the scan status, whether the hard stop fired (exit code `101`), and the daily total. If
-the project memory target is unavailable, say so plainly and stop; never fall back to
-user-global memory and never silently skip this requirement.
+times, the scan status, the production recommendation decision and any recorded override,
+whether the hard stop fired (exit code `101`), and the daily total. If the project memory target
+is unavailable, say so plainly and stop; never fall back to user-global memory and never
+silently skip this requirement.
