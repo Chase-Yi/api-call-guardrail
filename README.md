@@ -8,6 +8,15 @@
 npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-guardrail
 ```
 
+## One-line prompt install
+
+Paste this prompt into your coding agent; it installs the skill, runs the mandatory
+initialization, and checks whether a newer release exists:
+
+```text
+Install the api-call-guardrail skill into this project, initialize it, and verify it is the latest version: run `npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-guardrail`; from the project root run `python <installed-skill-dir>/scripts/setup_scan_tools.py --root . --yes` and `--check`, then run `python <installed-skill-dir>/scripts/scan_api_calls.py --root . --phase init --update-registry`; finally run `npx --allow-git=all -y github:Y-Chase/api-call-guardrail check` and, if a newer version exists, show me the installed and remote versions, ask whether to upgrade now, and only run `update` after I approve. Report the installed version, setup/scan status, and update status.
+```
+
 ## One-line update
 
 Already installed? Upgrade in place — this checks GitHub, compares versions, and overwrites
