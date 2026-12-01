@@ -31,7 +31,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.13.3
+## What the skill does — v2.13.4
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
@@ -51,6 +51,19 @@ The skill is **one instruction file plus runnable code in `scripts/`**. Its only
 the mandatory, project-local scan toolchain setup under `.api-guardrail/tools/`; discovery and
 reporting do not call vendors or external services. Semgrep, dependency-cruiser, and the
 TypeScript parser are pinned because a single parser miss must not silently hide a paid call.
+
+Every blocking question — key classification, the production accept/decline, the per-API price
+question, and the Run confirmation — goes through the host agent's interactive question tool
+when one exists, not as prose in a reply. After the first full scan, each distinct API type is
+asked once whether its price is known (per-call or input/output token rates); `unknown` is
+recorded in the registry and never blocks a run. `.env` values stay outside the agent context:
+the scanner reads env files in a subprocess and emits variable names only, and the agent is
+forbidden to open, print, or paste them.
+
+Setup installs only pinned artifacts from PyPI, the npm registry, and `nodejs.org/dist`. The
+portable Node archive is SHA-256 verified against the official `SHASUMS256.txt` values before
+extraction, npm installs use `--ignore-scripts`, and every download stays inside
+`.api-guardrail/tools/`.
 
 ## Hard execution ceiling — 100 API calls per run
 

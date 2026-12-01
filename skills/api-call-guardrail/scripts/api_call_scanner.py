@@ -357,21 +357,26 @@ def iter_env_files(root: Path) -> Tuple[List[Path], List[str]]:
 
 
 def scan_env_declarations(paths: Sequence[Path]) -> List[Dict[str, Any]]:
+    """Extract declaration names only, never values.
+
+    Env files are read one line at a time and the right-hand side is discarded
+    immediately; no value ever enters the report, a log, or stdout.
+    """
     declarations: List[Dict[str, Any]] = []
     for path in paths:
         try:
-            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                for line_no, line in enumerate(handle, 1):
+                    match = ENV_DECL_RE.match(line)
+                    if not match:
+                        continue
+                    declarations.append({
+                        "name": match.group(1),
+                        "file": str(path),
+                        "line": line_no,
+                    })
         except OSError:
             continue
-        for line_no, line in enumerate(text.splitlines(), 1):
-            match = ENV_DECL_RE.match(line)
-            if not match:
-                continue
-            declarations.append({
-                "name": match.group(1),
-                "file": str(path),
-                "line": line_no,
-            })
     return declarations
 
 
@@ -439,6 +444,12 @@ def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
         "env_files_scanned": len(env_files),
         "env_declarations": declarations,
         "env_keys": env_keys,
+        "secret_isolation": {
+            "env_values_emitted": False,
+            "env_names_only": True,
+            "env_files_read_line_by_line": True,
+            "scan_network_access": False,
+        },
         "call_candidates": calls,
         "parse_failures": parse_failures,
         "notes": notes,

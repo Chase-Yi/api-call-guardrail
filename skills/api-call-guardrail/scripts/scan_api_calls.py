@@ -53,6 +53,13 @@ SECRET_LIKE_RE = re.compile(
     r"(?i)(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}|\b[A-Fa-f0-9]{32,}\b"
 )
 LONG_STRING_RE = re.compile(r"(['\"])(?:(?!\1).){24,}\1")
+SECRET_ISOLATION = {
+    "env_values_emitted": False,
+    "env_names_only": True,
+    "env_file_contents_in_report": False,
+    "snippets_redacted": True,
+    "scan_network_access": False,
+}
 
 
 def log(message: str) -> None:
@@ -516,6 +523,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
             "call_candidates": [],
             "env_keys": [],
+            "secret_isolation": dict(SECRET_ISOLATION),
             "errors": [],
         }
         output_path = root / args.output
@@ -621,6 +629,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "call_candidates": calls,
         "scanned_files": sorted(scanned_files),
         "env_keys": (py.get("env_keys") or []) + (ts.get("env_keys") or []),
+        "secret_isolation": dict(SECRET_ISOLATION),
         "errors": errors + [
             item for item in [
                 semgrep_result.get("detail") if semgrep_result.get("status") != "ok" else None,

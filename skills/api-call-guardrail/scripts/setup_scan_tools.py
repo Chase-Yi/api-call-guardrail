@@ -21,6 +21,7 @@ Use ``--check`` for a read-only readiness check.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -50,8 +51,24 @@ TYPESCRIPT_VERSION = "5.9.3"
 MIN_PYTHON = (3, 10)
 MAX_PYTHON = (3, 13)
 NODE_RUNTIME_VERSION = "22.14.0"
+# Official SHA-256 values from https://nodejs.org/dist/v22.14.0/SHASUMS256.txt.
+# The downloaded archive must match its platform entry exactly; there is no bypass.
+NODE_ARCHIVE_SHA256 = {
+    "node-v22.14.0-win-x64.zip": "55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217",
+    "node-v22.14.0-linux-x64.tar.xz": "69b09dba5c8dcb05c4e4273a4340db1005abeafe3927efda2bc5b249e80437ec",
+    "node-v22.14.0-darwin-x64.tar.gz": "6698587713ab565a94a360e091df9f6d91c8fadda6d00f0cf6526e9b40bed250",
+}
 SYSTEM = platform.system().lower()
 MACHINE = platform.machine().lower()
+
+
+def sha256_file(path: Path) -> str:
+    """Return the SHA-256 of a file without loading it into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def log(message: str) -> None:
@@ -231,6 +248,15 @@ def download_node_runtime(tools_dir: Path) -> str:
             urllib.request.urlretrieve(url, archive)
         except Exception as exc:  # noqa: BLE001 - network boundary
             raise RuntimeError(f"cannot download Node {NODE_RUNTIME_VERSION}: {exc}") from exc
+        expected = NODE_ARCHIVE_SHA256.get(archive_name)
+        if not expected:
+            raise RuntimeError(f"no pinned SHA-256 for {archive_name}; refusing an unverified runtime")
+        actual = sha256_file(archive)
+        if actual.lower() != expected.lower():
+            raise RuntimeError(
+                f"Node archive checksum mismatch for {archive_name}: expected {expected}, got {actual}"
+            )
+        log(f"verified SHA-256 {actual} for {archive_name}")
         if SYSTEM == "windows":
             with zipfile.ZipFile(archive) as bundle:
                 bundle.extractall(destination.parent)
@@ -377,6 +403,28 @@ def status_document(
         },
         "semgrep": check_semgrep(tools_dir, allow_global),
         "dependency_cruiser": check_node_tools(tools_dir, selected_node),
+        "provenance": {
+            "semgrep": {
+                "source": "PyPI",
+                "version": SEMGREP_VERSION,
+                "installer": "pip in a project-local virtualenv",
+            },
+            "dependency_cruiser": {
+                "source": "npm registry",
+                "version": DEPENDENCY_CRUISER_VERSION,
+                "installer": "npm --ignore-scripts",
+            },
+            "typescript": {
+                "source": "npm registry",
+                "version": TYPESCRIPT_VERSION,
+                "installer": "npm --ignore-scripts",
+            },
+            "node_runtime": {
+                "source": f"https://nodejs.org/dist/v{NODE_RUNTIME_VERSION}/",
+                "version": NODE_RUNTIME_VERSION,
+                "integrity": "SHA-256 verified against the official SHASUMS256.txt values",
+            },
+        },
     }
 
 
@@ -435,7 +483,7 @@ def install_node_tools(tools_dir: Path, node_path: str) -> Dict[str, Any]:
             },
         }, indent=2) + "\n", encoding="utf-8")
     result = run([
-        npm, "install", "--no-audit", "--no-fund", "--prefix", str(node_dir),
+        npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", str(node_dir),
         f"dependency-cruiser@{DEPENDENCY_CRUISER_VERSION}",
         f"typescript@{TYPESCRIPT_VERSION}",
     ])

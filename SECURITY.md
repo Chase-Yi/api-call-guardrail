@@ -16,8 +16,12 @@ project's** agent memory document, as required by the skill; it never writes use
   installs pinned packages from PyPI and npm into `.api-guardrail/tools/`.
 - Prices come from the user or their invoice; no other source is used.
 - No secret values are printed, copied, logged, or stored. Only key names and file locations.
-  Scan snippets redact token-like strings, but they still contain source text; the scan report
-  is local and git-ignored. Do not share it without reviewing it.
+  `.env` files are read only inside the scanner subprocess, one line at a time; the report and
+  stdout contain variable names, file paths, and line numbers only. The coding agent is
+  instructed never to open or print a `.env` file and never to request a secret in chat; the
+  scan report carries a `secret_isolation` block recording that no values are emitted. Scan
+  snippets redact token-like strings, but they still contain source text; the scan report is
+  local and git-ignored. Do not share it without reviewing it.
 - No credentials are requested by the skill.
 - No counter injection or source edits in the original project. Counting and the hard guard
   happen only in a copy retained under `.api-guardrail/temp/`; the original source remains
@@ -62,8 +66,11 @@ command) performs one project-local install. Review these exact actions before a
 | Portable Node runtime (only when project Node is incompatible) | nodejs.org official distribution | `22.14.0` | `.api-guardrail/tools/runtimes/` |
 
 The portable Node download is a scanner-only runtime; the project's own Node/Python environment
-is not modified. The scanner invokes the AST channels as explicit subprocess/function calls with
-the selected compatible runtimes.
+is not modified. Its archive is checked against a pinned SHA-256 value taken from the official
+`https://nodejs.org/dist/v22.14.0/SHASUMS256.txt` before extraction; a missing hash or a
+mismatch is a hard stop. npm installs use `--ignore-scripts`, so dependency lifecycle scripts do
+not run. The scanner invokes the AST channels as explicit subprocess/function calls with the
+selected compatible runtimes.
 
 No remote shell installer is executed. `setup_scan_tools.py --check` verifies the pinned
 versions without installing anything. `--allow-global-tools` is an explicit opt-in for a

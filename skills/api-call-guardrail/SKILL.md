@@ -13,7 +13,7 @@ description: >
   incremental scan and explicit confirmation before every execution; force-open the local daily
   dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
-version: 2.13.3
+version: 2.13.4
 ---
 
 # API Call Guardrail
@@ -49,6 +49,15 @@ version: 2.13.3
 > remote versions and offers **Upgrade now** / **Later**. The user decides; never upgrade
 > silently, never skip the prompt, and never let a failed check block real work. Full rules are
 > in "Skill installation and self-update" below.
+>
+> **ASK TOOL MANDATE — USE THE HOST'S QUESTION TOOL FOR EVERY GATE.**
+>
+> If the host agent exposes an interactive question tool (GitHub Copilot: the ask-questions
+> tool; Claude Code: `AskUserQuestion`; any equivalent on another host), use that tool for
+> every blocking decision in this skill — key classification, the production accept/decline,
+> the per-API price question, the Run confirmation, and the update choice. Do not ask these as
+> prose in a normal reply. Only when the host has no such tool may you ask a direct question
+> and stop. Full rules are in "Asking the user — use the host's question tool" below.
 >
 > **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
@@ -94,8 +103,9 @@ version: 2.13.3
 >    before every execution. Write `last_full_scan_at`, `last_pre_run_scan_at`, scan status,
 >    report path, and changed files into the registry. Revalidate risk against the current code
 >    every time; stale scan/risk evidence must be shown and fixed before the estimate.
-> 5. Show the discovery and risk tables, then ask only whether each key is test or production.
->    Do not ask for a price or a run count in the same message when any key may be production.
+> 5. Use the host's question tool for every question when it exists. Show the discovery and
+>    risk tables, then ask only whether each key is test or production. Do not ask for a price
+>    or a run count in the same message when any key may be production.
 > 6. **Production-key recommendation gate.** If any key is production, the agent must
 >    proactively recommend the production-safe path in every reply, question, and suggestion:
 >    make **at most one real production call** to verify the integration, capture a sanitized
@@ -111,6 +121,9 @@ version: 2.13.3
 > 8. Before every execution: re-read the current core logic and refresh risk and risk evidence
 >    if bounds or waste changed; show estimated calls by API type and any known estimated cost;
 >    wait for an explicit "Run"; price is optional and a missing price never blocks a run.
+>    After the initial full scan, ask every distinct API type once whether its price is known
+>    (per-call or input/output token rates) and record the answer in the registry; "unknown"
+>    is a complete answer.
 >    For production keys, repeat the one-call-then-mock recommendation in every pre-run reply,
 >    question, and suggestion until the user accepts or explicitly declines; after acceptance,
 >    remind that remaining work uses the mock; after a recorded decline, still show the
@@ -134,7 +147,9 @@ version: 2.13.3
 >     before the request and attach prompt/completion tokens in the matching finish event after
 >     the response; never count the finish event again. Use the LLM token cost function, never
 >     a per-call price.
-> 11. Never store or print secret values; never invent a price; never present a per-run total.
+> 11. Never open, read, print, copy, or paste `.env` or secret-store values; use the scanner's
+>     names-only output. If a value appears in output, stop and recommend rotation. Never
+>     invent a price; never present a per-run total.
 > 12. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >     project path, scan times, and daily totals, so the next task starts from the same
 >     discipline.
@@ -238,6 +253,85 @@ Other flags: `--dir <path>` (one copy), `--repo <owner/repo>` (fork), `--ref <br
 `--from <dir>` (reviewed checkout), `-f, --force` (same-version drift or downgrade),
 `--no-backup`, `--no-prune`, `-q`, `--json`.
 
+### Asking the user — use the host's question tool
+
+Every answer this skill requires is a blocking user decision: key classification, the
+production accept/decline, each per-API price question, the Run confirmation, and the
+skill-update choice. When the host agent has an interactive question tool, you MUST use it
+instead of asking inside ordinary reply text:
+
+| Host | Question tool |
+|---|---|
+| GitHub Copilot (VS Code) | ask-questions tool (`vscode_askQuestions`) |
+| Claude Code | `AskUserQuestion` |
+| Another host | any equivalent dialog, menu, or selection tool |
+
+Rules:
+
+- Put the real choices in the tool, for example `A. Run once, then mock (recommended)` /
+  `B. I explicitly decline the mock recommendation`; `Upgrade now` / `Later`; or `Run` /
+  `Reduce scope` / `Cancel`. A question in prose is not a question when a tool exists.
+- Use freeform input only when the user must supply a value (price, amount, unit, call count).
+- Ask one decision per prompt. Never bundle key classification, price, production decision,
+  and run approval into one question.
+- Never request a secret value through the question tool or chat. If a value must be entered,
+  tell the user to type it directly in the terminal.
+- After the tool returns, restate the answer in one line and continue. If the user cancels,
+  stop and do not run.
+- Only when the host has no question tool may you ask as a direct question in the reply and
+  then stop and wait. Do not bury a question in prose alongside other work.
+
+### Environment secret isolation
+
+`.env`, `.env.*`, and secret-manager payloads are value-isolated from the agent context:
+
+- The Python scanner opens env files in a subprocess, reads one line at a time, and emits only
+  variable names, file paths, line numbers, and read sites. Values are never stored in the
+  report, snippets, notes, stdout, or logs. `secret_isolation` in the scan report records this
+  guarantee.
+- You (the coding agent) must never open, `cat`, grep, diff, copy, or paste a `.env` file, a
+  secret-manager export, or a credential store. Do not run `printenv`, `env`, `Get-ChildItem
+  Env:`, `set`, or equivalent commands. Use the scan report's `env_declarations` / `env_keys`
+  names only.
+- Run instrumented programs with the variables loaded at runtime by the program itself; never
+  echo, log, or include a value in a URL, header dump, error message, prompt, report, or chat
+  message. Sanitize captured output before showing it.
+- Never ask the user to paste a key or token into chat. If a value must be entered, the user
+  types it directly in the terminal.
+- If a value becomes visible in a terminal, message, log, or model context, do not repeat it;
+  tell the user it was exposed and recommend rotating the credential.
+
+### Install provenance and artifact integrity
+
+Setup is a one-time, version-pinned install into `.api-guardrail/tools/`. There is no
+`curl | bash`, no remote shell installer, no minified or obfuscated skill code, and no telemetry.
+The skill scripts are plain Python/Node files in `skills/api-call-guardrail/scripts/` and are
+reviewable before you run them.
+
+| Artifact | Source | Pin | Integrity and execution boundary |
+|---|---|---|---|
+| Skill files | this repository / its GitHub tarball | release tag | plain text, reviewable; the updater writes only the skill subtree |
+| Semgrep | PyPI `semgrep` | `1.187.0` | installed by `pip` into a local venv under `tools/venv/`; TLS to PyPI; no shell installer |
+| dependency-cruiser | npm registry | `18.9.0` | `npm install --ignore-scripts` into `tools/node/`; lifecycle scripts disabled |
+| TypeScript parser | npm registry | `5.9.3` | `npm install --ignore-scripts` into `tools/node/`; lifecycle scripts disabled |
+| Portable Node (only when the project Node is incompatible) | `https://nodejs.org/dist/v22.14.0/` | `22.14.0` | SHA-256 verified against the official `SHASUMS256.txt` values before extraction; extracted only under `tools/runtimes/`; only the `node` binary is used |
+| Compatible Python for Semgrep (only when no 3.10–3.13 exists) | `uv python install 3.12` | 3.12 | uv verifies its own downloads; the project runtime is not modified |
+
+Rules:
+
+- `setup_scan_tools.py --yes` is mandatory before installing; without it the installer refuses.
+  `--check` is read-only and reports the pinned sources, versions, paths, and provenance.
+- Every download stays under `.api-guardrail/tools/` and is git-ignored. Deleting that folder
+  removes the toolchain.
+- A checksum mismatch, a missing pinned hash, or an unexpected version is a hard stop. Never
+  bypass or "repair" it by installing an unpinned substitute.
+- The scanners make no network requests. The only network access in the whole workflow is this
+  explicit setup and the separate skill updater described above.
+- The dashboard binds to `127.0.0.1` and reads local files only.
+- Inspect `setup_scan_tools.py`, `scan_api_calls.py`, `scan_policy.py`, `api_call_scanner.py`,
+  `api_call_scanner.mjs`, and `semgrep_api_rules.yml` before approving setup if you need a
+  supply-chain review.
+
 ### Scan tool inventory — what each engine does
 
 Every row is part of the mandatory scan gate. These are not optional helpers, and the coding
@@ -263,7 +357,8 @@ into proof.
 ### Mandatory scan toolchain setup
 
 `npx skills add` only copies skill files; it has no project post-install hook. Therefore the
-first guarded use in every project **must** install the toolchain.
+first guarded use in every project **must** install the toolchain. Pinned sources and
+integrity checks are documented in "Install provenance and artifact integrity" above.
 
 > **CODING AGENT — DO NOT SKIP THIS AND DO NOT DELEGATE IT TO THE USER.** Run the installer
 > yourself, wait for it to finish, and run `--check`. `scan_api_calls.py`'s auto-install is a
@@ -339,7 +434,10 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
    spans every API type in the process and includes retries and failed attempts.
 5. **Daily totals only.** Never create per-run call logs. Every actual count goes into the
    current day's ledger and the dashboard aggregates by day.
-6. **Never print, copy, or store a secret value.** Record key **names** and locations only.
+6. **Never print, copy, store, or open a secret value.** Record key **names** and locations
+   only. Treat `.env`, `.env.*`, secret-manager exports, and credential stores as isolated:
+   never read those files or run `printenv`/`env`/`set`-style dumps. Use the scanner's
+   names-only inventory. If a value appears in output, stop and recommend rotation.
 7. **Never invent a price, and never require one.** A price is optional; if it is missing,
    show `Unknown` in the price/cost fields and continue. Missing price must not block, delay,
    or cause a refusal to run. Never show `$0` or "free" for an unknown price.
@@ -389,6 +487,16 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
 17. **A scanner miss is not proof of absence, and a regex hit is not proof of a call.** Read
     the enclosing function and caller chain for every candidate that could reach a paid
     endpoint.
+18. **Use the host's question tool for every gate, and ask the price question once per API
+    type.** If the host exposes an interactive question tool, every required decision goes
+    through it, not prose. After the initial full scan, ask every distinct API type at least
+    once whether the user knows its price (per-call, or input/output token rates); record the
+    answer in the registry even when the answer is "unknown". A missing price still never
+    blocks a run, and the same type is not asked again unless the user supplies an update or a
+    new API type appears.
+19. **Keep environment values out of the agent context.** Never open or read `.env` files;
+    the scanner emits names only. Run programs with values loaded at runtime, never echo them,
+    and sanitize output before showing it. If a value is exposed, stop and recommend rotation.
 
 ## 2. Phase 0 — Read the project record and project agent memory
 
@@ -433,9 +541,11 @@ cover it yet; do not pretend that a partial regex pass is a full inventory.
 
 ### 3.1 Find key names (never values)
 
-Search manifests, environment files, configuration, secret-manager references, and source
-code for names such as `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_CLIENT_SECRET`, and SDK
-credential fields.
+Search manifests, configuration, secret-manager references, source code, and the scan report's
+names-only env inventory for names such as `*_API_KEY`, `*_TOKEN`, `*_SECRET`,
+`*_CLIENT_SECRET`, and SDK credential fields. Do not open `.env` or `.env.*` yourself and never
+read a value; the Python scanner extracts declaration names in a subprocess. `.env.example` is
+safe to read only when it contains placeholders. See "Environment secret isolation".
 
 | Key name | Declared at | Read at | Used by |
 |---|---|---|---|
@@ -449,8 +559,9 @@ the project record, or the dashboard.
 Do not stop at a key list. For every key, build a three-step chain: **declared → read →
 client/call**. Use every signal available:
 
-- `.env`, `.env.*`, `.env.example`, `.env.local`, `.env.test`, and deployment environment
-  manifests.
+- The scanner's names-only inventory for `.env`, `.env.*`, `.env.local`, `.env.test`, and
+  deployment environment manifests; never read those files directly. Only `.env.example` may
+  be opened, and only when its values are placeholders.
 - Python: `os.getenv`, `os.environ.get`, `os.environ[...]`, `pydantic` settings, `python-dotenv`,
   `django-environ`, `decouple`, and framework config modules.
 - TypeScript/JavaScript: `process.env.X`, `process.env["X"]`, `import.meta.env.VITE_*`,
@@ -753,7 +864,8 @@ bill.
 
 ### 3.11 Show the discovery table
 
-Show this before asking questions:
+Show this before asking questions. Every question in Phase 2 goes through the host's question
+tool when one exists (see "Asking the user — use the host's question tool"):
 
 | API type | Billing | Core call logic | Key name | Risk | Why | Confidence | Price (optional) |
 |---|---|---|---|---|---|---|---|
@@ -766,10 +878,13 @@ pretend that an interrupted, regex-only, or guessed scan is complete.
 
 ## 4. Phase 2 — Ask the user
 
-Do not ask the user to edit code or reveal a secret value. Ask about key classification first,
-before any price or run-count question.
+Use the host's question tool for each gate when it exists. Do not ask the user to edit code or
+reveal a secret value. Ask about key classification first, before any price or run-count
+question.
 
 ### 4.1 Classification only
+
+Ask through the host's question tool, with one choice per key: **test** or **production**.
 
 | API type | Key name | Test or production? |
 |---|---|---|
@@ -782,8 +897,8 @@ If the user does not answer, mark the key **production** and say so.
 
 If any key is production, do **not** immediately ask for a price or "how many calls". First
 give the production recommendation in the reply, then ask the decision question **for each
-production key**. The recommendation must appear in every production-related reply, question,
-and suggestion:
+production key through the host's question tool**. The recommendation must appear in every
+production-related reply, question, and suggestion:
 
 > **Production key recommendation:** this is a production API key. I recommend making at most
 > **one real production call** to verify authentication and the response shape, saving a
@@ -817,25 +932,25 @@ Rules:
 - The hard cap is unchanged for test and production keys: **100 API attempts per instrumented
   execution**, exit code `101` before attempt 101. A production override never raises it.
 
-### 4.3 Price and run-count questions after classification
+### 4.3 Price discovery — mandatory once per API type
 
-For test keys, keep the original flow: ask the optional price, show the estimate, then wait for
-an explicit **Run**.
+After the initial full scan and before the first execution, ask the price question for **every
+distinct API type** in the discovery table, even when the user previously said price is
+optional. Ask through the host's question tool with a freeform price field; one question per
+type, never bundled with classification or run approval.
 
-For production keys after an explicit decline, or for the one-call/mock option, ask the optional
-price first. A blank price is a complete answer. Then proceed to Phase 4 for the estimate and
-run confirmation.
-
-1. For a `per_call` API type: **what is the price for one call, and in what unit?** This is
-   optional. Use the user's unit verbatim (for example `CNY`, `USD`, `credits`). Do not convert
-   it to another currency.
-2. For an `llm_tokens` API type: **what are the input and output prices, and in what token
+1. For a `per_call` API type: **do you know the price for one call, and in what unit?** Use the
+   user's unit verbatim (for example `CNY`, `USD`, `credits`). Do not convert currency.
+2. For an `llm_tokens` API type: **do you know the input and output prices, and in what token
    unit?** Ask for both rates. If the user gives a price per 1K tokens or per token, convert
    it to a per-1M rate with `scripts/api_price.py`'s `to_per_million`; do not convert currency.
-   A blank LLM price is also a complete answer.
 
-If the user does not supply a price, leave the price blank; the run remains count-only. Do not
-ask again and do not block the run because the price is unavailable.
+Record the answer in the registry's `price_discovery` for that type: `asked_at`,
+`response` (`provided`, `unknown`, or `declined`), and `price_known`. A blank answer is a
+complete answer recorded as `unknown`. A missing price must never block, delay, or cause a
+refusal to run. Do not ask the same type again unless its pricing model changes or the user
+supplies an update later (§5.1). If a later scan discovers a new API type, ask that type once
+before estimating its first run.
 
 ## 5. Phase 3 — Write the project record
 
@@ -881,6 +996,11 @@ existing record; do not erase previously approved entries.
         "waste_finding": "same reference payload fetched per row"
       },
       "key": "VENDOR_API_KEY",
+      "price_discovery": {
+        "asked_at": "2026-11-29T10:00:00Z",
+        "response": "provided",
+        "price_known": true
+      },
       "price": {"amount": 0.12, "unit": "CNY", "per": "call"}
     },
     {
@@ -898,6 +1018,11 @@ existing record; do not erase previously approved entries.
         "waste_finding": "none found"
       },
       "key": "LLM_API_KEY",
+      "price_discovery": {
+        "asked_at": "2026-11-29T10:00:00Z",
+        "response": "unknown",
+        "price_known": false
+      },
       "price": {
         "unit": "USD",
         "input_per_million": 0.5,
@@ -926,8 +1051,8 @@ existing record; do not erase previously approved entries.
   },
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.13.3",
-    "remote_version": "2.13.3",
+    "installed_version": "2.13.4",
+    "remote_version": "2.13.4",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -953,6 +1078,11 @@ existing record; do not erase previously approved entries.
     "never_fabricate_prices": true,
     "price_optional": true,
     "never_block_on_missing_price": true,
+    "ask_price_once_per_api_type_after_first_scan": true,
+    "price_question_required_after_initial_scan": true,
+    "use_host_question_tool_when_available": true,
+    "never_request_secrets_in_chat": true,
+    "isolate_env_values_from_agent_context": true,
     "persist_standing_process_to_project_memory": true,
     "memory_scope": "project",
     "memory_target_precedence": [
@@ -978,7 +1108,10 @@ existing record; do not erase previously approved entries.
       "Never invent a price or show an unknown price as zero.",
       "Run a full scan at onboarding and a fresh incremental scan before every execution; cross-validate Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence; record dependency-cruiser module relationships separately.",
       "Do not run when a mandatory scan engine is missing or the scan is partial; fix the toolchain first.",
-      "Check for a newer skill release at the start of every session; when one exists, open a blocking prompt with the installed and remote versions and let the user choose Upgrade now or Later; never upgrade silently."
+      "Check for a newer skill release at the start of every session; when one exists, open a blocking prompt with the installed and remote versions and let the user choose Upgrade now or Later; never upgrade silently.",
+      "Use the host's interactive question tool for every gate when it exists; do not ask required decisions as ordinary reply prose.",
+      "After the initial full scan, ask every distinct API type once whether its price is known; record provided or unknown; a missing price never blocks a run.",
+      "Never open or read .env values; use the scanner's names-only inventory and keep secrets out of the model context."
     ]
   }
 }
@@ -1005,7 +1138,8 @@ A price can arrive after onboarding, during the run, or after the run has finish
 without guessing and without rerunning the program:
 
 1. Merge the price into the matching `api_calls[].price` in `.api-guardrail/registry.json`;
-   preserve all other fields and previously approved entries.
+   set `price_discovery.response` to `provided`, refresh `asked_at`, and preserve all other
+   fields and previously approved entries.
 2. Do not rerun the program just to add a price. The actual calls already exist in the daily
    ledger.
 3. Refresh the dashboard. It rereads the registry and daily ledger on every refresh and
@@ -1050,7 +1184,8 @@ Check the result before continuing:
   `last_pre_run_scan_at`, `status`, `report`, `changed_files`, `candidate_count`, and
   `confirmed_count`. The dashboard must show a stale scan warning if a watched file is newer.
 - If the scan reveals a new API type, new key, or changed call bound, update discovery/risk
-  before estimating.
+  before estimating. For a new API type, ask the one-time price question (§4.3) before its
+  first estimate.
 
 ### 6.1 Risk revalidation gate — mandatory before every run
 
@@ -1182,7 +1317,7 @@ Rules:
 - State: **the estimate is for this execution; the dashboard totals are daily cumulative.**
 - State explicitly: **price is optional; the user can confirm on call counts alone.**
 
-Then ask exactly one question:
+Then ask exactly one question through the host's question tool, with three choices:
 
 > **Run, reduce scope, or cancel?**
 
@@ -1205,12 +1340,13 @@ makes the count reproducible, and leaves the edited copy available for inspectio
    tree. Do not reuse a previous copy.
 2. Copy the working tree, including uncommitted source and configuration, but exclude `.git`,
    `.api-guardrail`, `.env` and other secret-bearing files, `node_modules`, `.venv`, `venv`,
-   `dist`, `build`, caches, logs, and other generated files. Preserve relative paths.
+   `dist`, `build`, caches, logs, and other generated files. Preserve relative paths. Never
+   open a `.env` file to copy it; the copy must not contain a secret value.
 3. Do not duplicate secrets. Use the original interpreter/environment and link dependency
    directories read-only (`node_modules`, virtualenv) into the copy if the program needs them.
    If the program loads a project `.env` by relative path, link that file read-only or supply
-   the same environment variables from the parent process; never copy its contents into a new
-   committed file.
+   the same environment variables from the parent terminal at runtime; never open the file and
+   never copy its contents into a new file.
 4. Before editing the copy, verify the original is clean: `git status`/`git diff` must show no
    changes caused by you, or record source-file hashes for a non-git project.
 5. Add the counter to the **copy's** central wrapper only. Call it once immediately before each

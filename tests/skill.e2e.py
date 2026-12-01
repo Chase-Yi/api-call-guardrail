@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Offline E2E checks for the skill contract and secret isolation.
+
+Run from the repository root:
+
+    python tests/skill.e2e.py
+
+Covers:
+  * .env values never appear in scanner output or report fields;
+  * SKILL.md carries the question-tool mandate, the once-per-API-type price
+    question, the environment-value isolation rules, and the provenance table;
+  * the installer verifies the pinned Node SHA-256 and disables npm lifecycle
+    scripts;
+  * version strings are consistent across every mirror;
+  * the registry example is valid JSON with the new fields.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL_DIR = ROOT / "skills" / "api-call-guardrail"
+SKILL_MD = SKILL_DIR / "SKILL.md"
+SCANNER = SKILL_DIR / "scripts" / "api_call_scanner.py"
+SETUP = SKILL_DIR / "scripts" / "setup_scan_tools.py"
+README = ROOT / "README.md"
+PACKAGE = ROOT / "package.json"
+MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
+DASHBOARD = SKILL_DIR / "scripts" / "dashboard_template.py"
+
+checks = 0
+
+
+def ok(label: str) -> None:
+    global checks
+    checks += 1
+    print(f"  ok   {label}")
+
+
+def fail(label: str, detail: str = "") -> None:
+    print(f"  FAIL {label}" + (f"\n       {detail}" if detail else ""))
+    raise SystemExit(1)
+
+
+def require(condition: bool, label: str, detail: str = "") -> None:
+    if condition:
+        ok(label)
+    else:
+        fail(label, detail)
+
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8-sig")
+
+
+def declared_version() -> str:
+    match = re.search(r"^version:\s*([0-9][0-9A-Za-z.\-]*)\s*$", read(SKILL_MD), re.MULTILINE)
+    if not match:
+        fail("SKILL.md frontmatter version", "no version field")
+    return match.group(1)
+
+
+# ---------------------------------------------------------------------------
+# 1. .env value isolation through the scanner
+# ---------------------------------------------------------------------------
+def check_env_isolation() -> None:
+    secret = "sk-live-ABCDEF1234567890SECRETVALUE"
+    with tempfile.TemporaryDirectory(prefix="acg-skill-e2e-") as temporary:
+        project = Path(temporary)
+        (project / ".env").write_text(
+            f"VENDOR_API_KEY={secret}\nUNUSED_TOKEN={secret}-unused\n",
+            encoding="utf-8",
+        )
+        (project / ".env.example").write_text(
+            "VENDOR_API_KEY=<placeholder>\n", encoding="utf-8"
+        )
+        source = project / "src" / "app.py"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            "import os\n"
+            "import requests\n\n"
+            "KEY = os.getenv(\"VENDOR_API_KEY\")\n\n"
+            "def fetch():\n"
+            "    return requests.get('https://api.vendor.test/orders', headers={'Authorization': KEY})\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, str(SCANNER), "--root", str(project), "--json"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        require(result.returncode == 0, "scanner exits 0", result.stderr[-800:])
+        require(secret not in result.stdout, ".env value is absent from scanner stdout")
+        require(secret not in result.stderr, ".env value is absent from scanner stderr")
+        report = json.loads(result.stdout)
+        report_text = json.dumps(report)
+        require(secret not in report_text, ".env value is absent from scanner JSON")
+        names = [item["name"] for item in report.get("env_declarations", [])]
+        require("VENDOR_API_KEY" in names, "scanner reports the env variable name")
+        require(
+            "UNUSED_TOKEN" in names,
+            "scanner reports an unread env variable name",
+        )
+        for item in report.get("env_declarations", []):
+            require(
+                set(item).issubset({"name", "file", "line", "read_at"}),
+                "env declaration contains names/locations only",
+                str(sorted(item)),
+            )
+        isolation = report.get("secret_isolation") or {}
+        require(isolation.get("env_values_emitted") is False, "report marks values as not emitted")
+        require(isolation.get("env_names_only") is True, "report marks env output as names-only")
+        require(
+            isolation.get("env_files_read_line_by_line") is True,
+            "report marks env files as read line-by-line",
+        )
+        require(
+            all(not path.endswith(".env") for path in report.get("files", [])),
+            ".env is not treated as a scan source file",
+        )
+        require(
+            ".env.example" not in report_text or "placeholder" not in report_text,
+            "example placeholders are not leaked as values",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. SKILL.md contract text
+# ---------------------------------------------------------------------------
+def check_skill_contract() -> None:
+    text = read(SKILL_MD)
+    required = [
+        ("Asking the user — use the host's question tool", "question-tool section"),
+        ("vscode_askQuestions", "GitHub Copilot question tool is named"),
+        ("AskUserQuestion", "Claude Code question tool is named"),
+        ("Ask one decision per prompt", "one-decision-per-prompt rule"),
+        ("Price discovery — mandatory once per API type", "mandatory price question section"),
+        ("price_discovery", "registry records the price answer"),
+        ("Environment secret isolation", "env isolation section"),
+        ("secret_isolation", "scan report records env isolation"),
+        ("Install provenance and artifact integrity", "provenance section"),
+        ("SHA-256 verified against the official `SHASUMS256.txt` values", "Node checksum claim"),
+        ("npm install --ignore-scripts", "npm lifecycle scripts are disabled"),
+        ("https://nodejs.org/dist/v22.14.0/", "Node download source is named"),
+        ("Never request a secret value through the question tool or chat", "no-secrets-in-chat rule"),
+        ("After the initial full scan and before the first execution, ask the price question", "price question timing"),
+        ("If a later scan discovers a new API type, ask that type once", "new API type price question"),
+        ("use_host_question_tool_when_available", "question-tool policy flag"),
+        ("ask_price_once_per_api_type_after_first_scan", "price policy flag"),
+        ("isolate_env_values_from_agent_context", "env isolation policy flag"),
+    ]
+    for needle, label in required:
+        require(needle in text, f"SKILL.md: {label}")
+    require(
+        "Never open or read `.env` files" in text,
+        "SKILL.md: non-negotiable rule forbids opening env files",
+    )
+    require(
+        "Do not open `.env` or `.env.*` yourself and never" in text,
+        "SKILL.md: discovery section forbids direct .env reads",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Installer provenance and version mirrors
+# ---------------------------------------------------------------------------
+def check_installer_and_versions() -> None:
+    setup = read(SETUP)
+    require("NODE_ARCHIVE_SHA256 = {" in setup, "installer pins Node archive hashes")
+    for digest in (
+        "55b639295920b219bb2acbcfa00f90393a2789095b7323f79475c9f34795f217",
+        "69b09dba5c8dcb05c4e4273a4340db1005abeafe3927efda2bc5b249e80437ec",
+        "6698587713ab565a94a360e091df9f6d91c8fadda6d00f0cf6526e9b40bed250",
+    ):
+        require(digest in setup, f"installer contains Node hash {digest[:12]}…")
+    require("sha256_file(archive)" in setup, "installer computes the archive SHA-256")
+    require("checksum mismatch" in setup.lower(), "installer fails on a checksum mismatch")
+    require("--ignore-scripts" in setup, "installer disables npm lifecycle scripts")
+    require("provenance" in setup, "status output records provenance")
+
+    version = declared_version()
+    require(
+        version == json.loads(read(PACKAGE))["version"],
+        "package.json version matches SKILL.md",
+    )
+    marketplace = json.loads(read(MARKETPLACE))
+    require(
+        marketplace["metadata"]["version"] == version,
+        "marketplace metadata version matches",
+    )
+    require(
+        marketplace["plugins"][0]["version"] == version,
+        "marketplace plugin version matches",
+    )
+    require(
+        f"api-call-guardrail/{version}" in read(DASHBOARD),
+        "dashboard server_version matches",
+    )
+    require(
+        f"## What the skill does — v{version}" in read(README),
+        "README release heading matches",
+    )
+    require(
+        f'"installed_version": "{version}"' in read(SKILL_MD),
+        "registry example uses the current version",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Registry example and scanner/orchestrator isolation metadata
+# ---------------------------------------------------------------------------
+def check_registry_example() -> None:
+    text = read(SKILL_MD)
+    blocks = re.findall(r"```json\n(.*?)\n```", text, re.DOTALL)
+    registry = None
+    for block in blocks:
+        try:
+            candidate = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict) and "api_calls" in candidate and "policy" in candidate:
+            registry = candidate
+            break
+    require(registry is not None, "SKILL.md registry example parses as JSON")
+    for call in registry["api_calls"]:
+        require(
+            "price_discovery" in call,
+            f"registry example records price_discovery for {call.get('type')}",
+        )
+    policy = registry["policy"]
+    for key in (
+        "ask_price_once_per_api_type_after_first_scan",
+        "price_question_required_after_initial_scan",
+        "use_host_question_tool_when_available",
+        "never_request_secrets_in_chat",
+        "isolate_env_values_from_agent_context",
+    ):
+        require(policy.get(key) is True, f"registry policy sets {key}")
+    require(
+        "skill_update" in registry,
+        "registry example keeps the skill_update block",
+    )
+
+    orchestrator = read(SKILL_DIR / "scripts" / "scan_api_calls.py")
+    require("SECRET_ISOLATION = {" in orchestrator, "orchestrator defines secret isolation")
+    require(
+        orchestrator.count('"secret_isolation": dict(SECRET_ISOLATION)') >= 2,
+        "orchestrator attaches isolation metadata to full and empty reports",
+    )
+    require(
+        "env_file_contents_in_report" in orchestrator,
+        "orchestrator marks env file contents as excluded",
+    )
+    node_scanner = read(SKILL_DIR / "scripts" / "api_call_scanner.mjs")
+    require(
+        "secret_isolation: {" in node_scanner,
+        "TypeScript scanner marks env values as not emitted",
+    )
+
+
+def main() -> int:
+    print("api-call-guardrail skill e2e")
+    check_env_isolation()
+    check_skill_contract()
+    check_installer_and_versions()
+    check_registry_example()
+    print(f"\nSKILL_E2E_PASS ({checks} checks)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -417,6 +417,11 @@ function main() {
     files_scanned: files.length,
     files: files.map((file) => realPath(file)),
     env_keys: envKeys.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line),
+    secret_isolation: {
+      env_values_emitted: false,
+      env_names_only: true,
+      scan_network_access: false,
+    },
     call_candidates: mergeCandidates(calls),
     parse_failures: parseFailures,
     notes,

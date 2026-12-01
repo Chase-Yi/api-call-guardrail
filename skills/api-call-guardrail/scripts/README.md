@@ -47,10 +47,18 @@ and pins:
 - TypeScript `5.9.3` as the required AST parser (dependency-cruiser itself has
   no TypeScript parser).
 
-`--yes` is required because setup uses network access. `scan_api_calls.py` runs the same
-installer automatically on first use; pass `--no-auto-setup` to fail closed instead. Scans fail
-closed when an engine is missing, broken, or version-mismatched. `--check` is read-only and
-prints the status JSON. Semgrep 1.187.0 requires Python 3.10–3.13: pass `--python <path>` (or
+`--yes` is required because setup uses network access. The installer records a `provenance`
+block in `tools/status.json` (PyPI, npm, nodejs.org), disables npm lifecycle scripts with
+`--ignore-scripts`, and verifies the portable Node archive against the official pinned SHA-256
+before extraction; a mismatch is a hard stop. `scan_api_calls.py` runs the same installer
+automatically on first use; pass `--no-auto-setup` to fail closed instead. Scans fail closed
+when an engine is missing, broken, or version-mismatched. `--check` is read-only and prints the
+status JSON.
+
+Env files are value-isolated: `api_call_scanner.py` reads them line by line in its own
+subprocess and emits variable names, paths, and line numbers only. The scan report includes a
+`secret_isolation` block (`env_values_emitted: false`, `env_names_only: true`) and never contains
+`.env` contents. The coding agent must use that names-only inventory instead of opening `.env`. Semgrep 1.187.0 requires Python 3.10–3.13: pass `--python <path>` (or
 set `API_GUARDRAIL_PYTHON`) when the default interpreter is newer. dependency-cruiser 18.9.0
 requires Node 22, 24, or >=26: pass `--node <path>` / `API_GUARDRAIL_NODE`, or let setup
 download portable Node 22 under `.api-guardrail/tools/runtimes/`. The orchestrator invokes the
