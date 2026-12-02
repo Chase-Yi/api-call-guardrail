@@ -3,21 +3,53 @@ name: api-call-guardrail
 description: >
   API call cost and call-count discipline for Python and TypeScript/JavaScript coding projects.
   Use this skill whenever a task will run, test, debug, or retry code that can make billable
-  outbound API calls. Install and run mandatory Python AST + regex, TypeScript/JavaScript AST +
-  regex, and Semgrep scans; cross-validate call evidence; find API keys, call types, core logic,
-  duplicate/wasteful calls, and risk; write the standing process only to the current project's
-  agent memory document (never user-global memory); estimate calls from the actual invocation
-  parameters and hard-stop
-  every instrumented execution at 100 API attempts (exit code 101); require a fresh pre-run
-  incremental scan and explicit confirmation before every execution; force-open the local daily
-  dashboard in a browser after every execution; and report actual daily call totals.
+  outbound API calls, or when an AI agent (tool/function calling) can loop. Ask the install
+  mode (full initialization vs policy-only) through the question tool before any setup. In
+  full mode, install and run mandatory Python AST + regex, TypeScript/JavaScript AST + regex,
+  Semgrep, and AI-agent tool-loop scans; cross-validate call evidence; find API keys, call
+  types, core logic, duplicate/wasteful calls, and risk; find agent tool handlers that make
+  paid API calls and require an explicit loop/tool-call limit for each; write the standing
+  process only to the current project's agent memory document (never user-global memory);
+  estimate calls from the actual invocation parameters and hard-stop every instrumented
+  execution at 100 API attempts (exit code 101) and 100 tool calls (exit code 102); require a
+  fresh pre-run incremental scan and explicit confirmation before every execution; force-open
+  the local daily dashboard in a browser after every execution; and report actual daily call
+  and tool-call totals.
 license: MIT
-version: 2.15.0
+version: 2.16.0
 ---
 
 # API Call Guardrail
 
-> **CODING AGENT — STOP. DO THIS BEFORE ANYTHING ELSE, IN EVERY PROJECT.**
+> **INSTALL MODE GATE — ASK BEFORE INITIALIZATION, ONCE PER PROJECT.**
+>
+> This skill has exactly two install modes. Immediately after the skill files are downloaded
+> (`npx skills add ...`) and **before any initialization**, use the host's question tool
+> (GitHub Copilot: the ask-questions tool; Claude Code: `AskUserQuestion`) to ask one blocking
+> question with exactly these choices:
+>
+> | Choice | What happens |
+> |---|---|
+> | **A. Full initialization** | Full project setup: write the standing procedure into project agent memory, install the pinned scan toolchain, run the onboarding scan, create `.api-guardrail/registry.json`, and enforce every run gate in this skill. |
+> | **B. Policy-only** | Write only the normative guardrail process into an **existing** project agent markdown file (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules/*.mdc`). Do **not** create `.api-guardrail/`, install the scan toolchain, run scans, create ledgers, start the dashboard, or instrument runs. The policy is advisory. |
+>
+> - Never initialize, install, scan, or edit project files before the user chooses. Never
+>   choose for the user, never default to A or B, and never treat silence as a choice. If the
+>   host has no question tool, ask in the reply and stop.
+> - For choice B, run
+>   `python <skill-dir>/scripts/install_mode.py apply --root . --mode policy-only --json`.
+>   It extracts the marked block from this SKILL.md, writes it into exactly one existing agent
+>   markdown file, preserves every other line, and records `install_mode: policy-only`. If no
+>   existing agent markdown file is found, do not create one silently: offer choice A or ask
+>   for an explicit `--target <path>`.
+> - Record the answer in the marked project memory block (`install_mode: full` or
+>   `install_mode: policy-only`). Do not ask again in the same project unless the user asks
+>   to switch modes. Switching policy-only → full requires the full initialization steps.
+> - In policy-only mode, skip every project setup, scan, estimate, ledger, dashboard, and
+>   runtime gate below. The remaining sections are the normative policy the project agreed
+>   to follow; they are not executable without a mode switch.
+>
+> **CODING AGENT — FULL INITIALIZATION ONLY. DO THIS BEFORE ANYTHING ELSE.**
 >
 > **You** — not the user — must explicitly run the scan-tool setup before the first guarded
 > scan, estimate, or execution. Do not merely tell the user to run it. Do not skip it because
@@ -94,6 +126,41 @@ version: 2.15.0
 > Both rules are project-standing rules: write them into the project memory block below and
 > refresh them at close-out.
 >
+> **AGENT TOOL-CALLING LOOP GATE — LIMIT EVERY PAID TOOL.**
+>
+> Any AI agent tool/function-calling loop can repeat without end; every turn is usually a
+> billable model call, and a tool that hits a paid API is billable again. Before running or
+> debugging Python or TypeScript/JavaScript agent code, run the tool-loop scan (part of
+> `scan_api_calls.py`) and inspect `.api-guardrail/scan/latest.json` → `agent_tool_calls`:
+>
+> - `sites[]`: every detected agent loop or framework-managed tool cycle, with `framework`,
+>   `file:line`, `limit.status` (`bounded`, `bounded-by-loop`, `default-bounded`,
+>   `retry-only`, `time-bounded`, `unbounded`, `unknown`) and `risk`.
+> - `tool_definitions[]`: every tool and whether its handler makes a paid API call
+>   (`paid_api`), with evidence.
+> - `summary.paid_call_without_limit_count`: paid calls/tools reachable from an
+>   unbounded/unknown/retry-only loop. **This must be 0 before a run.**
+>
+> Rules:
+> 1. Every tool whose handler can make a paid API call must have an explicit bound: a max
+>    steps/turns/iterations limit, a max tool-call budget, or a bounded `for`/`while` loop.
+>    A retry limit, a timeout, or a framework default is not sufficient for a paid tool.
+> 2. If the scan reports an unbounded/unknown paid tool loop, do not run the original. Add
+>    the bound in the capped `.api-guardrail/temp/` copy (never in the original without the
+>    paid-API edit gate), and wrap the copy's central tool dispatcher with
+>    `scripts/tool_call_counter.py` / `scripts/tool_call_counter.mjs`.
+> 3. The tool-call monitor is mandatory for every instrumented agent run:
+>    `MAX_TOOL_CALLS_PER_EXECUTION = 100`, `TOOL_BUDGET_EXIT_CODE = 102`, exit before tool
+>    call 101. It counts every tool invocation including retries and failures, writes a
+>    separate `.api-guardrail/daily/<day>.tools.jsonl` ledger, and cannot be raised by
+>    approval or configuration.
+> 4. After the run, report the original `file:line` loop and the tool(s) without a limit,
+>    with the recommended real fix (`max_steps`, `max_turns`, `max_iterations`,
+>    `tool_calls_limit`, `maxToolCalls`, `stopWhen: stepCountIs(N)`, or an equivalent
+>    bound). Never present the temporary-copy cap as a fix of the original.
+> 5. In policy-only mode, state the finding and recommended bound; do not install or run
+>    the monitor.
+>
 > **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
 > Before you inspect, estimate, test, debug, or run a Python or TypeScript/JavaScript program
@@ -122,6 +189,7 @@ version: 2.15.0
 >
 > ```markdown
 > <!-- api-call-guardrail:begin -->
+> install_mode: full
 > ## API call guardrail — standing procedure
 > 1. **Coding agent setup gate:** on first use in a project, YOU must explicitly run
 >    `setup_scan_tools.py --root . --yes`, then `--check`; auto-install during a later scan is
@@ -197,6 +265,15 @@ version: 2.15.0
 >     worthless duplicate calls, and edit only after explicit confirmation. Run risky paid-API
 >     code only from a capped copy under `.api-guardrail/temp/`, then report where the original
 >     logic is risky and recommend fixing it.
+> 15. **Agent tool-loop limit.** Every AI agent tool/function-calling loop must have an
+>     explicit max steps/turns/iterations or max tool-call bound. A retry limit, a timeout,
+>     or a framework default is not enough for a tool whose handler makes a paid API call.
+>     The tool-loop scan (`agent_tool_calls` in the scan report) must show 0 paid calls
+>     without a limit before a run. Wrap the instrumented copy's central tool dispatcher
+>     with `tool_call_counter.py` / `.mjs`: 100 tool calls per process, exit code 102.
+> 16. **Install mode.** Record `install_mode: full` or `install_mode: policy-only` here.
+>     Policy-only writes only this block into an existing project agent markdown file and
+>     never installs scans, ledgers, the dashboard, or runtime counters.
 > <!-- api-call-guardrail:end -->
 > ```
 >
@@ -221,14 +298,18 @@ generated inside the project under `.api-guardrail/`:
 | `scripts/setup_scan_tools.py` | Mandatory first-run installer for Semgrep, TypeScript, and compatible scanner runtimes. |
 | `scripts/scan_policy.py` | Shared generated/skill-directory exclusion policy for all scan channels. |
 | `scripts/env_names.py` | Names-only env reader: `read_env_names` / CLI returns key names, file paths, and line numbers; values are discarded line by line. |
+| `scripts/install_mode.py` | Install-mode helper: `status` is read-only; `apply --mode policy-only` writes or updates the marked policy block in one existing project agent markdown file; full initialization follows the gates in this file. |
 | `scripts/api_call_scanner.py` | Python AST + Python regex candidate scanner and `.env` name mapper. |
 | `scripts/api_call_scanner.mjs` | TypeScript/JavaScript AST + regex candidate scanner. |
-| `scripts/scan_api_calls.py` | Three-channel orchestrator: runs both language scanners and Semgrep; cross-validates call evidence and writes the scan report. |
+| `scripts/scan_api_calls.py` | Scan orchestrator: runs both language scanners, Semgrep, and the agent tool-loop scanner; cross-validates call evidence and writes the scan report. |
+| `scripts/agent_tool_scanner.py` | AI-agent tool/function-calling loop scanner: detects mainstream Python and TypeScript/JavaScript agent stacks, tool definitions, paid handlers, loop/tool-call limits, and unbounded paid tool loops. Runs as part of `scan_api_calls.py`. |
 | `scripts/semgrep_api_rules.yml` | Local Semgrep AST-pattern rules for Python and TypeScript/JavaScript call/env candidates. |
 | `scripts/api_price.py` | Separate per-call and LLM token price functions, including text-based token estimation. |
 | `scripts/mock_fixture.py` | Preflights fixture destinations and saves sanitized mock responses atomically with retries and fallback directories; a save failure never authorizes another production call. |
 | `scripts/api_call_counter.py` | Python counter template: pre-request start, post-response finish with tokens, hard cap, and daily totals. |
 | `scripts/api_call_counter.mjs` | Node.js counter template with the same two-phase ledger and hard-cap rules. |
+| `scripts/tool_call_counter.py` | Python tool-call monitor template: central dispatcher wrapper, 100 tool calls per process, exit 102, separate daily tool ledger. |
+| `scripts/tool_call_counter.mjs` | Node.js tool-call monitor template with the same hard cap and separate ledger. |
 | `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling, scan/risk freshness indicators, one row/card per API type, and the post-run `--reuse` browser force-open gate. |
 
 All executable examples live in `scripts/`. Use them as templates for the project under
@@ -247,8 +328,9 @@ npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-gu
 
 That writes the canonical copy to `.agents/skills/api-call-guardrail/`, links the host agent's
 folder (for example `.claude/skills/api-call-guardrail`), and records the source in
-`skills-lock.json`. Add `-g` for a user-global install. After installing, run the scan-tool
-setup gate above before the first scan.
+`skills-lock.json`. Add `-g` for a user-global install. After installing, ask the
+install-mode question from the top gate; only **A. Full initialization** runs the scan-tool
+setup gate and the onboarding scan. Choice B writes the policy block only.
 
 #### Version check — read-only, once per session
 
@@ -295,6 +377,44 @@ reports a newer remote version:
 Other flags: `--dir <path>` (one copy), `--repo <owner/repo>` (fork), `--ref <branch|tag|sha>`,
 `--from <dir>` (reviewed checkout), `-f, --force` (same-version drift or downgrade),
 `--no-backup`, `--no-prune`, `-q`, `--json`.
+
+### Install modes — full initialization vs policy-only
+
+The mode is chosen through the question tool immediately after download and **before any
+initialization** (see the top gate). It is recorded in the project memory block as
+`install_mode`.
+
+**A. Full initialization** — the default enforcement path:
+
+1. Choose the project memory target (existing `AGENTS.md`, then the host agent's existing
+   project instruction file, otherwise create `AGENTS.md`) and record `install_mode: full`.
+2. Run `setup_scan_tools.py --root . --yes`, then `--check`; both must succeed.
+3. Run `scan_api_calls.py --root . --phase init --update-registry --json`. The report now
+   includes `agent_tool_calls`; inspect it before the first run.
+4. Create or merge `.api-guardrail/registry.json` (Phase 3) with the scan fields, including
+   the agent tool-loop findings and the policy flags.
+5. Enforce every scan, estimate, confirmation, ledger, dashboard, and tool-loop gate in
+   this skill for all later tasks.
+
+**B. Policy-only** — advisory project instructions only:
+
+- Run `python <skill-dir>/scripts/install_mode.py apply --root . --mode policy-only --json`.
+  The helper extracts the marked block from this SKILL.md, writes it into exactly one
+  **existing** agent markdown file in this order: `AGENTS.md`,
+  `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/*.mdc`.
+  It preserves every unrelated line, is idempotent, and records
+  `install_mode: policy-only`.
+- Do **not** create `.api-guardrail/`, install the scan toolchain, run scans, create
+  ledgers, start the dashboard, or instrument runs. No runtime enforcement exists in this
+  mode; the block is a standing project rule.
+- If no existing agent markdown file is found, the helper exits `3` with
+  `status: no-target`. Do not silently create `AGENTS.md`: offer full initialization or ask
+  the user for an explicit `--target <path>`.
+- `install_mode.py status --root . --json` is read-only and reports the recorded mode,
+  target, and every candidate file.
+- If the user later asks for enforcement, ask once whether to switch to full
+  initialization; a switch runs the full steps above and updates the block to
+  `install_mode: full`.
 
 ### Asking the user — use the host's question tool
 
@@ -405,6 +525,71 @@ Rules:
   `api_call_scanner.mjs`, and `semgrep_api_rules.yml` before approving setup if you need a
   supply-chain review.
 
+### Agent tool-calling loop scan and monitor
+
+Tool calling (function calling) makes the model an active loop driver: the app sends tools,
+the model returns `tool_calls` / `tool_use` / `function_call` blocks, the app executes them,
+appends the results, and asks the model again. That loop is often implicit, so a retry bug or
+a model that never stops can run unbounded even when the source has no obvious `while true`.
+`scripts/agent_tool_scanner.py` is the dedicated scanner channel. It runs inside
+`scan_api_calls.py`, writes to the report's `agent_tool_calls` block, and is mandatory.
+
+Mainstream shapes the scanner recognizes:
+
+| Stack | Tool-call shape | Loop / limit evidence it looks for |
+|---|---|---|
+| OpenAI Chat Completions / Responses | `chat.completions.create(tools=...)`, `responses.create(tools=...)`, `message.tool_calls`, `function_call_output` | manual `while`/`for`, `max_steps`, `max_turns`, `max_iterations`, `max_tool_calls`; the Agents SDK `Runner.run(..., max_turns=...)` |
+| Anthropic Messages | `messages.create(tools=...)`, `stop_reason == "tool_use"`, `tool_result` | the surrounding loop bound (`for step in range(MAX_STEPS)`, `while turn < max_turns`, counter break) |
+| LangChain / LangGraph | `bind_tools`, `AgentExecutor`, `create_react_agent`, `ToolNode`, `StateGraph` | `max_iterations`, `max_execution_time`, `recursion_limit`, `config={"recursion_limit": N}` |
+| LlamaIndex / CrewAI / AutoGen | `FunctionAgent`, `ReActAgent`, `Crew`, `AssistantAgent`, `register_function` | `max_iterations`, `max_iter`, `max_consecutive_auto_reply`, `max_rounds` |
+| Semantic Kernel / Pydantic AI | `FunctionChoiceBehavior.Auto`, `UsageLimits` | `maximum_auto_invoke_attempts`, `tool_calls_limit`, `request_limit` |
+| smolagents / Genkit / Google GenAI | `CodeAgent`, `ToolCallingAgent`, `ai.generate`, `generate_content` | `max_steps`, `max_turns`, `AutomaticFunctionCallingConfig(maximum_remote_calls=...)` |
+| Vercel AI SDK | `generateText` / `streamText` / `ToolLoopAgent`, `tool({ execute })` | `maxSteps`, `stopWhen: stepCountIs(N)` / `isStepCount(N)`, `maxRetries` |
+| LangChain.js / LangGraph.js / Mastra / OpenAI Agents JS | `bindTools`, `AgentExecutor`, `ToolNode`, `new Agent`, `run(agent, ..., { maxTurns })` | `maxIterations`, `recursionLimit`, `maxSteps`, `maxTurns` |
+| Hand-written dispatcher | `while True:` + model call + `execute_tool` / `tools[name]()` | a counter compared to a constant, `for _ in range(N)`, or a `break` with a bound |
+| MCP / tool registries | `@mcp.tool`, `server.tool(...)`, `registerTool(...)`, `tools=[...]` | the agent loop that invokes the registry, not the registration itself |
+
+Limit statuses in the report:
+
+| Status | Meaning | Verdict for a paid tool |
+|---|---|---|
+| `bounded` | Explicit `max_steps` / `max_turns` / `max_iterations` / `tool_calls_limit` / `maxToolCalls` / `stopWhen` with a numeric or resolvable value. | Acceptable. |
+| `bounded-by-loop` | The loop itself is bounded: `for _ in range(MAX_STEPS)`, `while turn < max_turns`, `for (i = 0; i < 10; i++)`, or a counter `break`. | Acceptable. |
+| `default-bounded` | No explicit limit; only a known framework default (for example OpenAI Agents SDK `max_turns=10`, LangGraph `recursion_limit=25`). | **Not sufficient for a paid tool**: add an explicit limit. |
+| `retry-only` | Only `max_retries` / `retries` is present. Retries do not bound the loop. | **Not sufficient**: add a loop/tool-call bound. |
+| `time-bounded` | Only `max_execution_time` / timeout is present. Time does not bound the call count. | **Not sufficient** for a paid tool. |
+| `unbounded` | A visible loop has no limit. | Hard stop: do not run the original. |
+| `unknown` | A model/tool call was found outside a visible loop, or the dispatcher is hidden. | Inspect the caller; treat as unbounded until proven. |
+
+Paid-tool detection: tool handlers are resolved from decorators (`@tool`, `@function_tool`,
+`@agent.tool`, `@mcp.tool`), constructors (`Tool(...)`, `FunctionTool(...)`,
+`StructuredTool(...)`, `QueryEngineTool(...)`, `DynamicTool(...)`) and `tools=[...]` /
+`register_function(...)` / `registerTool(...)` lists, including dict-shaped OpenAI tool
+schemas. A handler is `paid_api: true` when its body (or a one-hop callee) contains an HTTP or
+SDK call (`requests`, `httpx`, `fetch`, `axios`, `openai`, `anthropic`, `stripe`, ...). An
+unresolvable handler whose name suggests an API is `paid_api: null` and is treated as risky.
+
+Report fields (`agent_tool_calls` in `.api-guardrail/scan/latest.json`):
+
+- `sites[]`: `framework`, `file_display`, `line`, `enclosing`, `limit` (status/name/value/
+  evidence), `paid_tools_only`, `unknown_tools_only`, `risk`, `recommendation`;
+- `tool_definitions[]`: `name`, `handler`, `file`, `line`, `paid_api`, `paid_evidence`;
+- `summary`: `site_count`, `bounded_count`, `default_bounded_count`, `retry_only_count`,
+  `unbounded_count`, `unknown_count`, `paid_call_without_limit_count`,
+  `tool_definition_count`, `paid_tool_count`, `frameworks`;
+- `errors`: Python parse failures; a non-empty list makes the whole scan `partial`.
+
+The runtime monitor (`scripts/tool_call_counter.py` / `tool_call_counter.mjs`) enforces the
+same discipline in the instrumented copy:
+
+- `MAX_TOOL_CALLS_PER_EXECUTION = 100` and `TOOL_BUDGET_EXIT_CODE = 102`;
+- call `record_tool_call("<tool>")` / `recordToolCall("<tool>")` immediately before every tool
+  execution, including retries and failures;
+- the 101st tool call is refused and the process exits `102` via `os._exit` /
+  `process.exit`, so a caught exception cannot continue the loop;
+- rows go to `.api-guardrail/daily/<day>.tools.jsonl` (or the isolated self-test ledger),
+  separate from the billable API-call ledger; the dashboard shows tool calls separately.
+
 ### Scan tool inventory — what each engine does
 
 Every row is part of the mandatory scan gate. These are not optional helpers, and the coding
@@ -419,7 +604,8 @@ agent must be able to explain each one when reporting scan coverage.
 | **TypeScript/JavaScript AST channel** | `api_call_scanner.mjs`: `CallExpression`, property/element access, scopes, aliases, snippets, caller chain. | Structural TS/JS discovery. |
 | **TypeScript/JavaScript regex channel** | `api_call_scanner.mjs`: dynamic calls, env names, URL patterns, retry/fan-out signals. | Complements the AST and preserves regex evidence separately. |
 | **`setup_scan_tools.py`** | Installs and verifies the pinned toolchain in `.api-guardrail/tools/`, and writes `.api-guardrail/.gitignore`; `--yes` installs, `--check` is read-only JSON. | Makes setup reproducible and exposes install errors before a scan. |
-| **`scan_api_calls.py`** | Runs the Python and TS/JS AST+regex scanners plus Semgrep, merges evidence, cross-validates, writes the scan report, updates registry timestamps. | The single onboarding/pre-run scan gate. |
+| **`scan_api_calls.py`** | Runs the Python and TS/JS AST+regex scanners, Semgrep, and `agent_tool_scanner.py`; merges evidence, cross-validates, writes the scan report, updates registry timestamps. | The single onboarding/pre-run scan gate, including agent tool loops. |
+| **`agent_tool_scanner.py`** | Python AST + TypeScript/JavaScript regex detector for agent tool loops, tool definitions, paid handlers, and loop/tool-call limits. | Blocks a run when a paid tool is reachable from an unbounded/unknown loop. |
 | **`semgrep_api_rules.yml`** | Local Semgrep rules for Python/TS/JS call and env-read shapes. | Keeps Semgrep deterministic, local, and account-free. |
 
 `confirmed` means at least two evidence sources agree on the same file/line/symbol;
@@ -449,6 +635,10 @@ The installer writes only under `.api-guardrail/tools/` and installs:
 
 - **Semgrep 1.187.0** in a project-local virtual environment;
 - **TypeScript 5.9.3** as the AST parser for `.ts`/`.tsx`/`.js`/`.jsx` files.
+
+The agent tool-loop scanner (`agent_tool_scanner.py`) is a standard-library Python channel run
+by `scan_api_calls.py`; it needs no extra engine or network access and is mandatory with the
+other scan channels.
 
 The TypeScript compiler is the required parser for the TS/JS AST channel, not an optional
 analysis tool. Semgrep 1.187.0 requires **Python 3.10–3.13**; the TS/JS scanner requires
@@ -575,8 +765,27 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     the decision in `paid_api_edit_confirmations`. When a run is needed and existing logic is
     risky, run a capped modified copy under `.api-guardrail/temp/`; after the run, report the
     original risk and recommend the real fix.
+21. **Choose the install mode before initializing.** Immediately after download and before
+    any setup, ask through the host's question tool whether to fully initialize this project
+    (A) or write only the policy block into an existing agent markdown file (B). Never choose
+    for the user, never default, and never treat silence as a choice. Record
+    `install_mode: full` or `install_mode: policy-only` in the project memory block. In
+    policy-only mode, do not install, scan, ledger, dashboard, or instrument anything.
+22. **Every paid agent tool loop must be explicitly bounded.** The agent tool-loop scan must
+    report `paid_call_without_limit_count: 0` before a run. `max_retries`, a timeout, or a
+    framework default is not an explicit limit for a tool whose handler makes a paid API
+    call. If the source is unbounded, add the bound only in the capped
+    `.api-guardrail/temp/` copy (respecting the paid-API edit gate), wrap the copy's central
+    tool dispatcher with `tool_call_counter.py` / `.mjs` (100 tool calls, exit `102`), and
+    report the original `file:line` risk plus the recommended real fix after the run.
 
 ## 2. Phase 0 — Read the project record and project agent memory
+
+First read the install mode from the marked block (`install_mode:`). If it is
+`policy-only`, do not run the rest of this skill: maintain the block only, answer questions
+from the recorded policy, and say that enforcement requires a switch to full initialization.
+If no mode is recorded and the skill was just downloaded, run the top install-mode gate
+before anything else.
 
 Before reading source code, confirm the **project-scoped** agent memory entry exists and
 contains the standing procedure. Use the target-selection order from the top of this skill:
@@ -701,6 +910,14 @@ Then the orchestrator runs the approved external engine:
 
 - **Semgrep** (AST-pattern matching, local rules in `scripts/semgrep_api_rules.yml`): confirms
   known call/env shapes and can surface a candidate that the hand-written AST pass missed.
+
+It also runs the dedicated agent channel:
+
+- **Agent tool-loop scanner** (`scripts/agent_tool_scanner.py`): detects mainstream AI-agent
+  tool/function-calling loops, resolves tool handlers, marks handlers that make paid API
+  calls, and evaluates the loop/tool-call limit. Its output is the report's
+  `agent_tool_calls` block. `summary.paid_call_without_limit_count` must be 0 before a run;
+  a non-empty `errors` list makes the whole scan `partial`.
 
 A candidate is cross-validated when at least two call evidence sources agree on the same
 file/line/symbol; Semgrep-only candidates are retained and marked `semgrep-only`. The report is
@@ -948,6 +1165,17 @@ tool when one exists (see "Asking the user — use the host's question tool"):
 | `vendor::order_detail` | `per_call` | `src/vendor.py:42` | `VENDOR_API_KEY` | HIGH | 500-row loop with retries; same reference payload fetched per row | high | `0.12 CNY / call` |
 | `llm::chat_completion` | `llm_tokens` | `src/llm.ts:18` | `LLM_API_KEY` | LOW | one call per run; no duplicate data found | medium | `USD 0.50 in / 1.50 out per 1M` |
 
+For agent projects, show the tool-loop table as well, before the key questions:
+
+| Agent loop | Framework | Limit | Paid tools reachable | Risk | Why |
+|---|---|---|---|---|---|
+| `src/agent.py:13` | OpenAI Chat Completions | `unbounded` | `fetch_orders` | CRITICAL | `while True` dispatcher; no max steps/tool-call bound |
+| `src/planner.ts:40` | Vercel AI SDK | `bounded` (`stepCountIs=5`) | `lookup` | MEDIUM | explicit step limit; keep the tool-call monitor |
+
+If `summary.paid_call_without_limit_count` is greater than 0, say so plainly and do not run
+until the loop is bounded in the source or the capped copy has both the bound and the tool-call
+monitor. A tool handler that is `paid_api: null` is treated as paid until inspected.
+
 If the core call logic is not visible, the language is outside Python/TypeScript/JavaScript,
 or the transport is hidden behind a binary/SDK, say so explicitly and ask the user. Do not
 pretend that an interrupted, regex-only, or guessed scan is complete.
@@ -1118,6 +1346,16 @@ existing record; do not erase previously approved entries.
       }
     }
   ],
+  "agent_tool_calls": [
+    {
+      "loop": "src/agent.py:13",
+      "framework": "openai-chat-completions",
+      "limit": {"status": "bounded-by-loop", "name": "MAX_STEPS", "value": 8},
+      "paid_tools": ["fetch_orders"],
+      "risk": "MEDIUM",
+      "recommendation": "Keep the bound and wrap the central tool dispatcher with tool_call_counter."
+    }
+  ],
   "scan": {
     "last_scan_at": "2026-11-29T10:00:00Z",
     "last_full_scan_at": "2026-11-29T10:00:00Z",
@@ -1133,8 +1371,15 @@ existing record; do not erase previously approved entries.
       "python_ast_regex": "ok",
       "typescript_ast_regex": "ok",
       "semgrep": "ok",
+      "agent_tool_scanner": "ok",
       "node_runtime": "22.14.0"
-    }
+    },
+    "agent_tool_status": "ok",
+    "agent_tool_sites": 1,
+    "agent_tool_unbounded": 0,
+    "agent_tool_paid_without_limit": 0,
+    "agent_tool_definitions": 1,
+    "agent_tool_paid_definitions": 1
   },
   "paid_api_edit_confirmations": [
     {
@@ -1147,8 +1392,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.15.0",
-    "remote_version": "2.15.0",
+    "installed_version": "2.16.0",
+    "remote_version": "2.16.0",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1178,6 +1423,14 @@ existing record; do not erase previously approved entries.
     "price_question_required_after_initial_scan": true,
     "use_host_question_tool_when_available": true,
     "never_request_secrets_in_chat": true,
+    "ask_install_mode_before_initialization": true,
+    "install_modes": ["full", "policy-only"],
+    "record_install_mode_in_project_memory": true,
+    "agent_tool_call_scan_required": true,
+    "require_bounded_tool_loops_for_paid_tools": true,
+    "max_tool_calls_per_execution": 100,
+    "tool_budget_exit_code": 102,
+    "tool_budget_cannot_be_raised": true,
     "isolate_env_values_from_agent_context": true,
     "use_skill_env_name_reader": true,
     "warn_before_paid_api_code_edit": true,
@@ -1219,7 +1472,10 @@ existing record; do not erase previously approved entries.
       "Never open or read .env values; call scripts/env_names.py / read_env_names and keep secrets out of the model context.",
       "Before changing paid-API code in project files, warn the developer and ask through the question tool whether the revised logic can cause large-scale worthless duplicate calls; edit only after explicit confirmation and record it in paid_api_edit_confirmations.",
       "Run risky paid-API logic only from a capped temporary copy under .api-guardrail/temp/ and report the original file:line risk and recommended fix after the run.",
-      "Preflight the mock-fixture destination before the one production verification call; save the sanitized response atomically with retries and fallbacks; a save failure never authorizes another production call."
+      "Preflight the mock-fixture destination before the one production verification call; save the sanitized response atomically with retries and fallbacks; a save failure never authorizes another production call.",
+      "Ask the install mode through the question tool after download and before initialization: full project setup or policy-only (write only the marked policy block into an existing agent markdown file; no .api-guardrail, scans, ledgers, dashboard, or runtime counters).",
+      "Scan AI agent tool/function-calling loops and require an explicit max steps/turns or tool-call limit for every paid tool; retries, timeouts, and framework defaults are not sufficient.",
+      "Wrap the instrumented copy's central tool dispatcher with tool_call_counter.py/.mjs: 100 tool calls per process, exit 102, separate daily tool ledger; the cap cannot be raised."
     ]
   }
 }
@@ -1296,6 +1552,13 @@ Check the result before continuing:
 - If the scan reveals a new API type, new key, or changed call bound, update discovery/risk
   before estimating. For a new API type, ask the one-time price question (§4.3) before its
   first estimate.
+- Read `agent_tool_calls.summary.paid_call_without_limit_count`; it must be **0**. If it is
+  greater than 0, stop: add an explicit bound to the loop (only in the capped copy, after the
+  paid-API edit gate) and wrap the copy's central tool dispatcher with `tool_call_counter`
+  before running. Never run the original with an unbounded paid tool loop.
+- State the tool-call budget next to the API-call ceiling: at most **100 tool calls per
+  process**, exit code `102` before tool call 101. This budget covers retries and failed tool
+  executions and cannot be raised by approval.
 
 ### 6.1 Risk revalidation gate — mandatory before every run
 
@@ -1337,6 +1600,12 @@ Write down the formula and every multiplier. The user must be able to reproduce 
 
 State the formula in one line, for example:
 `250 rows × 1 request/row × (1 + 0 retries) = 250 calls`.
+
+For an AI agent run, add a separate tool-call dimension: `agent turns × tool calls per turn`,
+with the loop bound that applies (`max_steps`, `max_turns`, `max_iterations`, `stopWhen`, or
+the bounded loop). Show the fixed **100 tool calls per process** ceiling and exit code `102`.
+The tool-call budget and the API-call budget are independent: a tool that hits a paid API is
+counted by both the tool monitor and the API counter.
 
 If a parameter is not supplied but has a default, state the default. If a required parameter is
 unknown, do not guess and do not run; ask for the value. If the program fans out through
@@ -1462,16 +1731,22 @@ makes the count reproducible, and leaves the edited copy available for inspectio
 5. Add the counter to the **copy's** central wrapper only. Call it once immediately before each
    outbound attempt, including retries and failed attempts. For an ordinary per-call API use
    the one-shot recorder. For an LLM/token-priced API use the two-phase form:
+   If the copy has an AI agent tool loop, also wrap its **central tool dispatcher** with
+   `tool_call_counter.py` / `tool_call_counter.mjs` and call `record_tool_call` /
+   `recordToolCall` immediately before every tool execution, retries included. The 101st tool
+   call exits with code `102` before the tool runs. Do not add the tool counter at every tool
+   implementation; one dispatcher is enough.
    `begin_api_call` / `beginApiCall` before the request, then `finish_api_call` /
    `finishApiCall` after the response to attach provider usage or a failure status to the same
    attempt. The start event counts the call; the finish event must not count it again.
    Do not add counters at every caller. The instrumentation must use the provided in-process
    counter/guard, which enforces `MAX_CALLS_PER_EXECUTION = 100` and exits with code `101`
    before the 101st attempt. Do not reimplement the counter, do not wrap it in a retry loop,
-   and do not catch the budget exit code. Add a short `INSTRUMENTATION.md` in the copy listing
-   the original path, date, files changed, counter insertion points, the
-   `API_GUARDRAIL_ROOT` value, and the `MAX_CALLS_PER_EXECUTION=100` /
-   `CALL_BUDGET_EXIT_CODE=101` guard.
+   and do not catch the budget exit code. For an agent tool loop, also wrap the copy's central
+   tool dispatcher with `tool_call_counter.py` / `.mjs` and record `MAX_TOOL_CALLS_PER_EXECUTION=100`
+   / `TOOL_BUDGET_EXIT_CODE=102`. Add a short `INSTRUMENTATION.md` in the copy listing
+   the original path, date, files changed, counter insertion points, the tool dispatcher
+   insertion point, the `API_GUARDRAIL_ROOT` value, and both hard-stop guards.
 6. Run the copy with `API_GUARDRAIL_ROOT` set to the **original project root**, so the ledger
    stays in the original project's `.api-guardrail/daily/` directory.
 7. Keep the copy under `.api-guardrail/temp/` for user review; do not delete it automatically.
@@ -1530,7 +1805,17 @@ non-empty `token_source` requires both token fields. A failed request is still c
 a `finish` event with `status: "failed"`. Do not write key values or request payloads. Do not
 create per-run files.
 
-The ledger contains at most 100 attempt start rows from one guarded execution because attempt
+Tool calls use a separate file, `.api-guardrail/daily/<local-date>.tools.jsonl`:
+
+```json
+{"ts":"2026-12-02T10:15:02.123Z","kind":"tool","event":"tool","tool":"fetch_orders","n":1}
+```
+
+Tool rows are never mixed into API totals; the dashboard sums them separately. The tool ledger
+contains at most 100 rows from one guarded execution because tool call 101 is refused before
+the row is written.
+
+The API ledger contains at most 100 attempt start rows from one guarded execution because attempt
 101 is refused before the ledger write. A truncated run is still partial; do not imply that all
 requested work completed.
 
@@ -1568,6 +1853,21 @@ via `os._exit`, so a caught exception cannot continue. It exposes `MAX_CALLS_PER
 `API_GUARDRAIL_SELF_TEST=1` for isolated mock tests. Never import the counter from the
 original source tree; copy it into the retained copy.
 
+For an agent tool loop, copy `tool_call_counter.py` into the retained copy and wrap the
+dispatcher:
+
+```python
+from tool_call_counter import record_tool_call
+
+def dispatch_tool(name, arguments):
+    record_tool_call(name)          # before the tool executes
+    return TOOLS[name](**arguments)
+```
+
+It exposes `MAX_TOOL_CALLS_PER_EXECUTION` (100), `TOOL_BUDGET_EXIT_CODE` (102),
+`execution_tool_call_count`, `remaining_tool_budget`, `read_tool_day`, and
+`total_tool_calls`; it writes only the separate tool ledger.
+
 ### 7.4 Node.js template
 
 Use `scripts/api_call_counter.mjs` in the copy. For an ordinary per-call API, import
@@ -1597,6 +1897,22 @@ the same `MAX_CALLS_PER_EXECUTION = 100` ceiling and calls
 `MAX_CALLS_PER_EXECUTION`, `CALL_BUDGET_EXIT_CODE`, `executionCallCount`,
 `remainingCallBudget`, `readDay`, `readUsage`, and `totalCalls` with the same ledger semantics.
 
+For an agent tool loop, copy `tool_call_counter.mjs` into the retained copy and wrap the
+dispatcher:
+
+```js
+import { recordToolCall } from "./tool_call_counter.mjs";
+
+async function dispatchTool(name, args) {
+  recordToolCall(name);          // before the tool executes
+  return TOOLS[name].execute(args);
+}
+```
+
+It enforces `MAX_TOOL_CALLS_PER_EXECUTION = 100` and calls
+`process.exit(TOOL_BUDGET_EXIT_CODE)` (102) before tool call 101, and exports
+`executionToolCallCount`, `remainingToolBudget`, `readToolDay`, and `totalToolCalls`.
+
 ### 7.5 HTTP fallback
 
 If the copy cannot append to the local file (for example, a sandboxed runtime), the running
@@ -1608,7 +1924,9 @@ Never count the dashboard request itself. HTTP accounting alone does not enforce
 in-process 100-call ceiling and cannot attach response-side LLM usage: if the program uses this
 fallback, it must still import a local counter/guard that stops before attempt 101, and
 token-priced calls must use the local two-phase counter. If no local guard can run, stop
-instead of starting a paid execution.
+instead of starting a paid execution. Tool calls have no HTTP fallback: the instrumented copy
+must import `tool_call_counter.py` / `.mjs` so the 100-tool-call ceiling and the separate tool
+ledger stay local.
 
 If the project cannot be copied or instrumented safely, stop and tell the user that actual
 counts are not available. Do not present estimates as actuals.
@@ -1653,8 +1971,11 @@ so no terminal window is created and closing the parent shell does not stop it. 
 the command returns as soon as the health check passes.
 
 The dashboard serves the EPAM dark/cyan glass UI and reads the project record and selected
-day's ledger. The **Recorded day** control lists only days that contain recorded API calls in
-this project, defaults to the latest recorded day, and shows that day's records when selected.
+day's ledgers. It shows a separate **tool calls · selected day** card, a **tool calls by name**
+line, and an **Agent tool-call loop scan** panel with each loop's framework, limit status,
+risk, and paid tools. Tool calls are never added to API-call totals. The **Recorded day**
+control lists days that contain recorded API calls or tool calls in this project, defaults to
+the latest recorded day, and shows that day's records when selected.
 It renders **one row per API type** in the wide horizontal table and **one full-width card per
 API type** when the viewport is narrow or zoomed. The table uses fixed columns and wrapped text;
 cards use stacked labels and values. Neither mode may squeeze text, overlap fields, or create
@@ -1704,6 +2025,17 @@ refused, and the unchanged fixed ceiling. Do not retry the remaining calls in a 
 without a new estimate and explicit confirmation; splitting across executions is the only way
 to continue, and each execution is capped independently.
 
+For an agent run, also report the day's tool calls from the dashboard's separate tool ledger:
+
+| Tool | Calls today |
+|---|---:|
+| `fetch_orders` | 42 |
+
+State that tool calls are **not** added to the API-call totals, that the tool hard stop is 100
+calls per process (exit `102`), and whether it fired. If it fired
+(`API-GUARDRAIL TOOL HARD STOP`), report the run as **truncated at the tool-call ceiling**, name
+the tool and loop, and do not retry without a new bound, estimate, and confirmation.
+
 ### 8.1 Post-run dashboard browser gate — mandatory after every execution
 
 After the instrumented program exits, regardless of its exit code, run the force-open command
@@ -1728,7 +2060,9 @@ task, update the marked `api-call-guardrail` block in the **current project's ag
 document** with the last enforced date, the project path, the parameter-derived call estimate,
 the fixed 100-call ceiling, the exit code if the hard stop fired, the API types involved, the
 production recommendation decision (accepted or explicitly declined), the post-run dashboard
-browser gate result, and the daily total you just reported. Use the target-selection order from
+browser gate result, the agent tool-loop scan result (bounded loops, unbounded count,
+paid-without-limit count), the tool-call totals and whether exit `102` fired, and the daily
+total you just reported. Use the target-selection order from
 the top of this skill:
 existing `AGENTS.md`, then the host agent's existing project instruction file, otherwise
 create `AGENTS.md`. Keep the standing procedure in the block; do not replace unrelated project
@@ -1754,6 +2088,11 @@ response body in project memory.
   strings, URLs, env names, and retry/pagination settings that an AST may not classify.
 - Watch for wrappers that take a client as a parameter; the same outbound line may serve
   several entrypoints with different multipliers.
+- Follow agent tool loops: `@tool` / `@function_tool` / `@agent.tool`, `tools=[...]`,
+  `bind_tools`, `AgentExecutor`, `create_react_agent`, `ToolNode`, `Runner.run`,
+  `ReActAgent`, `CodeAgent`, `ai.generate`, and `client.chat.completions.create` /
+  `messages.create` / `responses.create`. Check the loop bound and the handler of every
+  tool that can reach a paid API.
 
 ### TypeScript and JavaScript
 
@@ -1769,6 +2108,11 @@ response body in project memory.
 - Use the TypeScript compiler API or the project's existing parser for aliases, imports,
   call expressions, template strings, and multi-line chains; use regex for env names, URLs,
   retry settings, and loop/fan-out signals.
+- Follow agent tool loops: `tool({ execute })`, `createTool`, `bindTools`, `AgentExecutor`,
+  `ToolNode`, `generateText` / `streamText` with `maxSteps` or
+  `stopWhen: stepCountIs(N)`, `ToolLoopAgent`, `new Agent`, and
+  `chat.completions.create` / `messages.create` / `responses.create`. Check the loop bound and
+  whether each tool's `execute` calls a paid API.
 - Frontend and backend calls are different risks. A production key in browser-visible code is
   CRITICAL even if the call is user-triggered.
 
@@ -1795,6 +2139,11 @@ response body in project memory.
 | Real invocation parameters are unknown | Do not guess and do not run; ask for the argument, config, or row count needed to compute calls. |
 | 100-call hard stop fires (exit 101) | Report the run as truncated at the ceiling; do not retry the remainder in the same approval, and never remove the guard. |
 | User insists on more than 100 calls | Explain the fixed ceiling; split into separately reviewed executions or reduce the parameters. The cap is never raised. |
+| Agent tool loop is unbounded and reaches a paid tool | Do not run the original. Add an explicit max steps/turns or tool-call bound in the capped `.api-guardrail/temp/` copy (after the paid-API edit gate), wrap the dispatcher with `tool_call_counter`, and report the original `file:line` and recommended fix. |
+| Tool hard stop fires (exit 102) | Report the run as truncated at the 100-tool-call ceiling, name the tool and loop, and do not retry without a new bound, estimate, and confirmation. |
+| Agent tool-loop scan is `partial` | Stop; inspect the `agent_tool_calls.errors` and Python parse failures, fix them, and rerun the scan before estimating. |
+| A tool handler cannot be resolved (`paid_api: null`) | Treat it as paid until you inspect the handler; ask the user if it cannot be read. |
+| User asks for policy-only mode | Run `install_mode.py apply --mode policy-only`, write only the marked block into an existing agent markdown file, and do not install scans/ledgers/dashboard/counters. |
 | Production key found | Give the one-call-then-mock recommendation before discussing run counts; proceed only after acceptance or an explicit decline. |
 | User accepts one-call-then-mock | Run exactly one production call, sanitize and store the response under `.api-guardrail/mocks/`, then use mock/replay with `API_GUARDRAIL_SELF_TEST=1`. |
 | The production response cannot be safely sanitized | Do not store it; record the verification call as completed, stop, and ask the user. Never keep credentials or personal data in a fixture and never repeat the call to retry. |
@@ -1812,6 +2161,12 @@ response body in project memory.
 
 ## 11. Checklist
 
+- [ ] The install mode (full initialization or policy-only) was chosen through the question tool after download and before any setup, and recorded as `install_mode` in the marked project memory block.
+- [ ] In policy-only mode, only the marked block was written to an existing agent markdown file; no `.api-guardrail/`, scan toolchain, scans, ledgers, dashboard, or runtime counters were created.
+- [ ] The agent tool-loop scan ran with the orchestrator; `agent_tool_calls.status` is `ok` and `summary.paid_call_without_limit_count` is 0, or the run was stopped and the copy was bounded.
+- [ ] Every paid tool has an explicit max steps/turns/iterations or tool-call limit; retries, timeouts, and framework defaults were not accepted as the limit.
+- [ ] The instrumented copy's central tool dispatcher calls `record_tool_call` / `recordToolCall`; the 101st tool call exits with code `102`; the separate `.api-guardrail/daily/<day>.tools.jsonl` ledger is written.
+- [ ] The post-run report names the original unbounded loop/tool risk and the recommended real fix; the tool hard stop (exit `102`) is reported if it fired.
 - [ ] The standing guardrail procedure was written to the current project's agent memory document (`AGENTS.md` or the existing host project instruction file) before discovery; no user-global memory was written.
 - [ ] The coding agent explicitly ran `setup_scan_tools.py --yes` and `--check` itself; it did not merely tell the user or rely on auto-install.
 - [ ] Semgrep and the TypeScript parser were installed and checked; no mandatory engine is missing.
@@ -1865,8 +2220,14 @@ whether the post-run dashboard browser gate opened, whether the hard stop fired 
 `101`), and the daily total. If the project memory target is unavailable, say so plainly and
 stop; never fall back to user-global memory and never silently skip this requirement.
 
-The close-out must also re-assert the two strengthened standing rules:
+The close-out must also re-assert the four strengthened standing rules:
 
+- **Install mode is chosen, not assumed.** The block records `install_mode: full` or
+  `install_mode: policy-only`. Policy-only has no `.api-guardrail/`, scan toolchain, ledger,
+  dashboard, or runtime counters; it is a written project policy only.
+- **Agent tool loops are bounded.** Every paid tool has an explicit max steps/turns or
+  tool-call limit; the tool-loop scan reports zero paid calls without a limit; the instrumented
+  copy uses `tool_call_counter` with a 100-tool-call ceiling and exit code `102`.
 - **Env files are names-only.** The only approved reader is `scripts/env_names.py` /
   `read_env_names`; it returns variable names, file paths, and line numbers, never values. The
   agent must never open, print, or paste `.env` contents.

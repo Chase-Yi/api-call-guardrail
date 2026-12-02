@@ -158,6 +158,14 @@ def ledger_path(root: Path, day: str, self_test: bool = False) -> Path:
     return base / "daily" / f"{day}.jsonl"
 
 
+def tool_ledger_path(root: Path, day: str, self_test: bool = False) -> Path:
+    """Daily tool-call ledger, kept separate from the billable API ledger."""
+    base = root / ".api-guardrail"
+    if self_test:
+        return base / "temp" / "selfcheck" / "daily" / f"{day}.tools.jsonl"
+    return base / "daily" / f"{day}.tools.jsonl"
+
+
 def load_registry(root: Path) -> Dict[str, Any]:
     raw = read_json(registry_path(root), {})
     if not isinstance(raw, dict):
@@ -249,6 +257,12 @@ def load_registry(root: Path) -> Dict[str, Any]:
             "candidate_count": scan.get("candidate_count"),
             "confirmed_count": scan.get("confirmed_count"),
             "changed_files": scan.get("changed_files") if isinstance(scan.get("changed_files"), list) else [],
+            "agent_tool_status": str(scan.get("agent_tool_status") or "missing"),
+            "agent_tool_sites": scan.get("agent_tool_sites"),
+            "agent_tool_unbounded": scan.get("agent_tool_unbounded"),
+            "agent_tool_paid_without_limit": scan.get("agent_tool_paid_without_limit"),
+            "agent_tool_definitions": scan.get("agent_tool_definitions"),
+            "agent_tool_paid_definitions": scan.get("agent_tool_paid_definitions"),
         },
     }
 
@@ -362,6 +376,45 @@ def read_counts(root: Path, day: str, self_test: bool = False) -> Dict[str, int]
     return {api_type: item["calls"] for api_type, item in read_usage(root, day, self_test).items()}
 
 
+def read_tool_usage(root: Path, day: str, self_test: bool = False) -> Dict[str, Any]:
+    """Sum today's agent tool calls by tool name from the separate tool ledger."""
+    path = tool_ledger_path(root, day, self_test)
+    counts: Dict[str, int] = {}
+    if not path.is_file():
+        return {"total": 0, "tools": [], "ledger_present": False}
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                name = row.get("tool")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                raw_n = row.get("n", 1)
+                try:
+                    amount = float(raw_n)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(amount) or not amount.is_integer() or not 0 < amount <= 1_000_000_000:
+                    continue
+                name = name.strip()[:200]
+                counts[name] = counts.get(name, 0) + int(amount)
+    except OSError:
+        return {"total": 0, "tools": [], "ledger_present": False}
+    tools = [
+        {"name": name, "calls": count}
+        for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    ]
+    return {"total": sum(counts.values()), "tools": tools, "ledger_present": True}
+
+
 def _ledger_has_calls(path: Path) -> bool:
     """Return True when a ledger has at least one counted call row."""
     try:
@@ -393,17 +446,51 @@ def _ledger_has_calls(path: Path) -> bool:
     return False
 
 
+def _tool_ledger_has_calls(path: Path) -> bool:
+    """Return True when a tool ledger has at least one counted tool row."""
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if not isinstance(row.get("tool"), str) or not row["tool"].strip():
+                    continue
+                raw_n = row.get("n", 1)
+                try:
+                    amount = float(raw_n)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(amount) and amount.is_integer() and 0 < amount <= 1_000_000_000:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def available_days(root: Path, self_test: bool = False) -> List[str]:
-    """List calendar days that contain at least one counted API call."""
+    """List calendar days that contain at least one counted API or tool call."""
     directory = ledger_path(root, today_local(), self_test).parent
     if not directory.is_dir():
         return []
-    days: List[str] = []
+    days: set[str] = set()
     try:
         for path in directory.glob("*.jsonl"):
+            name = path.name
+            if name.endswith(".tools.jsonl"):
+                day = name[: -len(".tools.jsonl")]
+                if valid_day(day) and _tool_ledger_has_calls(path):
+                    days.add(day)
+                continue
             day = path.stem
             if valid_day(day) and _ledger_has_calls(path):
-                days.append(day)
+                days.add(day)
     except OSError:
         return []
     return sorted(days, reverse=True)
@@ -434,6 +521,51 @@ def scan_review_status(root: Path, scan: Dict[str, Any], api_calls: Dict[str, Di
     return False, ""
 
 
+def read_agent_tool_scan(root: Path, scan: Dict[str, Any]) -> Dict[str, Any]:
+    """Summarize the latest agent tool-loop scan for the dashboard."""
+    result: Dict[str, Any] = {
+        "status": str(scan.get("agent_tool_status") or "missing"),
+        "sites": int(scan.get("agent_tool_sites") or 0),
+        "unbounded": int(scan.get("agent_tool_unbounded") or 0),
+        "paid_without_limit": int(scan.get("agent_tool_paid_without_limit") or 0),
+        "tool_definitions": int(scan.get("agent_tool_definitions") or 0),
+        "paid_definitions": int(scan.get("agent_tool_paid_definitions") or 0),
+        "findings": [],
+    }
+    report_value = str(scan.get("report") or "")
+    if not report_value:
+        return result
+    try:
+        payload = json.loads((root / report_value).read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return result
+    tool_block = payload.get("agent_tool_calls") if isinstance(payload, dict) else None
+    if not isinstance(tool_block, dict):
+        return result
+    findings: List[Dict[str, Any]] = []
+    for site in (tool_block.get("sites") or [])[:20]:
+        if not isinstance(site, dict):
+            continue
+        limit = site.get("limit") if isinstance(site.get("limit"), dict) else {}
+        paid = site.get("paid_tools_only") if isinstance(site.get("paid_tools_only"), list) else []
+        findings.append({
+            "file": str(site.get("file_display") or ""),
+            "line": site.get("line"),
+            "framework": str(site.get("framework") or "unknown"),
+            "enclosing": str(site.get("enclosing") or ""),
+            "limit_status": str(limit.get("status") or "unknown"),
+            "limit_name": str(limit.get("name") or ""),
+            "limit_value": limit.get("value"),
+            "risk": str(site.get("risk") or "UNKNOWN").upper(),
+            "paid_tools": [
+                str(tool.get("name") or "")
+                for tool in paid if isinstance(tool, dict)
+            ][:8],
+        })
+    result["findings"] = findings
+    return result
+
+
 def build_state(
     root: Path,
     day: str,
@@ -442,6 +574,7 @@ def build_state(
 ) -> Dict[str, Any]:
     registry = load_registry(root)
     usage = read_usage(root, day, self_test)
+    tool_usage = read_tool_usage(root, day, self_test)
     if available is None:
         available = available_days(root, self_test)
     api_calls: Dict[str, Dict[str, Any]] = registry["api_calls"]
@@ -545,6 +678,9 @@ def build_state(
         "has_price": has_price,
         "policy": registry["policy"],
         "scan": scan_state,
+        "tool_calls": tool_usage,
+        "tool_ledger_present": bool(tool_usage.get("ledger_present")),
+        "agent_tool_scan": read_agent_tool_scan(root, scan_state),
     }
 
 
@@ -711,6 +847,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pill.high{background:rgba(255,150,80,.13);color:#ffc08a;border:1px solid rgba(255,150,80,.3)}
   .pill.critical{background:rgba(255,77,109,.14);color:#ff9aaa;border:1px solid rgba(255,77,109,.4)}
   .pill.unknown{background:rgba(255,255,255,.06);color:var(--fg2);border:1px solid var(--glass-line)}
+  .chip{display:inline-block;border-radius:7px;padding:2px 7px;margin:1px 2px;font-size:10.5px;
+        background:rgba(0,246,255,.08);border:1px solid rgba(0,246,255,.22);color:var(--accent3)}
   .env{color:var(--fg2);font-size:11px}.env.production{color:#ff9aaa}.env.test{color:var(--accent3)}
   .risk-reason{max-width:420px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
     overflow:hidden;overflow-wrap:anywhere;line-height:1.35}
@@ -789,6 +927,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="card" id="costCard"><div class="k" id="costLabel">estimated cost · selected day</div><div class="v" id="cost">—</div><div class="m" id="costNote">Unknown until a price is supplied</div></div>
   <div class="card"><div class="k">API types in view</div><div class="v" id="types">—</div><div class="m">registered types plus any ledger type</div></div>
   <div class="card"><div class="k">execution hard cap</div><div class="v">100</div><div class="m">calls per process · exit 101 · cannot be raised</div></div>
+  <div class="card"><div class="k">tool calls · selected day</div><div class="v" id="toolCalls">—</div><div class="m" id="toolCallsNote">separate ledger · 100 per process · exit 102</div></div>
+  <div class="card"><div class="k">agent tool loops</div><div class="v" id="toolLoops">—</div><div class="m" id="toolLoopsNote">tool-loop scan unavailable</div></div>
   <div class="card"><div class="k">last code scan</div><div class="v" id="scanTime">—</div><div class="m" id="scanNote">scan status unavailable</div></div>
   <div class="card"><div class="k">dashboard</div><div class="v" id="clock">—</div><div class="m">127.0.0.1 only · no external requests</div></div>
 </div>
@@ -802,7 +942,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </table>
   </div>
 </div>
-<footer>Daily cumulative counts, not per-run totals. Every instrumented execution is hard-stopped at 100 API attempts (exit 101), even when more calls were approved. The dashboard reads only the local ledger; it does not call vendors or send data anywhere.</footer>
+<div class="panel">
+  <h2>Agent tool-call loop scan</h2>
+  <div class="panel-note">Every paid tool must have an explicit loop/tool-call limit. The instrumented copy also hard-stops at 100 tool calls per process (exit 102).</div>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>tool loop</th><th>framework</th><th>limit</th><th>risk</th><th>paid tools reachable</th></tr></thead>
+      <tbody id="toolRows"><tr class="empty-row"><td colspan="5" class="empty">no agent tool-loop scan recorded yet</td></tr></tbody>
+    </table>
+  </div>
+  <div class="panel-note" id="toolCounts">Tool calls by name: —</div>
+</div>
+<footer>Daily cumulative counts, not per-run totals. Every instrumented execution is hard-stopped at 100 API attempts (exit 101) and 100 tool calls (exit 102), even when more calls were approved. The dashboard reads only the local ledgers; it does not call vendors or send data anywhere.</footer>
 <script>
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const params = new URLSearchParams(location.search);
@@ -859,15 +1010,40 @@ function render(d){
   scanTime.title = scanStamp;
   const scanClock = scanStamp ? scanStamp.slice(11, 16) + " · " : "";
   document.getElementById("scanNote").textContent = scan.stale ? (scanClock + (scan.stale_reason || "scan is stale")) : `${scanClock}status ${scan.status || "missing"} · ${scan.candidate_count ?? 0} candidates`;
+  const toolCalls = d.tool_calls || {};
+  document.getElementById("toolCalls").textContent = num(toolCalls.total || 0);
+  document.getElementById("toolCallsNote").textContent = toolCalls.ledger_present ? "separate ledger · 100 per process · exit 102" : "no tool-call ledger for this day";
+  const toolNames = Array.isArray(toolCalls.tools) ? toolCalls.tools : [];
+  document.getElementById("toolCounts").textContent = toolNames.length
+    ? "Tool calls by name: " + toolNames.map((item) => `${item.name} ${num(item.calls)}`).join(" · ")
+    : "Tool calls by name: —";
+  const agentTool = d.agent_tool_scan || {};
+  document.getElementById("toolLoops").textContent = num(agentTool.sites || 0);
+  document.getElementById("toolLoopsNote").textContent = `${num(agentTool.unbounded || 0)} unbounded · ${num(agentTool.paid_without_limit || 0)} paid without limit · ${num(agentTool.paid_definitions || 0)} paid tools`;
   const sub = `day ${d.day} · ${d.total_calls.toLocaleString()} actual attempts`;
   document.getElementById("sub").textContent = d.registry_present ? sub : sub + " · registry.json not found";
   const banners=[];
   if(!d.registry_present) banners.push("The project record is missing. Run the guardrail onboarding before using counts.");
   if(!d.ledger_present) banners.push("No ledger for this day yet. Instrumented calls will create it.");
   if(scan.stale) banners.push(`Code scan is stale: ${scan.stale_reason || "run the pre-run scan"}.`);
+  if(agentTool.status && !["ok", "missing"].includes(agentTool.status)) banners.push(`Agent tool-loop scan is ${agentTool.status}; inspect the scan report before running.`);
+  if(Number(agentTool.paid_without_limit || 0) > 0) banners.push(`${agentTool.paid_without_limit} paid tool loop(s) have no confirmed limit. Add max steps/turns/tool calls before running; the instrumented copy still enforces 100 tool calls (exit 102).`);
   const stale = d.rows.filter((r) => r.risk_stale).map((r) => r.type);
   if(stale.length) banners.push(`Risk review is stale for: ${stale.join(", ")}. Re-read the current code and update registry before running.`);
   document.getElementById("banner").innerHTML = banners.length ? `<div class="banner">${banners.map(esc).join("<br>")}</div>` : "";
+  const toolBody = document.getElementById("toolRows");
+  const findings = Array.isArray(agentTool.findings) ? agentTool.findings : [];
+  if(!findings.length){
+    toolBody.innerHTML = '<tr class="empty-row"><td colspan="5" class="empty">no agent tool-loop scan recorded yet</td></tr>';
+  } else {
+    toolBody.innerHTML = findings.map((f) => `<tr>
+      <td class="mono" data-label="Tool loop">${esc(f.file)}:${esc(f.line)}<div class="env">${esc(f.enclosing || "module")}</div></td>
+      <td data-label="Framework">${esc(f.framework)}</td>
+      <td data-label="Limit"><span class="pill ${f.limit_status === "bounded" || f.limit_status === "bounded-by-loop" ? "low" : "high"}">${esc(f.limit_status)}</span>${f.limit_name ? `<div class="env">${esc(f.limit_name)}${f.limit_value === null || f.limit_value === undefined ? "" : "=" + esc(f.limit_value)}</div>` : ""}</td>
+      <td data-label="Risk"><span class="pill ${riskClass(f.risk)}">${esc(f.risk)}</span></td>
+      <td data-label="Paid tools">${Array.isArray(f.paid_tools) && f.paid_tools.length ? f.paid_tools.map((name) => `<span class="chip">${esc(name)}</span>`).join(" ") : "<span class=\"env\">none resolved</span>"}</td>
+    </tr>`).join("");
+  }
   const body=document.getElementById("rows");
   if(!d.rows.length){body.innerHTML='<tr class="empty-row"><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
   body.innerHTML=d.rows.map(r=>`<tr>
@@ -921,7 +1097,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.15.0"
+    server_version = "api-call-guardrail/2.16.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

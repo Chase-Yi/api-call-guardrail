@@ -4,9 +4,13 @@
 
 The skill is instructions for a coding agent plus local code templates in `scripts/`, currently
 for Python and TypeScript/JavaScript projects. It reads the project's source and configuration
-to identify API key **names**, call types, and core call locations. Project data is written only
-inside `.api-guardrail/`. The agent also writes the standing procedure to the **current
-project's** agent memory document, as required by the skill; it never writes user-global memory.
+to identify API key **names**, call types, core call locations, and AI-agent tool/function-calling
+loops. Project data is written only inside `.api-guardrail/`. The agent also writes the standing
+procedure to the **current project's** agent memory document, as required by the skill; it never
+writes user-global memory. Before any setup, the agent asks whether to fully initialize the
+project or to run **policy-only**; policy-only writes only the marked policy block into one
+existing agent markdown file and creates no `.api-guardrail/`, toolchain, scans, ledgers,
+dashboard, or runtime counters.
 
 ## What it never does
 
@@ -47,9 +51,15 @@ project's** agent memory document, as required by the skill; it never writes use
   Attempt 101 exits the instrumented process with code `101` before the ledger write and before
   the request. The ceiling is fixed; user approval, a test key, or a larger estimate cannot
   raise it. Work above 100 calls must be split into separately reviewed executions.
+- No agent execution can exceed **100 tool calls** through the provided tool-call monitor.
+  Tool call 101 exits the instrumented process with code `102` before the tool executes. The
+  counter records every tool invocation (retries and failures included) in a separate
+  `.api-guardrail/daily/<day>.tools.jsonl` ledger, never in the API totals. The cap is fixed and
+  cannot be raised by approval or configuration.
 - The hard cap is enforced in the instrumented process. HTTP ledger accounting alone does not
   enforce it, so a program using the HTTP fallback must still run a local guard or must not
-  start.
+  start. Tool calls have no HTTP fallback; the instrumented copy must import the local tool
+  counter.
 - No changes to project files, settings, or the host outside `.api-guardrail/` except the one
   project-scoped memory document described next. The scan toolchain is project-local under
   `.api-guardrail/tools/` and git-ignored.
@@ -85,7 +95,8 @@ versions without installing anything. `--allow-global-tools` is an explicit opt-
 version-checked PATH fallback; it is not the default. `npx skills add` may show a Snyk score
 based on the skill's documented network-install behavior; this is an install-time assessment,
 not evidence of vendor calls or telemetry. To audit offline, inspect `setup_scan_tools.py`,
-`scan_api_calls.py`, `semgrep_api_rules.yml`, and the generated `.api-guardrail/tools/status.json`
+`scan_api_calls.py`, `agent_tool_scanner.py`, `tool_call_counter.py`, `tool_call_counter.mjs`,
+`install_mode.py`, `semgrep_api_rules.yml`, and the generated `.api-guardrail/tools/status.json`
 before running the scan. Mock/self-check traffic uses `API_GUARDRAIL_SELF_TEST=1` and writes
 under `.api-guardrail/temp/selfcheck/`, never the real daily ledger.
 
@@ -122,13 +133,14 @@ performs the same download and comparison without writing anything.
 | `.api-guardrail/registry.json` | API types, key names, test/production classification, production decision and verification/fixture state, risk, optional prices, and standing policy. |
 | `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, `daily/`, and `mocks/` out of the project's Git history; `registry.json` stays reviewable. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count, plus optional `start`/`finish` events that attach response-side token usage without recounting. A guarded execution writes at most 100 attempt start rows. No payloads or secrets. |
+| `.api-guardrail/daily/YYYY-MM-DD.tools.jsonl` | Agent tool calls: timestamp, tool name, and count. Kept separate from API-call totals; a guarded execution writes at most 100 tool rows. No payloads or secrets. |
 | `.api-guardrail/temp/selfcheck/daily/YYYY-MM-DD.jsonl` | Isolated mock/self-test ledger; ignored and never part of billable totals. |
 | `.api-guardrail/mocks/` | Sanitized production response fixtures used for the recommended one-call-then-mock path. Local and git-ignored; the user should still review a fixture before sharing it. |
 | `.api-guardrail/scan/latest.json` | Scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
 | Project agent memory | The marked standing procedure plus last-enforced date, project path, scan times, API types, production decision/override, and daily total. Target: existing `AGENTS.md`, the host agent's existing project instruction file, or a newly created `AGENTS.md`. This is project-scoped; there is no user-global fallback. |
 | `.api-guardrail/tools/` | Pinned Semgrep and TypeScript installation; local and git-ignored. |
 | `.api-guardrail/temp/<project>-<time>/` | A retained instrumented copy used only for counting. The original source must remain unchanged; the temp directory is git-ignored and the user can delete it. |
-| `scripts/dashboard_template.py` | The reviewed dashboard UI; the agent may adapt its presentation if needed. |
+| `scripts/dashboard_template.py` | The reviewed dashboard UI, including the separate tool-call card and agent tool-loop scan panel; the agent may adapt its presentation if needed. |
 
 Deleting the project's `.api-guardrail/` folder removes the skill's project-level record and
 daily counts. It does not remove the project agent memory block (`AGENTS.md` or the host

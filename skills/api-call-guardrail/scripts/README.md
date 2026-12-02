@@ -5,6 +5,24 @@ executable example for this skill lives in this folder. The agent should copy or
 adapt these templates for the project under guardrail; it should not inline a
 second implementation in `SKILL.md`.
 
+## Install modes
+
+Ask the developer through the host question tool before any setup:
+
+- **A. Full initialization** — the scan toolchain, onboarding scan, registry,
+  ledgers, dashboard, and runtime gates below.
+- **B. Policy-only** — write only the marked policy block into an existing agent
+  markdown file:
+
+  ```bash
+  python scripts/install_mode.py apply --root . --mode policy-only --json
+  python scripts/install_mode.py status --root . --json
+  ```
+
+  Policy-only creates no `.api-guardrail/`, scans, ledgers, dashboard, or runtime
+  counters. The helper preserves unrelated lines, is idempotent, and exits `3` when
+  no existing agent markdown file is found; never create `AGENTS.md` silently.
+
 ## Mandatory 100-call execution ceiling
 
 Before every run, estimate calls from the **actual invocation parameters** (CLI
@@ -28,6 +46,34 @@ outbound API attempts in one process**:
   `finish_api_call` attaches usage without consuming another budget slot. The
   `record` CLI is a one-shot diagnostic and does not maintain a cross-process
   budget; guarded programs must import the module functions.
+
+## Mandatory 100-tool-call execution ceiling
+
+Agent tool/function-calling loops need a second budget. Wrap the instrumented
+copy's central tool dispatcher with `tool_call_counter.py` or
+`tool_call_counter.mjs` and record immediately before every tool execution,
+retries included:
+
+```python
+from tool_call_counter import record_tool_call
+record_tool_call("fetch_orders")
+```
+
+```js
+import { recordToolCall } from "./tool_call_counter.mjs";
+recordToolCall("fetch_orders");
+```
+
+The 101st tool call writes `API-GUARDRAIL TOOL HARD STOP` and exits with
+`TOOL_BUDGET_EXIT_CODE = 102` before the tool runs (`os._exit` / `process.exit`, so
+it cannot be caught). Rows go to `.api-guardrail/daily/<day>.tools.jsonl` (or the
+self-test ledger), never to the API-call ledger. The cap covers every tool,
+retries and failures included, and cannot be raised by approval or configuration.
+
+```bash
+python scripts/tool_call_counter.py total --day 2026-12-02 --json
+node scripts/tool_call_counter.mjs total --day 2026-12-02 --json
+```
 
 ## Mandatory scan toolchain
 
@@ -93,16 +139,21 @@ last recorded scan):
 python scripts/scan_api_calls.py --root . --phase pre-run --incremental --update-registry
 ```
 
-The orchestrator runs and merges three local channels:
+The orchestrator runs and merges four local channels:
 
 1. Python `ast` + Python regex (`api_call_scanner.py`).
 2. TypeScript/JavaScript AST via the TypeScript compiler + regex
    (`api_call_scanner.mjs`).
 3. Semgrep AST-pattern matching (`semgrep_api_rules.yml`).
+4. Agent tool/function-calling loops (`agent_tool_scanner.py`): frameworks, tool
+   definitions, paid handlers, and explicit loop/tool-call limits.
 
 It writes `.api-guardrail/scan/latest.json` with `found_by`, `verification`,
 redacted snippets, enclosing functions, runtime paths and
-versions, and errors. A candidate is `confirmed` when at least two call evidence
+versions, and errors. The `agent_tool_calls` block reports each loop's
+`limit.status` (`bounded`, `bounded-by-loop`, `default-bounded`, `retry-only`,
+`time-bounded`, `unbounded`, `unknown`), `risk`, and reachable paid tools;
+`summary.paid_call_without_limit_count` must be 0 before a run. A candidate is `confirmed` when at least two call evidence
 sources agree on the same file/line/symbol; Semgrep-only candidates are retained
 and marked. `--summary` prints a short report; `--node` selects
 the compatible Node scanner runtime; `--allow-global-tools` is an explicit
@@ -145,7 +196,9 @@ for automated tests and is rejected unless `--self-test` is active or
 URL with the host agent's browser and say so. A URL in text is not a substitute for the panel.
 
 The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the selected day's
-ledger, and keeps the EPAM dark/cyan liquid-glass presentation. It displays **one row per API
+API and tool ledgers, and keeps the EPAM dark/cyan liquid-glass presentation. It shows a
+separate tool-call total, tool calls by name, and an **Agent tool-call loop scan** panel with
+framework, limit status, risk, and paid tools; tool calls are never added to API totals. It displays **one row per API
 type** in the wide horizontal table and **one full-width card per API type** in the narrow or
 zoomed layout. The table uses fixed columns and wrapped text; cards stack labels and values.
 Test every change at multiple viewport widths and zoom levels: no horizontal page overflow,

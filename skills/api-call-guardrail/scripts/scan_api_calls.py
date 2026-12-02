@@ -43,6 +43,7 @@ from setup_scan_tools import (
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = Path(".api-guardrail") / "scan" / "latest.json"
 TOOLS_DIR = Path(".api-guardrail") / "tools"
+SOURCE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
 
 
 class RegistryUpdateError(RuntimeError):
@@ -348,12 +349,32 @@ def update_registry(root: Path, report: Dict[str, Any], phase: str) -> Optional[
     scan["confirmed_count"] = report["summary"]["confirmed_count"]
     scan["incremental"] = bool(report.get("incremental"))
     scan["changed_files"] = report.get("changed_files") or []
-    scan["engines"] = {
+    agent_tools = report.get("agent_tool_calls") or {}
+    agent_summary = agent_tools.get("summary") or {}
+    engines = scan.get("engines")
+    if not isinstance(engines, dict):
+        engines = {}
+    engines.update({
         "python_ast_regex": "ok",
         "typescript_ast_regex": report["summary"]["typescript_ast"],
         "semgrep": report["tools"]["semgrep"]["status"],
         "node_runtime": (report.get("tools", {}).get("node") or {}).get("version"),
-    }
+    })
+    # A scan that read zero source files (no changes, or only non-source files
+    # such as AGENTS.md changed) must not erase the last scan's agent
+    # tool-loop findings.
+    no_source_files = int(report["summary"].get("files_scanned") or 0) == 0
+    if no_source_files and scan.get("agent_tool_status") and not agent_summary.get("site_count"):
+        pass
+    else:
+        engines["agent_tool_scanner"] = agent_tools.get("status") or "not-run"
+        scan["agent_tool_status"] = agent_tools.get("status") or "not-run"
+        scan["agent_tool_sites"] = agent_summary.get("site_count", 0)
+        scan["agent_tool_unbounded"] = agent_summary.get("unbounded_count", 0)
+        scan["agent_tool_paid_without_limit"] = agent_summary.get("paid_call_without_limit_count", 0)
+        scan["agent_tool_definitions"] = agent_summary.get("tool_definition_count", 0)
+        scan["agent_tool_paid_definitions"] = agent_summary.get("paid_tool_count", 0)
+    scan["engines"] = engines
     temporary = path.with_name(path.name + ".tmp")
     try:
         temporary.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
@@ -432,19 +453,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except RegistryUpdateError as exc:
         print(f"scan_api_calls: {exc}", file=sys.stderr)
         return 2
+    changed_all = list(only) if only is not None else None
+    if only is not None:
+        # A changed agent markdown/config file is not a scan source. Do not run
+        # the source scanners with an empty set and overwrite the last report's
+        # findings just because a non-source file changed.
+        only = [path for path in only if path.suffix.lower() in SOURCE_SUFFIXES]
     if only is not None and not only:
+        # No source file changed: keep the previous agent tool-loop findings in
+        # the report so the dashboard does not lose the site list.
+        carried_agent: Dict[str, Any] = {}
+        previous_path = root / args.output
+        if previous_path.is_file():
+            try:
+                previous = json.loads(previous_path.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError):
+                previous = {}
+            block = previous.get("agent_tool_calls") if isinstance(previous, dict) else None
+            if isinstance(block, dict) and block.get("sites"):
+                carried_agent = dict(block)
+                carried_agent["carried_forward"] = True
+        carried_summary = carried_agent.get("summary") if isinstance(carried_agent.get("summary"), dict) else {}
         empty_report: Dict[str, Any] = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "root": str(root),
             "phase": args.phase,
             "incremental": True,
-            "changed_files": [],
+            "changed_files": [rel(root, str(path)) for path in (changed_all or [])],
             "status": "ok",
             "files_scanned": 0,
             "summary": {
                 "files_scanned": 0, "candidate_count": 0, "confirmed_count": 0,
                 "semgrep_only_count": 0, "typescript_ast": "not-run", "python_ast": "not-run",
                 "env_key_count": 0, "parse_failures": 0, "file_scans": 0,
+                "agent_tool_sites": carried_summary.get("site_count", 0),
+                "agent_tool_unbounded": carried_summary.get("unbounded_count", 0),
+                "agent_tool_paid_without_limit": carried_summary.get("paid_call_without_limit_count", 0),
+                "agent_tool_definitions": carried_summary.get("tool_definition_count", 0),
+                "agent_tool_paid_definitions": carried_summary.get("paid_tool_count", 0),
+                "agent_tool_status": carried_agent.get("status") or "not-run",
+            },
+            "agent_tool_calls": carried_agent or {
+                "status": "not-run", "summary": {}, "sites": [],
+                "tool_definitions": [], "limits": [], "errors": [],
             },
             "tools": {
                 "semgrep": {"status": "not-run", "matches": 0},
@@ -483,18 +534,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         [node, str(SCRIPT_DIR / "api_call_scanner.mjs"), "--root", str(root), "--json", *file_args],
         root,
     )
-    errors = [error for error in (python_error, node_error) if error]
+    tool_result, tool_error = run_json_script(
+        [sys.executable, str(SCRIPT_DIR / "agent_tool_scanner.py"), "--root", str(root), "--json", *file_args],
+        root,
+    )
+    errors = [error for error in (python_error, node_error, tool_error) if error]
     py = python_result or {"call_candidates": [], "files_scanned": 0, "files": [], "env_keys": [], "parse_failures": []}
     ts = node_result or {"call_candidates": [], "files_scanned": 0, "files": [], "env_keys": [], "parse_failures": []}
+    tool = tool_result or {
+        "status": "partial", "sites": [], "tool_definitions": [], "limits": [],
+        "summary": {}, "errors": [],
+    }
     parse_failures = list(py.get("parse_failures") or []) + list(ts.get("parse_failures") or [])
     errors.extend(parse_failures)
+    tool_errors = list(tool.get("errors") or [])
+    errors.extend(tool_errors)
     calls = merge_core(py, ts)
     semgrep_result = run_semgrep(root, semgrep, only)
     calls = attach_evidence(calls, semgrep_result, root)
     calls.extend(semgrep_only_candidates(calls, semgrep_result, root))
     calls.sort(key=lambda item: (item.get("file_display", ""), int(item.get("line") or 0), item.get("symbol", "")))
     status = "ok"
-    if errors or semgrep_result.get("status") != "ok":
+    if errors or semgrep_result.get("status") != "ok" or tool.get("status") != "ok":
         status = "partial"
     scanned_files = {
         str(canonical_path(path))
@@ -527,6 +588,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "python_ast": "ok" if python_result else "error",
             "env_key_count": len(py.get("env_keys") or []) + len(ts.get("env_keys") or []),
             "parse_failures": len(parse_failures),
+            "agent_tool_sites": (tool.get("summary") or {}).get("site_count", 0),
+            "agent_tool_unbounded": (tool.get("summary") or {}).get("unbounded_count", 0),
+            "agent_tool_paid_without_limit": (tool.get("summary") or {}).get("paid_call_without_limit_count", 0),
+            "agent_tool_definitions": (tool.get("summary") or {}).get("tool_definition_count", 0),
+            "agent_tool_paid_definitions": (tool.get("summary") or {}).get("paid_tool_count", 0),
+            "agent_tool_status": tool.get("status") or "partial",
         },
         "tools": {
             "semgrep": {
@@ -549,6 +616,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
         },
         "call_candidates": calls,
+        "agent_tool_calls": {
+            "status": tool.get("status") or "partial",
+            "summary": tool.get("summary") or {},
+            "sites": tool.get("sites") or [],
+            "tool_definitions": tool.get("tool_definitions") or [],
+            "limits": tool.get("limits") or [],
+            "errors": tool_errors,
+        },
         "scanned_files": sorted(scanned_files),
         "env_keys": (py.get("env_keys") or []) + (ts.get("env_keys") or []),
         "secret_isolation": dict(SECRET_ISOLATION),
@@ -582,6 +657,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"({report['summary']['confirmed_count']} cross-validated)")
         print(f"semgrep: {report['tools']['semgrep']['status']} "
               f"({report['tools']['semgrep']['matches']} matches)")
+        print(f"agent tool loops: {report['summary']['agent_tool_sites']} "
+              f"({report['summary']['agent_tool_unbounded']} unbounded, "
+              f"{report['summary']['agent_tool_paid_without_limit']} paid tools without a limit)")
         if report["errors"]:
             print("errors: " + " | ".join(report["errors"]))
     else:
@@ -591,6 +669,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"({report['summary']['confirmed_count']} cross-validated)")
         print(f"semgrep: {report['tools']['semgrep']['status']} "
               f"({report['tools']['semgrep']['matches']} matches)")
+        print(f"agent tool loops: {report['summary']['agent_tool_sites']} "
+              f"({report['summary']['agent_tool_unbounded']} unbounded, "
+              f"{report['summary']['agent_tool_paid_without_limit']} paid tools without a limit)")
         for call in calls:
             print(f"  {call.get('file_display')}:{call.get('line')}\t{call.get('symbol')}\t"
                   f"{','.join(call.get('found_by') or [])}\t{call.get('enclosing')}")

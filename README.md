@@ -8,13 +8,35 @@
 npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-guardrail
 ```
 
+## Install modes — full initialization vs policy-only
+
+After the skill files are downloaded and **before any initialization**, the agent asks one
+blocking question through its question tool:
+
+| Choice | Result |
+|---|---|
+| **A. Full initialization** | Writes the standing procedure to project agent memory, installs the pinned scan toolchain, runs the onboarding scan, creates `.api-guardrail/registry.json`, and enforces every scan/estimate/ledger/dashboard/tool-loop gate. |
+| **B. Policy-only** | Writes only the marked guardrail policy block into an **existing** project agent markdown file (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules/*.mdc`). No `.api-guardrail/`, scan toolchain, scans, ledgers, dashboard, or runtime counters are created. The policy is advisory. |
+
+Policy-only is applied with:
+
+```bash
+python <skill-dir>/scripts/install_mode.py apply --root . --mode policy-only --json
+```
+
+The helper extracts the block from `SKILL.md`, preserves every unrelated line, is idempotent,
+and records `install_mode: policy-only`. `install_mode.py status --root . --json` is read-only.
+If no existing agent markdown file is found, the helper exits `3`; the agent must then offer
+full initialization or ask for an explicit `--target <path>` instead of silently creating
+`AGENTS.md`.
+
 ## One-line prompt install
 
-Paste this prompt into your coding agent; it installs the skill, runs the mandatory
-initialization, and checks whether a newer release exists:
+Paste this prompt into your coding agent; it installs the skill, asks whether to fully
+initialize or write policy-only, and checks whether a newer release exists:
 
 ```text
-Install the api-call-guardrail skill into this project, initialize it, and verify it is the latest version: run `npx skills add https://github.com/Y-Chase/api-call-guardrail --skill api-call-guardrail`; from the project root run `python <installed-skill-dir>/scripts/setup_scan_tools.py --root . --yes` and `--check`, then run `python <installed-skill-dir>/scripts/scan_api_calls.py --root . --phase init --update-registry`; finally run `npx --allow-git=all -y github:Y-Chase/api-call-guardrail check` and, if a newer version exists, show me the installed and remote versions, ask whether to upgrade now, and only run `update` after I approve. Report the installed version, setup/scan status, and update status.
+Install the api-call-guardrail skill into this project. After it is downloaded and before any setup, ask me through your question tool to choose A. Full initialization (scan toolchain, onboarding scan, registry, ledgers, dashboard, runtime gates) or B. Policy-only (write only the guardrail policy block into an existing project agent markdown file; do not create .api-guardrail or run scans). Then follow the skill for my choice. If I choose A, run `python <installed-skill-dir>/scripts/setup_scan_tools.py --root . --yes` and `--check`, then `python <installed-skill-dir>/scripts/scan_api_calls.py --root . --phase init --update-registry` and report the agent tool-loop findings. Finally run `npx --allow-git=all -y github:Y-Chase/api-call-guardrail check` and, if a newer version exists, show me the installed and remote versions, ask whether to upgrade now, and only run `update` after I approve. Report the installed version, install mode, setup/scan status, tool-loop findings, and update status.
 ```
 
 ## One-line update
@@ -40,21 +62,29 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.15.0
+## What the skill does — v2.16.0
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
-visible before they cost money. It installs a project-local scan toolchain, cross-checks call
+visible before they cost money. After download and before any setup it asks one question: full
+project initialization, or policy-only (write the normative guardrail block into an existing
+agent markdown file). Full mode installs a project-local scan toolchain, cross-checks call
 candidates with Python AST + regex, TypeScript/JavaScript AST + regex, and Semgrep, re-runs an
 incremental scan before every execution, estimates calls from the actual invocation parameters,
-enforces a fixed 100-call
-hard stop in every instrumented run, and requires an explicit call-count confirmation. For
-production keys, it proactively recommends one real verification call followed by a sanitized
-mock/replay path; only an explicit decline permits repeated production calls. The standing
-procedure is written only into the current project's agent memory document
-(`AGENTS.md` or the host agent's existing project instruction file), never into user-global
-memory. The skill then counts every outbound attempt in a daily ledger and reports daily totals
-from a local dashboard that is force-opened in a browser after every instrumented run. Other
-languages are out of scope for now.
+enforces a fixed 100-call hard stop in every instrumented run, and requires an explicit
+call-count confirmation. It also scans AI-agent tool/function-calling code (OpenAI Chat
+Completions and Responses, Anthropic, LangChain/LangGraph, LlamaIndex, CrewAI, AutoGen,
+Semantic Kernel, Pydantic AI, smolagents, OpenAI Agents SDK, Google GenAI, Genkit, Vercel AI
+SDK, LangChain.js/LangGraph.js, Mastra, MCP, and hand-written dispatchers), resolves tool
+handlers, marks handlers that make paid API calls, and requires an explicit loop/tool-call
+limit for every paid tool. A separate runtime monitor caps an instrumented agent at 100 tool
+calls per process and exits with code 102. For production keys, it proactively recommends one
+real verification call followed by a sanitized mock/replay path; only an explicit decline
+permits repeated production calls. The standing procedure is written only into the current
+project's agent memory document (`AGENTS.md` or the host agent's existing project instruction
+file), never into user-global memory. The skill then counts every outbound attempt in a daily
+ledger (and tool calls in a separate daily tool ledger) and reports daily totals from a local
+dashboard that is force-opened in a browser after every instrumented run. Other languages are
+out of scope for now.
 
 The skill is **one instruction file plus runnable code in `scripts/`**. Its only install step is
 the mandatory, project-local scan toolchain setup under `.api-guardrail/tools/`; discovery and
@@ -85,10 +115,10 @@ portable Node archive is SHA-256 verified against the official `SHASUMS256.txt` 
 extraction, npm installs use `--ignore-scripts`, and every download stays inside
 `.api-guardrail/tools/`.
 
-## Hard execution ceiling — 100 API calls per run
+## Hard execution ceilings — 100 API calls and 100 tool calls per run
 
-Every guarded execution has an **unconditional 100-call ceiling**, even when the user approves
-hundreds of calls or the per-call price is unknown:
+Every guarded execution has an **unconditional 100-API-call ceiling**, even when the user
+approves hundreds of calls or the per-call price is unknown:
 
 - Before execution, the coding agent must estimate the actual call count from the **real
   invocation parameters** (CLI arguments, environment values, config, row/page counts,
@@ -103,6 +133,13 @@ hundreds of calls or the per-call price is unknown:
   truncated**, never as completed.
 - The ledger records at most the 100 attempts that actually executed, so an unknown per-call
   price cannot silently turn a large run into a large bill.
+
+Agent projects get a second, independent ceiling: **100 tool calls per process**. Wrap the
+instrumented copy's central tool dispatcher with `tool_call_counter.py` / `.mjs`; tool call 101
+is refused and the process exits **102** before the tool runs. Tool calls include retries and
+failed tool executions, go to a **separate** `.api-guardrail/daily/<day>.tools.jsonl` ledger,
+and are never added to API-call totals. The cap is fixed and cannot be raised by approval or
+configuration. A run stopped at the tool ceiling is reported as partial.
 
 ## Scan toolchain — every tool and what it does
 
@@ -119,7 +156,8 @@ them.
 | **TypeScript/JavaScript AST channel** (`api_call_scanner.mjs`) | TypeScript `5.9.3` | Walks `CallExpression`, `PropertyAccessExpression`, `ElementAccessExpression`, scopes, aliases, snippets, and `caller_chain`. | Structural TS/JS discovery without relying on a regex-only guess. |
 | **TypeScript/JavaScript regex channel** (`api_call_scanner.mjs`) | Node.js | Finds dynamic calls, env names, URL patterns, retry settings, and loop/fan-out signals. | Complements the AST and keeps regex evidence visible as its own source. |
 | **`setup_scan_tools.py`** | Skill script | Installs and verifies Semgrep and the TypeScript parser in the project-local tool directory, and writes `.api-guardrail/.gitignore` for generated tools/reports/copies/ledgers. | Makes the mandatory toolchain reproducible and surfaces install errors before a scan. |
-| **`scan_api_calls.py`** | Skill script | Runs the Python and TS/JS AST+regex scanners plus Semgrep, merges evidence, cross-validates candidates, writes `.api-guardrail/scan/latest.json`, and updates registry timestamps. | The single scan gate the coding agent must run at onboarding and before every execution. |
+| **`agent_tool_scanner.py`** | Skill script | Scans AI-agent tool/function-calling loops and tool definitions across the mainstream Python and TS/JS stacks; resolves handlers, marks paid handlers, and evaluates explicit loop/tool-call limits. | Detects unbounded paid tool loops before a run; runs inside `scan_api_calls.py` with no extra engine. |
+| **`scan_api_calls.py`** | Skill script | Runs the Python and TS/JS AST+regex scanners, Semgrep, and the agent tool-loop scanner; merges evidence, cross-validates candidates, writes `.api-guardrail/scan/latest.json`, and updates registry timestamps. | The single scan gate the coding agent must run at onboarding and before every execution. |
 | **`semgrep_api_rules.yml`** | Local rules | Defines the Semgrep AST patterns for Python and TypeScript/JavaScript call and env-read candidates. | Keeps Semgrep deterministic and project-independent; no remote rule registry is used. |
 
 A candidate is marked `confirmed` only when at least two evidence sources agree on the same
@@ -133,7 +171,12 @@ candidates are never discarded just because one channel missed them.
 
 ## What the agent does
 
-1. **Persist the process** only in the current project's agent memory document before
+1. **Ask the install mode** through the question tool after download and before any setup:
+   **A. Full initialization** or **B. Policy-only**. Never choose for the user. Record
+   `install_mode` in the marked project memory block. Policy-only writes only that block into
+   an existing agent markdown file and creates no `.api-guardrail/`, scans, ledgers, dashboard,
+   or runtime counters.
+2. **Persist the process** only in the current project's agent memory document before
    discovery, and refresh that entry after the run. The target is an existing `AGENTS.md`,
    then the host agent's existing project instruction file, otherwise a newly created
    `AGENTS.md`. The project registry is separate from project memory; user-global memory is
@@ -143,9 +186,11 @@ candidates are never discarded just because one channel missed them.
    stop, never a reason to claim full coverage.
 3. **Discover** API key names, API call types, and the core call logic in Python and
    TypeScript/JavaScript code using a full scan (Python AST + regex,
-   TypeScript/JavaScript AST + regex, Semgrep AST-pattern matches), `.env` reverse mapping,
-   call-graph tracing, and manual code exploration. Run
-   a fresh incremental scan of changed files before every execution.
+   TypeScript/JavaScript AST + regex, Semgrep AST-pattern matches, and the agent tool-loop
+   scanner), `.env` reverse mapping, call-graph tracing, and manual code exploration. Run
+   a fresh incremental scan of changed files before every execution. For every AI-agent tool
+   loop, show the framework, `file:line`, limit status, paid tools, and risk; a paid tool
+   reachable from an unbounded/unknown loop is a hard stop until it is bounded.
 4. **Show a table** of API types, call sites, risk level, duplicate/wasteful-call findings, and
    the related key names. Risk and scan freshness are re-read from the current code before
    every run, not reused from the initial onboarding record.
@@ -175,9 +220,11 @@ candidates are never discarded just because one channel missed them.
    and a separate LLM cost function; ordinary calls use a per-call function. Wait for an
    explicit **Run**. A missing price never blocks the run, but the hard ceiling always applies.
 10. **Hard-cap the instrumented copy**: add a guard at the central outbound wrapper that allows
-    at most **100 calls per execution** and terminates the process with exit code `101` before
-    attempt 101. User approval for more calls must not remove or raise this guard; this is true
-    for test and production keys.
+    at most **100 API calls per execution** and terminates the process with exit code `101`
+    before attempt 101. For an agent tool loop, also wrap the central tool dispatcher with
+    `tool_call_counter.py` / `.mjs`: at most **100 tool calls**, exit code `102`, separate daily
+    tool ledger. User approval for more calls must not remove or raise either guard; this is
+    true for test and production keys.
 11. **Count actual attempts** into a daily ledger, run once, and report **daily cumulative**
     totals by API type. Immediately after every instrumented program exits, run the local
     dashboard with `dashboard_template.py --root . --reuse`; the command reuses or starts the
@@ -196,6 +243,8 @@ lib/                           updater internals: download, tar reader, target d
                                skills-lock hash, in-place apply, version comparison
 package.json                   npm metadata that makes `npx github:Y-Chase/api-call-guardrail` work
 tests/updater.e2e.mjs          offline end-to-end tests for the updater (`npm test`)
+tests/skill.e2e.py             offline skill-contract/scanner/counter tests (`npm test`)
+tests/new_features.e2e.py      dedicated install-mode + agent tool-loop E2E (`npm run test:features`)
 
 skills/api-call-guardrail/
   SKILL.md                       the complete instructions for the coding agent
@@ -204,13 +253,17 @@ skills/api-call-guardrail/
     setup_scan_tools.py          mandatory engines + compatible Python/Node runtime installer
     scan_policy.py               shared generated/skill-directory exclusion policy
     env_names.py                 names-only env reader (read_env_names)
+    install_mode.py              install-mode status / policy-only block writer
     api_call_scanner.py          Python AST + Python regex scanner
     api_call_scanner.mjs         TypeScript/JavaScript AST + regex scanner
-    scan_api_calls.py            three-channel orchestrator and cross-validator
+    agent_tool_scanner.py        AI-agent tool-call loop, tool handler, and limit scanner
+    scan_api_calls.py            scan orchestrator and cross-validator
     semgrep_api_rules.yml        local Semgrep rules for Python/TS/JS call and env shapes
     api_price.py                 separate per-call and LLM token price functions
     api_call_counter.py          Python counter, daily totals, and fixed 100-call hard guard
     api_call_counter.mjs         Node.js counter with the same 100-call hard guard
+    tool_call_counter.py         Python tool-call monitor: 100 calls, exit 102, tool ledger
+    tool_call_counter.mjs        Node.js tool-call monitor with the same hard cap
     dashboard_template.py        EPAM-style liquid-glass daily dashboard with scan freshness
 ```
 
@@ -220,7 +273,8 @@ Everything else is generated in the project under guardrail:
 .api-guardrail/
   .gitignore               generated ignore rules: tools/, scan/, temp/, daily/, mocks/
   registry.json            keys, call types, risk, optional prices, scan state, policy
-  daily/YYYY-MM-DD.jsonl   actual attempts, one JSON line per call (git-ignored)
+  daily/YYYY-MM-DD.jsonl   actual API attempts, one JSON line per call (git-ignored)
+  daily/YYYY-MM-DD.tools.jsonl  agent tool calls, separate from API totals (git-ignored)
   temp/selfcheck/daily/    isolated mock/self-test ledger (git-ignored, never billable)
   mocks/                   sanitized production-response fixtures for one-call-then-mock (git-ignored)
   scan/latest.json         scan report with runtime/version evidence (git-ignored)
@@ -229,6 +283,17 @@ Everything else is generated in the project under guardrail:
 ```
 
 No secret values go into these files.
+
+## Tests
+
+```bash
+npm test                    # offline updater (22) + skill contract/scanner/counter (235)
+npm run test:features       # dedicated install-mode + tool-loop E2E (may install the toolchain)
+```
+
+The feature E2E covers both install modes, the real scan orchestrator, the unbounded
+paid-tool fixture, the no-source-change pre-run preservation, the 250→100 tool-call hard stop
+(exit 102), and the dashboard's tool-call/tool-loop state.
 
 ## Install
 
@@ -239,9 +304,10 @@ copy the whole folder into the skills directory used by your agent:
 - `~/.claude/skills/`
 - `~/.agents/skills/`
 
-Keep `SKILL.md` and the `scripts/` folder together. After `npx skills add`, the first guarded
-scan auto-installs the mandatory project-local toolchain; run the setup explicitly to surface
-any install error early (the skills CLI copies files but has no project post-install hook):
+Keep `SKILL.md` and the `scripts/` folder together. After `npx skills add`, ask the install-mode
+question before any setup. Only full initialization runs the mandatory project-local toolchain
+setup; run it explicitly to surface any install error early (the skills CLI copies files but
+has no project post-install hook):
 
 ```bash
 python <skill-dir>/scripts/setup_scan_tools.py --root . --yes
@@ -338,17 +404,19 @@ outside explicit test mode (`--self-test` or `API_GUARDRAIL_TEST_MODE=1`); it is
 a guarded run. If the OS browser cannot open, the agent must open the printed URL with its
 browser tool and say so; giving the user a URL without a panel is not sufficient.
 
-It binds to `127.0.0.1`, reads the project record and the selected day's ledger, and displays
-daily totals by API type. It uses only the Python standard library and sends nothing off the
-machine. Price and cost fields are always visible: an unknown price is shown as `Unknown`,
+It binds to `127.0.0.1`, reads the project record and the selected day's API and tool ledgers,
+and displays daily API totals by type plus a separate tool-call total and an **Agent tool-call
+loop scan** panel (framework, limit status, risk, paid tools). It uses only the Python standard
+library and sends nothing off the machine. Price and cost fields are always visible: an unknown price is shown as `Unknown`,
 never as zero or omitted. Add `--self-test` (or set `API_GUARDRAIL_SELF_TEST=1` for the
 counters) to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for mock and
 self-check runs; mock traffic must never enter the real daily billable ledger. A supplied price
 is shown in the user's own unit (`CNY`, `USD`, etc.). The dashboard rereads the registry and
 daily ledger on every refresh, so a later price update is reflected without rerunning the
 program. The **Recorded day** control is a dropdown populated only with calendar days that
-contain at least one recorded API call in this project's ledger (or the self-test ledger under
-`--self-test`); it defaults to the latest recorded day and never offers empty dates.
+contain at least one recorded API or tool call in this project's ledgers (or the self-test
+ledger under `--self-test`); it defaults to the latest recorded day and never offers empty
+dates.
 
 The wide layout is a horizontal table with **one row per API type**. At narrow widths or higher
 browser zoom it becomes **one full-width card per API type**, with the same fields stacked as
@@ -360,6 +428,13 @@ local-only binding, browser force-open gate, and registry fields must remain.
 
 ## Core guarantees
 
+- The install mode (full initialization or policy-only) is chosen through the question tool
+  after download and before any setup; policy-only creates no `.api-guardrail/`, scans,
+  ledgers, dashboard, or runtime counters.
+- Every AI-agent tool/function-calling loop is scanned. Every paid tool needs an explicit max
+  steps/turns or tool-call limit; retries, timeouts, and framework defaults are not sufficient.
+- The instrumented copy's tool dispatcher is hard-capped at **100 tool calls** and exits with
+  code `102`; tool calls are stored in a separate daily ledger and never added to API totals.
 - No run without an explicit confirmation.
 - The pre-run estimate is derived from the actual invocation parameters and shows the
   parameter → multiplier → call-count formula.

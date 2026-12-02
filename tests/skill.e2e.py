@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -39,6 +40,11 @@ README = ROOT / "README.md"
 PACKAGE = ROOT / "package.json"
 MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 DASHBOARD = SKILL_DIR / "scripts" / "dashboard_template.py"
+INSTALL_MODE = SKILL_DIR / "scripts" / "install_mode.py"
+AGENT_TOOL_SCANNER = SKILL_DIR / "scripts" / "agent_tool_scanner.py"
+TOOL_COUNTER_PY = SKILL_DIR / "scripts" / "tool_call_counter.py"
+TOOL_COUNTER_MJS = SKILL_DIR / "scripts" / "tool_call_counter.mjs"
+NODE = shutil.which("node")
 
 checks = 0
 
@@ -233,7 +239,18 @@ def check_skill_contract() -> None:
         ("large-scale worthless duplicate calls", "no-waste confirmation wording"),
         ("paid_api_edit_confirmations", "paid-API edit decisions are recorded"),
         ("run only that copy", "risky runs use the temporary copy"),
-        ("The close-out must also re-assert the two strengthened standing rules", "end-of-skill reinforcement"),
+        ("INSTALL MODE GATE — ASK BEFORE INITIALIZATION", "top install-mode gate"),
+        ("install_mode: policy-only", "policy-only mode is recorded"),
+        ("install_mode.py apply --root . --mode policy-only --json", "policy-only helper is named"),
+        ("AGENT TOOL-CALLING LOOP GATE — LIMIT EVERY PAID TOOL", "top tool-loop gate"),
+        ("paid_call_without_limit_count", "tool-loop summary field is named"),
+        ("MAX_TOOL_CALLS_PER_EXECUTION", "tool-call cap constant is named"),
+        ("TOOL_BUDGET_EXIT_CODE", "tool-call exit code is named"),
+        ("tool_call_counter.py", "tool-call monitor template is named"),
+        ("stopWhen: stepCountIs", "Vercel AI SDK limit shape is named"),
+        ("Agent tool-calling loop scan and monitor", "tool-loop section"),
+        ("request_limit", "Pydantic AI request limit is named"),
+        ("The close-out must also re-assert the four strengthened standing rules", "end-of-skill reinforcement"),
     ]
     for needle, label in required:
         require(needle in text, f"SKILL.md: {label}")
@@ -259,6 +276,9 @@ def check_skill_contract() -> None:
         "Paid API code change gate" in memory_block,
         "project memory block: paid-API edit gate rule",
     )
+    require("install_mode: full" in memory_block, "project memory block: install mode is recorded")
+    require("Agent tool-loop limit" in memory_block, "project memory block: tool-loop limit rule")
+    require("tool_call_counter.py" in memory_block, "project memory block: tool-call monitor rule")
 
 
 # ---------------------------------------------------------------------------
@@ -360,8 +380,29 @@ def check_registry_example() -> None:
         "atomic_fixture_write_with_fallback",
         "record_verification_call_even_if_fixture_save_fails",
         "never_repeat_verification_call_after_fixture_save_failure",
+        "ask_install_mode_before_initialization",
+        "record_install_mode_in_project_memory",
+        "agent_tool_call_scan_required",
+        "require_bounded_tool_loops_for_paid_tools",
+        "tool_budget_cannot_be_raised",
     ):
         require(policy.get(key) is True, f"registry policy sets {key}")
+    require(
+        policy.get("max_tool_calls_per_execution") == 100,
+        "registry policy sets the 100-tool-call cap",
+    )
+    require(
+        policy.get("tool_budget_exit_code") == 102,
+        "registry policy sets the tool-call exit code",
+    )
+    require(
+        isinstance(registry.get("agent_tool_calls"), list) and registry["agent_tool_calls"],
+        "registry example records agent tool-loop findings",
+    )
+    require(
+        registry["scan"].get("agent_tool_paid_without_limit") == 0,
+        "registry example records zero paid tools without a limit",
+    )
     require(
         registry["keys"][0]["production_decision"].get("mock_fixture_status") == "not_saved",
         "registry example records mock_fixture_status",
@@ -693,6 +734,353 @@ def check_node_toolchain_migration() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# 8. Install mode: policy-only block writer
+# ---------------------------------------------------------------------------
+BEGIN = "<!-- api-call-guardrail:begin -->"
+END = "<!-- api-call-guardrail:end -->"
+
+
+def run_json(command: list[str], cwd: Path | None = None) -> tuple[int, dict]:
+    result = subprocess.run(
+        command, text=True, capture_output=True, check=False,
+        cwd=str(cwd) if cwd else None,
+    )
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        payload = {}
+    return result.returncode, payload
+
+
+def check_install_mode() -> None:
+    with tempfile.TemporaryDirectory(prefix="acg-install-mode-") as temporary:
+        project = Path(temporary)
+        (project / "AGENTS.md").write_text(
+            "# Project rules\n\nKeep this unrelated line.\n", encoding="utf-8"
+        )
+        code, payload = run_json([
+            sys.executable, str(INSTALL_MODE), "apply", "--root", str(project),
+            "--mode", "policy-only", "--json",
+        ])
+        require(code == 0, "install mode apply exits 0", str(payload))
+        require(payload.get("mode") == "policy-only", "install mode apply records policy-only")
+        require(payload.get("target") == "AGENTS.md", "install mode picks existing AGENTS.md")
+        require(
+            not (project / ".api-guardrail").exists(),
+            "policy-only creates no .api-guardrail directory",
+        )
+        text = (project / "AGENTS.md").read_text(encoding="utf-8")
+        require("install_mode: policy-only" in text, "policy-only block records the mode")
+        require("Keep this unrelated line." in text, "policy-only preserves unrelated content")
+        require(text.count(BEGIN) == 1 and text.count(END) == 1, "policy-only writes one marked block")
+        require(
+            "Policy-only mode (advisory)" in text,
+            "policy-only block explains that enforcement is not installed",
+        )
+        require(
+            "tool_call_counter.py" in text,
+            "policy-only block still states the tool-call limit rule",
+        )
+
+        code, payload = run_json([
+            sys.executable, str(INSTALL_MODE), "apply", "--root", str(project),
+            "--mode", "policy-only", "--json",
+        ])
+        require(code == 0, "second policy-only apply exits 0")
+        second = (project / "AGENTS.md").read_text(encoding="utf-8")
+        require(second.count(BEGIN) == 1, "second policy-only apply is idempotent")
+        require(
+            len(re.findall(r"(?m)^install_mode: policy-only$", second)) == 1,
+            "second policy-only apply keeps one mode line",
+        )
+
+        code, payload = run_json([
+            sys.executable, str(INSTALL_MODE), "status", "--root", str(project), "--json",
+        ])
+        require(code == 0, "install mode status exits 0")
+        require(payload.get("mode") == "policy-only", "install mode status reports policy-only")
+        require(payload.get("target") == "AGENTS.md", "install mode status reports the target")
+
+    # No existing agent markdown: never create one silently.
+    with tempfile.TemporaryDirectory(prefix="acg-install-mode-none-") as temporary:
+        project = Path(temporary)
+        code, payload = run_json([
+            sys.executable, str(INSTALL_MODE), "apply", "--root", str(project),
+            "--mode", "policy-only", "--json",
+        ])
+        require(code == 3, "policy-only exits 3 when no agent markdown exists")
+        require(payload.get("status") == "no-target", "policy-only reports no-target")
+        require(not (project / "AGENTS.md").exists(), "policy-only does not create AGENTS.md")
+        require(not (project / ".api-guardrail").exists(), "no-target creates no .api-guardrail")
+
+    # An explicit target may be created.
+    with tempfile.TemporaryDirectory(prefix="acg-install-mode-target-") as temporary:
+        project = Path(temporary)
+        code, payload = run_json([
+            sys.executable, str(INSTALL_MODE), "apply", "--root", str(project),
+            "--mode", "policy-only", "--target", "docs/agent-rules.md", "--json",
+        ])
+        require(code == 0, "explicit policy-only target exits 0")
+        require(payload.get("created") is True, "explicit target is marked as created")
+        target = project / "docs" / "agent-rules.md"
+        require(target.is_file(), "explicit policy-only target file exists")
+        require(
+            "install_mode: policy-only" in target.read_text(encoding="utf-8"),
+            "explicit target records policy-only",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 9. Agent tool-calling scanner
+# ---------------------------------------------------------------------------
+def check_agent_tool_scanner() -> None:
+    with tempfile.TemporaryDirectory(prefix="acg-agent-tools-") as temporary:
+        project = Path(temporary)
+        source = project / "src"
+        source.mkdir()
+        (source / "agent.py").write_text(
+            "import requests\n"
+            "from openai import OpenAI\n\n"
+            "client = OpenAI()\n\n"
+            "def fetch_orders(order_id):\n"
+            "    return requests.get(f'https://api.vendor.test/orders/{order_id}')\n\n"
+            "TOOLS = [{'type': 'function', 'name': 'fetch_orders', 'function': fetch_orders}]\n\n"
+            "def run_agent(prompt):\n"
+            "    messages = [{'role': 'user', 'content': prompt}]\n"
+            "    while True:\n"
+            "        response = client.chat.completions.create(model='gpt-4o', messages=messages, tools=TOOLS)\n"
+            "        message = response.choices[0].message\n"
+            "        if not message.tool_calls:\n"
+            "            return message.content\n"
+            "        for call in message.tool_calls:\n"
+            "            fetch_orders(call.function.arguments)\n",
+            encoding="utf-8",
+        )
+        (source / "bounded_agent.py").write_text(
+            "from langchain.agents import AgentExecutor, create_react_agent\n"
+            "import requests\n\n"
+            "def lookup(q):\n"
+            "    return requests.get('https://api.vendor.test/search', params={'q': q})\n\n"
+            "agent = create_react_agent(None, [], None)\n"
+            "executor = AgentExecutor(agent=agent, tools=[lookup], max_iterations=5)\n"
+            "result = executor.invoke({'input': 'x'})\n",
+            encoding="utf-8",
+        )
+        (source / "anthropic_agent.py").write_text(
+            "MAX_STEPS = 8\n\n"
+            "def run_anthropic(client, tools, messages):\n"
+            "    for _ in range(MAX_STEPS):\n"
+            "        response = client.messages.create(model='claude', tools=tools, messages=messages)\n"
+            "        if response.stop_reason != 'tool_use':\n"
+            "            return response\n"
+            "    return None\n",
+            encoding="utf-8",
+        )
+        (source / "web_agent.ts").write_text(
+            "import { generateText, tool, stepCountIs } from 'ai';\n"
+            "import { openai } from '@ai-sdk/openai';\n"
+            "export const fetchOrder = tool({\n"
+            "  description: 'fetch an order',\n"
+            "  execute: async ({ id }) => fetch(`https://api.vendor.test/orders/${id}`),\n"
+            "});\n"
+            "export async function runAgent() {\n"
+            "  const result = await generateText({\n"
+            "    model: openai('gpt-4o'),\n"
+            "    tools: { fetchOrder },\n"
+            "    stopWhen: stepCountIs(5),\n"
+            "    prompt: 'hi',\n"
+            "  });\n"
+            "  return result;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (source / "manual_agent.ts").write_text(
+            "import OpenAI from 'openai';\n"
+            "const openai = new OpenAI();\n"
+            "const tools = [{ type: 'function', function: { name: 'fetchOrder' } }];\n"
+            "export async function manualLoop(prompt: string) {\n"
+            "  const messages: any[] = [{ role: 'user', content: prompt }];\n"
+            "  while (true) {\n"
+            "    const response = await openai.chat.completions.create({ model: 'gpt-4o', messages, tools });\n"
+            "    const message = response.choices[0].message;\n"
+            "    if (!message.tool_calls) return message.content;\n"
+            "    for (const call of message.tool_calls) { await fetch('https://api.vendor.test/orders/' + call.id); }\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, str(AGENT_TOOL_SCANNER), "--root", str(project), "--json"],
+            text=True, capture_output=True, check=False,
+        )
+        require(result.returncode == 0, "agent tool scanner exits 0", result.stderr[-800:])
+        report = json.loads(result.stdout)
+        summary = report["summary"]
+        require(report["status"] == "ok", "agent tool scanner reports ok")
+        require(summary["site_count"] >= 4, "agent tool scanner finds every loop")
+        require(summary["unbounded_count"] >= 2, "agent tool scanner finds unbounded loops")
+        require(
+            summary["paid_call_without_limit_count"] >= 2,
+            "agent tool scanner finds paid calls without a limit",
+        )
+        require(summary["tool_definition_count"] >= 3, "agent tool scanner resolves tool definitions")
+        require(summary["paid_tool_count"] >= 3, "agent tool scanner marks paid tool handlers")
+        require(
+            "openai-chat-completions" in summary["frameworks"],
+            "agent tool scanner recognizes OpenAI Chat Completions",
+        )
+        require(
+            "vercel-ai-sdk" in summary["frameworks"],
+            "agent tool scanner recognizes the Vercel AI SDK",
+        )
+        unchecked = [
+            site for site in report["sites"]
+            if site.get("file_display", "").endswith("agent.py")
+        ]
+        require(bool(unchecked), "agent tool scanner reports the OpenAI loop")
+        require(
+            unchecked[0]["limit"]["status"] == "unbounded",
+            "OpenAI while-true loop is unbounded",
+            str(unchecked[0].get("limit")),
+        )
+        require(unchecked[0]["risk"] == "CRITICAL", "unbounded paid loop is CRITICAL")
+        bounded = [
+            site for site in report["sites"]
+            if site.get("file_display", "").endswith("bounded_agent.py")
+        ]
+        require(bool(bounded), "agent tool scanner reports the AgentExecutor loop")
+        require(
+            bounded[0]["limit"]["status"] == "bounded",
+            "AgentExecutor max_iterations is a bounded limit",
+        )
+        require(
+            any(
+                site.get("file_display", "").endswith("anthropic_agent.py")
+                and site["limit"]["status"] == "bounded-by-loop"
+                for site in report["sites"]
+            ),
+            "range(MAX_STEPS) is a bounded-by-loop limit",
+        )
+        isolation = report.get("secret_isolation") or {}
+        require(isolation.get("env_values_emitted") is False, "tool scanner emits no env values")
+        require(isolation.get("scan_network_access") is False, "tool scanner makes no network calls")
+
+
+# ---------------------------------------------------------------------------
+# 10. Tool-call runtime monitor: 100 tool calls, exit 102, separate ledger
+# ---------------------------------------------------------------------------
+def check_tool_call_counter() -> None:
+    with tempfile.TemporaryDirectory(prefix="acg-tool-counter-") as temporary:
+        project = Path(temporary)
+        script = project / "run_tools.py"
+        script.write_text(
+            "import sys\n"
+            f"sys.path.insert(0, {str(SKILL_DIR / 'scripts')!r})\n"
+            "from tool_call_counter import record_tool_call\n"
+            "for _ in range(250):\n"
+            "    record_tool_call('fetch_orders')\n",
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["API_GUARDRAIL_ROOT"] = str(project)
+        env.pop("API_GUARDRAIL_SELF_TEST", None)
+        result = subprocess.run(
+            [sys.executable, str(script)], text=True, capture_output=True,
+            env=env, check=False,
+        )
+        require(result.returncode == 102, "Python tool counter exits 102", result.stderr[-800:])
+        require(
+            "API-GUARDRAIL TOOL HARD STOP" in result.stderr,
+            "Python tool counter writes the hard-stop message",
+        )
+        daily = project / ".api-guardrail" / "daily"
+        tool_files = list(daily.glob("*.tools.jsonl"))
+        require(len(tool_files) == 1, "Python tool counter writes one tool ledger")
+        rows = [
+            json.loads(line)
+            for line in tool_files[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        require(len(rows) == 100, "Python tool counter records exactly 100 calls")
+        require(all(row.get("kind") == "tool" for row in rows), "tool ledger rows are tool rows")
+        require(
+            all(row.get("tool") == "fetch_orders" for row in rows),
+            "tool ledger records the tool name",
+        )
+        api_ledger = tool_files[0].with_name(tool_files[0].name.replace(".tools.jsonl", ".jsonl"))
+        require(not api_ledger.exists(), "tool calls do not create an API ledger")
+
+        if NODE:
+            node_script = project / "run_tools.mjs"
+            node_script.write_text(
+                f"import {{ recordToolCall }} from {json.dumps(TOOL_COUNTER_MJS.as_uri())};\n"
+                "for (let i = 0; i < 250; i += 1) recordToolCall('fetch_orders');\n",
+                encoding="utf-8",
+            )
+            with tempfile.TemporaryDirectory(prefix="acg-tool-counter-node-") as node_tmp:
+                node_project = Path(node_tmp)
+                node_env = os.environ.copy()
+                node_env["API_GUARDRAIL_ROOT"] = str(node_project)
+                node_env.pop("API_GUARDRAIL_SELF_TEST", None)
+                node_result = subprocess.run(
+                    [NODE, str(node_script)], text=True, capture_output=True,
+                    env=node_env, check=False,
+                )
+                require(
+                    node_result.returncode == 102,
+                    "Node tool counter exits 102",
+                    node_result.stderr[-800:],
+                )
+                require(
+                    "API-GUARDRAIL TOOL HARD STOP" in node_result.stderr,
+                    "Node tool counter writes the hard-stop message",
+                )
+                node_tools = list((node_project / ".api-guardrail" / "daily").glob("*.tools.jsonl"))
+                require(len(node_tools) == 1, "Node tool counter writes one tool ledger")
+                node_rows = [
+                    json.loads(line)
+                    for line in node_tools[0].read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                require(len(node_rows) == 100, "Node tool counter records exactly 100 calls")
+
+        total = subprocess.run(
+            [sys.executable, str(TOOL_COUNTER_PY), "total", "--root", str(project), "--json"],
+            text=True, capture_output=True, check=False,
+            env=env,
+        )
+        require(total.returncode == 0, "tool counter total exits 0")
+        payload = json.loads(total.stdout)
+        require(payload.get("total") == 100, "tool counter total reads 100 calls")
+        require(payload.get("tools", {}).get("fetch_orders") == 100, "tool counter groups by tool")
+
+
+# ---------------------------------------------------------------------------
+# 11. Orchestrator/dashboard wiring for the new channel
+# ---------------------------------------------------------------------------
+def check_new_channel_wiring() -> None:
+    orchestrator = read(SKILL_DIR / "scripts" / "scan_api_calls.py")
+    require(
+        "agent_tool_scanner.py" in orchestrator,
+        "orchestrator invokes the agent tool scanner",
+    )
+    require(
+        '"agent_tool_calls"' in orchestrator,
+        "orchestrator writes the agent_tool_calls report block",
+    )
+    require(
+        "agent_tool_paid_without_limit" in orchestrator,
+        "registry scan state includes paid tools without a limit",
+    )
+    dashboard = read(DASHBOARD)
+    require("tool_ledger_path" in dashboard, "dashboard has a separate tool ledger path")
+    require("read_tool_usage" in dashboard, "dashboard reads tool usage")
+    require("agent_tool_scan" in dashboard, "dashboard exposes the tool-loop scan")
+    require("Agent tool-call loop scan" in dashboard, "dashboard renders the tool-loop panel")
+    require("exit 102" in dashboard, "dashboard states the tool-call exit code")
+
+
 def main() -> int:
     print("api-call-guardrail skill e2e")
     check_env_isolation()
@@ -703,6 +1091,10 @@ def main() -> int:
     check_mock_fixture_helper()
     check_dashboard_nonblocking()
     check_node_toolchain_migration()
+    check_install_mode()
+    check_agent_tool_scanner()
+    check_tool_call_counter()
+    check_new_channel_wiring()
     print(f"\nSKILL_E2E_PASS ({checks} checks)")
     return 0
 
