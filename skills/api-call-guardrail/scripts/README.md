@@ -43,9 +43,7 @@ The installer writes only under `.api-guardrail/tools/` (git-ignored), maintains
 and pins:
 
 - Semgrep `1.187.0` in a project-local virtual environment;
-- dependency-cruiser `18.9.0`;
-- TypeScript `5.9.3` as the required AST parser (dependency-cruiser itself has
-  no TypeScript parser).
+- TypeScript `5.9.3` as the required AST parser for the TS/JS channel.
 
 `--yes` is required because setup uses network access. The installer records a `provenance`
 block in `tools/status.json` (PyPI, npm, nodejs.org), disables npm lifecycle scripts with
@@ -59,10 +57,10 @@ Env files are value-isolated: `api_call_scanner.py` reads them line by line in i
 subprocess and emits variable names, paths, and line numbers only. The scan report includes a
 `secret_isolation` block (`env_values_emitted: false`, `env_names_only: true`) and never contains
 `.env` contents. The coding agent must use that names-only inventory instead of opening `.env`. Semgrep 1.187.0 requires Python 3.10–3.13: pass `--python <path>` (or
-set `API_GUARDRAIL_PYTHON`) when the default interpreter is newer. dependency-cruiser 18.9.0
+set `API_GUARDRAIL_PYTHON`) when the default interpreter is newer. The TS/JS AST scanner
 requires Node 22, 24, or >=26: pass `--node <path>` / `API_GUARDRAIL_NODE`, or let setup
 download portable Node 22 under `.api-guardrail/tools/runtimes/`. The orchestrator invokes the
-Python AST, Node AST, and dependency-cruiser channels as explicit runtime subprocess calls
+Python AST and Node AST scanners as explicit runtime subprocess calls
 using those compatible binaries; it never falls back to regex-only scanning. PATH tools are
 rejected unless `--allow-global-tools` is explicitly provided.
 
@@ -81,20 +79,18 @@ last recorded scan):
 python scripts/scan_api_calls.py --root . --phase pre-run --incremental --update-registry
 ```
 
-The orchestrator runs and merges four local channels:
+The orchestrator runs and merges three local channels:
 
 1. Python `ast` + Python regex (`api_call_scanner.py`).
 2. TypeScript/JavaScript AST via the TypeScript compiler + regex
    (`api_call_scanner.mjs`).
 3. Semgrep AST-pattern matching (`semgrep_api_rules.yml`).
-4. dependency-cruiser module/import graph.
 
 It writes `.api-guardrail/scan/latest.json` with `found_by`, `verification`,
-redacted snippets, enclosing functions, `module_dependencies`, runtime paths and
+redacted snippets, enclosing functions, runtime paths and
 versions, and errors. A candidate is `confirmed` when at least two call evidence
 sources agree on the same file/line/symbol; Semgrep-only candidates are retained
-and marked. dependency-cruiser contributes module context only and is not a
-call-level `found_by` value. `--summary` prints a short report; `--node` selects
+and marked. `--summary` prints a short report; `--node` selects
 the compatible Node scanner runtime; `--allow-global-tools` is an explicit
 version-checked PATH escape hatch. A missing engine, incompatible runtime, or
 `partial` scan is a hard stop.

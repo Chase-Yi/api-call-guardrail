@@ -921,7 +921,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.13.8"
+    server_version = "api-call-guardrail/2.14.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

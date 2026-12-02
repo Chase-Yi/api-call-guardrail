@@ -4,8 +4,7 @@ description: >
   API call cost and call-count discipline for Python and TypeScript/JavaScript coding projects.
   Use this skill whenever a task will run, test, debug, or retry code that can make billable
   outbound API calls. Install and run mandatory Python AST + regex, TypeScript/JavaScript AST +
-  regex, Semgrep, and dependency-cruiser scans; cross-validate call evidence and record
-  dependency-cruiser module relationships separately; find API keys, call types, core logic,
+  regex, and Semgrep scans; cross-validate call evidence; find API keys, call types, core logic,
   duplicate/wasteful calls, and risk; write the standing process only to the current project's
   agent memory document (never user-global memory); estimate calls from the actual invocation
   parameters and hard-stop
@@ -13,7 +12,7 @@ description: >
   incremental scan and explicit confirmation before every execution; force-open the local daily
   dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
-version: 2.13.8
+version: 2.14.0
 ---
 
 # API Call Guardrail
@@ -31,9 +30,9 @@ version: 2.13.8
 > python <skill-dir>/scripts/setup_scan_tools.py --root . --check
 > ```
 >
-> `--check` must report `status: ok` for Semgrep, dependency-cruiser, and the TypeScript
-> parser. If setup or check fails, **stop** and report the exact error. A missing engine or a
-> partial scan is never permission to continue with regex-only discovery. This is a required
+> `--check` must report `status: ok` for Semgrep and the TypeScript parser. If setup or check
+> fails, **stop** and report the exact error. A missing engine or a partial scan is never
+> permission to continue with regex-only discovery. This is a required
 > action, not a documentation suggestion: many readers skip installation sections, so you must
 > execute it yourself.
 >
@@ -90,15 +89,14 @@ version: 2.13.8
 > ## API call guardrail — standing procedure
 > 1. **Coding agent setup gate:** on first use in a project, YOU must explicitly run
 >    `setup_scan_tools.py --root . --yes`, then `--check`; auto-install during a later scan is
->    only a fallback. Do not continue when Semgrep, dependency-cruiser, or the TypeScript
->    parser is missing, broken, or unchecked. Record the setup result in this memory entry.
+>    only a fallback. Do not continue when Semgrep or the TypeScript parser is missing,
+>    broken, or unchecked. Record the setup result in this memory entry.
 > 2. For every Python or TypeScript/JavaScript program that can make a billable API call:
 >    discover key names, API call types, core call logic, and risk (including duplicate or
 >    wasteful calls) before running anything.
-> 3. Use all four scan channels: Python AST, Python regex, TypeScript/JavaScript AST, and
->    TypeScript/JavaScript regex; cross-validate call evidence with Semgrep AST patterns and
->    record dependency-cruiser module relationships separately. A regex hit is not proof; a
->    scanner miss is not proof that no call exists.
+> 3. Use all four language channels: Python AST, Python regex, TypeScript/JavaScript AST, and
+>    TypeScript/JavaScript regex; cross-validate call evidence with Semgrep AST patterns.
+>    A regex hit is not proof; a scanner miss is not proof that no call exists.
 > 4. Run a full scan at onboarding, then a fresh incremental scan of changed files immediately
 >    before every execution. Write `last_full_scan_at`, `last_pre_run_scan_at`, scan status,
 >    report path, and changed files into the registry. Revalidate risk against the current code
@@ -173,16 +171,16 @@ generated inside the project under `.api-guardrail/`:
 |---|---|
 | `.api-guardrail/registry.json` | The project record: keys, API call types, risk, optional prices, scan timestamps/status, and the standing monitoring policy. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | One line per actual outbound API attempt. Counts are accumulated **per day**, never per run. |
-| `.api-guardrail/scan/latest.json` | Latest four-channel candidate report, including cross-validation and inspectable snippets. |
+| `.api-guardrail/scan/latest.json` | Latest three-channel candidate report, including cross-validation and inspectable snippets. |
 | `.api-guardrail/.gitignore` | Generated ignore rules for `tools/`, `scan/`, `temp/`, `daily/`, and `mocks/`; `registry.json` stays reviewable and is not ignored. |
-| `.api-guardrail/tools/` | Project-local, git-ignored installation of Semgrep, dependency-cruiser, TypeScript, and compatible scanner runtimes. |
+| `.api-guardrail/tools/` | Project-local, git-ignored installation of Semgrep, TypeScript, and compatible scanner runtimes. |
 | `.api-guardrail/temp/selfcheck/daily/` | Isolated ledger for mock/self-check runs; never participates in billable totals. |
 | `.api-guardrail/mocks/` | Sanitized production-response fixtures for the recommended one-call-then-mock path; git-ignored and never used for billable counts. |
-| `scripts/setup_scan_tools.py` | Mandatory first-run installer for Semgrep, dependency-cruiser, TypeScript, and compatible scanner runtimes. |
+| `scripts/setup_scan_tools.py` | Mandatory first-run installer for Semgrep, TypeScript, and compatible scanner runtimes. |
 | `scripts/scan_policy.py` | Shared generated/skill-directory exclusion policy for all scan channels. |
 | `scripts/api_call_scanner.py` | Python AST + Python regex candidate scanner and `.env` name mapper. |
 | `scripts/api_call_scanner.mjs` | TypeScript/JavaScript AST + regex candidate scanner. |
-| `scripts/scan_api_calls.py` | Four-channel orchestrator: runs both scanners, Semgrep, and dependency-cruiser; cross-validates call evidence, records module relationships, and writes the scan report. |
+| `scripts/scan_api_calls.py` | Three-channel orchestrator: runs both language scanners and Semgrep; cross-validates call evidence and writes the scan report. |
 | `scripts/semgrep_api_rules.yml` | Local Semgrep AST-pattern rules for Python and TypeScript/JavaScript call/env candidates. |
 | `scripts/api_price.py` | Separate per-call and LLM token price functions, including text-based token estimation. |
 | `scripts/mock_fixture.py` | Preflights fixture destinations and saves sanitized mock responses atomically with retries and fallback directories; a save failure never authorizes another production call. |
@@ -314,7 +312,6 @@ reviewable before you run them.
 |---|---|---|---|
 | Skill files | this repository / its GitHub tarball | release tag | plain text, reviewable; the updater writes only the skill subtree |
 | Semgrep | PyPI `semgrep` | `1.187.0` | installed by `pip` into a local venv under `tools/venv/`; TLS to PyPI; no shell installer |
-| dependency-cruiser | npm registry | `18.9.0` | `npm install --ignore-scripts` into `tools/node/`; lifecycle scripts disabled |
 | TypeScript parser | npm registry | `5.9.3` | `npm install --ignore-scripts` into `tools/node/`; lifecycle scripts disabled |
 | Portable Node (only when the project Node is incompatible) | `https://nodejs.org/dist/v22.14.0/` | `22.14.0` | SHA-256 verified against the official `SHASUMS256.txt` values before extraction; extracted only under `tools/runtimes/`; only the `node` binary is used |
 | Compatible Python for Semgrep (only when no 3.10–3.13 exists) | `uv python install 3.12` | 3.12 | uv verifies its own downloads; the project runtime is not modified |
@@ -342,14 +339,13 @@ agent must be able to explain each one when reporting scan coverage.
 | Tool or script | Function | Role in the scan gate |
 |---|---|---|
 | **Semgrep 1.187.0** | AST-pattern matching for Python, TypeScript, and JavaScript using the local `semgrep_api_rules.yml`; no account or cloud project. | Independent semantic confirmation of call/env shapes; catches candidates the hand-written AST pass misses. |
-| **dependency-cruiser 18.9.0** | Builds a module/import dependency graph for JS/TS; requires Node 22, 24, or >=26 (setup can install a scanner-only Node under `tools/runtimes/`). | Shows which files import clients, SDKs, and wrappers; adds module relationships to candidates. Not a function-level call graph. |
-| **TypeScript 5.9.3** | Parses TS/JS/TSX/JSX into the AST used by `api_call_scanner.mjs`. | Required parser; dependency-cruiser has no TypeScript parser. It is not a general analysis framework. |
+| **TypeScript 5.9.3** | Parses TS/JS/TSX/JSX into the AST used by `api_call_scanner.mjs`; requires Node 22, 24, or >=26 (setup can install a scanner-only Node under `tools/runtimes/`). | Required parser for the TS/JS AST channel. It is not a general analysis framework. |
 | **Python `ast` channel** | `api_call_scanner.py`: imports, aliases, calls, env reads, scopes, snippets, caller chain. | Structural Python discovery. |
 | **Python regex channel** | `api_call_scanner.py`: env names, HTTP verbs, URL/retry/pagination/fan-out strings. | Dynamic/multi-line shapes the AST classifies poorly. |
 | **TypeScript/JavaScript AST channel** | `api_call_scanner.mjs`: `CallExpression`, property/element access, scopes, aliases, snippets, caller chain. | Structural TS/JS discovery. |
 | **TypeScript/JavaScript regex channel** | `api_call_scanner.mjs`: dynamic calls, env names, URL patterns, retry/fan-out signals. | Complements the AST and preserves regex evidence separately. |
 | **`setup_scan_tools.py`** | Installs and verifies the pinned toolchain in `.api-guardrail/tools/`, and writes `.api-guardrail/.gitignore`; `--yes` installs, `--check` is read-only JSON. | Makes setup reproducible and exposes install errors before a scan. |
-| **`scan_api_calls.py`** | Runs all four language channels + Semgrep + dependency-cruiser, merges evidence, cross-validates, writes the scan report, updates registry timestamps. | The single onboarding/pre-run scan gate. |
+| **`scan_api_calls.py`** | Runs the Python and TS/JS AST+regex scanners plus Semgrep, merges evidence, cross-validates, writes the scan report, updates registry timestamps. | The single onboarding/pre-run scan gate. |
 | **`semgrep_api_rules.yml`** | Local Semgrep rules for Python/TS/JS call and env-read shapes. | Keeps Semgrep deterministic, local, and account-free. |
 
 `confirmed` means at least two evidence sources agree on the same file/line/symbol;
@@ -378,12 +374,11 @@ python <skill-dir>/scripts/setup_scan_tools.py --root . --check
 The installer writes only under `.api-guardrail/tools/` and installs:
 
 - **Semgrep 1.187.0** in a project-local virtual environment;
-- **dependency-cruiser 18.9.0** for the module/import graph;
 - **TypeScript 5.9.3** as the AST parser for `.ts`/`.tsx`/`.js`/`.jsx` files.
 
-Dependency-cruiser does not ship a TypeScript parser, so the TypeScript compiler is a required
-parser prerequisite, not an optional analysis tool. Semgrep 1.187.0 requires **Python 3.10–3.13**;
-dependency-cruiser 18.9.0 requires **Node 22, 24, or >=26**. The scanner runtimes are independent
+The TypeScript compiler is the required parser for the TS/JS AST channel, not an optional
+analysis tool. Semgrep 1.187.0 requires **Python 3.10–3.13**; the TS/JS scanner requires
+**Node 22, 24, or >=26**. The scanner runtimes are independent
 of what the user's project runs: if the project uses an incompatible Python or Node, setup must
 obtain a compatible **scanner runtime** rather than downgrade the project or skip the AST pass.
 
@@ -393,14 +388,14 @@ The coding agent must resolve compatibility before scanning:
 
 1. Run `setup_scan_tools.py --root . --yes` first. It searches for a compatible interpreter and,
    when necessary, uses `uv python install 3.12` for Semgrep and downloads a portable Node 22
-   runtime into `.api-guardrail/tools/runtimes/` for dependency-cruiser. Pass
+   runtime into `.api-guardrail/tools/runtimes/` for the TS/JS AST scanner. Pass
    `--python <path>` or `--node <path>` (or set `API_GUARDRAIL_PYTHON` / `API_GUARDRAIL_NODE`)
    when you already know the compatible binary.
 2. Verify with `setup_scan_tools.py --check`; it must report `ok` and the exact pinned versions
    plus the selected Python/Node paths and versions. A version mismatch or incompatible runtime
    is a hard stop.
-3. Run `scan_api_calls.py`; it invokes the Python AST scanner, the Node TS/JS AST scanner, and
-   dependency-cruiser as explicit subprocess/function calls using the compatible runtimes. It
+3. Run `scan_api_calls.py`; it invokes the Python AST scanner and the Node TS/JS AST scanner as
+   explicit subprocess calls using the compatible runtimes. It
    records the selected runtime in the report. It must never fall back to regex-only discovery
    when the runtime is incompatible.
 
@@ -414,8 +409,7 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
 0. **Setup first, and the coding agent runs it.** Before discovery, before the first scan, and
    before any estimate, explicitly run `setup_scan_tools.py --root . --yes` and then `--check`.
    Do not hand this instruction to the user, do not skip it because auto-install exists, and do
-   not continue if any of Semgrep, dependency-cruiser, or the TypeScript parser is missing,
-   broken, or unchecked. This is a required action and is repeated here because installation
+   not continue if Semgrep or the TypeScript parser is missing, broken, or unchecked. This is a required action and is repeated here because installation
    sections are often skimmed.
 1. **No confirmation, no run.** Before every execution that can make a billable API call,
    show the estimated call counts and wait for an explicit **Run**. The confirmation is about
@@ -479,11 +473,10 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     cache, not proof. Re-read the core logic, recount bounds, retries and waste, and update
     `risk`, `risk_reason`, `risk_evidence`, and `risk_reviewed_at` before showing the estimate.
 16. **Scan before every run, every time.** Run a full scan at onboarding and a fresh
-    incremental scan of changed files immediately before every execution. The four channels
-    are Python AST, Python regex, TypeScript/JavaScript AST, and TypeScript/JavaScript regex;
-    Semgrep must run and its call evidence must be cross-validated; dependency-cruiser must run
-    and its module relationships recorded as `module_dependencies` (it is not a function-level
-    call confirmation). Treat the scan as a gate: if a mandatory engine is missing or failed, stop and fix setup;
+    incremental scan of changed files immediately before every execution. The evidence sources
+    are Python AST, Python regex, TypeScript/JavaScript AST, TypeScript/JavaScript regex, and
+    Semgrep; the language scanners must run and Semgrep evidence must be cross-validated.
+    Treat the scan as a gate: if a mandatory engine is missing or failed, stop and fix setup;
     do not claim the project is fully reviewed. Record the scan timestamps, status, changed
     files, and report path in the registry and show scan/risk freshness before the estimate.
 17. **A scanner miss is not proof of absence, and a regex hit is not proof of a call.** Read
@@ -596,7 +589,7 @@ Interpretation rules:
 - Never print the value; if a host or base URL comes from config, show the key name and the
   host only after confirming it is not sensitive.
 
-### 3.3 Mandatory four-channel scan and cross-validation
+### 3.3 Mandatory scan and cross-validation
 
 > **Coding agent precondition:** you must already have run
 > `setup_scan_tools.py --root . --yes` and seen `--check` succeed. If not, stop and do that
@@ -620,18 +613,15 @@ It runs all of these channels and merges their evidence:
 4. **TypeScript/JavaScript regex** (same scanner): dynamic calls, env names, URL patterns,
    retry settings, and loop/fan-out signals.
 
-Then the orchestrator runs the two approved external engines:
+Then the orchestrator runs the approved external engine:
 
 - **Semgrep** (AST-pattern matching, local rules in `scripts/semgrep_api_rules.yml`): confirms
   known call/env shapes and can surface a candidate that the hand-written AST pass missed.
-- **dependency-cruiser** (module/import graph): shows which files import clients/wrappers and
-  records module relationships in `module_dependencies`; it is not a function-level call graph
-  and is **not** added to call-level `found_by`.
 
 A candidate is cross-validated when at least two call evidence sources agree on the same
 file/line/symbol; Semgrep-only candidates are retained and marked `semgrep-only`. The report is
-written to `.api-guardrail/scan/latest.json` with `found_by`, `verification`, snippets,
-`module_dependencies` (module context only), and any errors. A missing engine or a partial scan is a hard stop, not a reason
+written to `.api-guardrail/scan/latest.json` with `found_by`, `verification`, snippets, and any
+errors. A missing engine or a partial scan is a hard stop, not a reason
 to claim full coverage.
 
 Regex is a candidate generator, not proof; every candidate still needs a file, line, and
@@ -706,8 +696,8 @@ Resolve these structures:
 
 The output should be a candidate inventory with `file:line`, symbol, enclosing function,
 caller chain, env key, and `found_by` (`python-ast`, `python-regex`, `typescript-ast`,
-`typescript-regex`, `semgrep`, `manual`, or a combination). dependency-cruiser evidence lives in
-`module_dependencies`, not `found_by`. Do not merge a candidate away just because regex missed it.
+`typescript-regex`, `semgrep`, `manual`, or a combination). Do not merge a candidate away just
+because regex missed it.
 
 ### 3.5 Follow the call graph and wrapper chain
 
@@ -1059,14 +1049,13 @@ existing record; do not erase previously approved entries.
       "python_ast_regex": "ok",
       "typescript_ast_regex": "ok",
       "semgrep": "ok",
-      "dependency_cruiser": "ok",
       "node_runtime": "22.14.0"
     }
   },
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.13.8",
-    "remote_version": "2.13.8",
+    "installed_version": "2.14.0",
+    "remote_version": "2.14.0",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1124,7 +1113,7 @@ existing record; do not erase previously approved entries.
       "Write the standing process only to the current project's agent memory document before discovery and refresh it after the run; never use user-global memory.",
       "Never store or print a secret value.",
       "Never invent a price or show an unknown price as zero.",
-      "Run a full scan at onboarding and a fresh incremental scan before every execution; cross-validate Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence; record dependency-cruiser module relationships separately.",
+      "Run a full scan at onboarding and a fresh incremental scan before every execution; cross-validate Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence.",
       "Do not run when a mandatory scan engine is missing or the scan is partial; fix the toolchain first.",
       "Check for a newer skill release at the start of every session; when one exists, open a blocking prompt with the installed and remote versions and let the user choose Upgrade now or Later; never upgrade silently.",
       "Use the host's interactive question tool for every gate when it exists; do not ask required decisions as ordinary reply prose.",
@@ -1723,10 +1712,10 @@ response body in project memory.
 
 - [ ] The standing guardrail procedure was written to the current project's agent memory document (`AGENTS.md` or the existing host project instruction file) before discovery; no user-global memory was written.
 - [ ] The coding agent explicitly ran `setup_scan_tools.py --yes` and `--check` itself; it did not merely tell the user or rely on auto-install.
-- [ ] Semgrep, dependency-cruiser, and the TypeScript parser were installed and checked; no mandatory engine is missing.
-- [ ] A full four-channel scan ran at onboarding and wrote `.api-guardrail/scan/latest.json`.
+- [ ] Semgrep and the TypeScript parser were installed and checked; no mandatory engine is missing.
+- [ ] A full scan ran at onboarding and wrote `.api-guardrail/scan/latest.json`.
 - [ ] A fresh incremental scan of changed files ran immediately before the estimate; its status is `ok`.
-- [ ] Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence was cross-validated; dependency-cruiser module relationships are recorded in `module_dependencies`; `found_by` and `verification` are correct.
+- [ ] Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence was cross-validated; `found_by` and `verification` are correct.
 - [ ] `last_scan_at`, `last_full_scan_at`, `last_pre_run_scan_at`, `scan.status`, and `changed_files` are current in the registry.
 - [ ] Every production key received the one-call-then-mock recommendation before any run-count discussion; acceptance or explicit decline is recorded in `production_decision`.
 - [ ] On acceptance, exactly one production call ran and its sanitized fixture is under `.api-guardrail/mocks/` (or the reported fallback); `verification_call_completed_at`, `mock_fixture`, and `mock_fixture_status` are recorded, and subsequent development/tests used mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
@@ -1764,7 +1753,7 @@ agent's existing project instruction file. If it is missing, write it now; if it
 refresh it now. The project registry alone is not enough, and a chat summary alone is not
 enough. This memory write is part of the run, just like the confirmation gate, the daily ledger,
 and the dashboard report. The block must also record the mandatory scan toolchain, the explicit
-coding-agent setup result, the four channels, the cross-validation rule, the full-onboarding
+coding-agent setup result, the scan evidence sources, the cross-validation rule, the full-onboarding
 scan, the incremental pre-run scan gate, the parameter-derived call estimate, and the
 unconditional 100-call execution ceiling. At close-out, include the latest full/pre-run scan
 times, the scan status, the production recommendation decision and any recorded override,

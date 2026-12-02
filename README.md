@@ -40,13 +40,13 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.13.8
+## What the skill does — v2.14.0
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
-candidates with Python AST + regex, TypeScript/JavaScript AST + regex, and Semgrep, records
-dependency-cruiser module relationships as context, re-runs an incremental scan before every
-execution, estimates calls from the actual invocation parameters, enforces a fixed 100-call
+candidates with Python AST + regex, TypeScript/JavaScript AST + regex, and Semgrep, re-runs an
+incremental scan before every execution, estimates calls from the actual invocation parameters,
+enforces a fixed 100-call
 hard stop in every instrumented run, and requires an explicit call-count confirmation. For
 production keys, it proactively recommends one real verification call followed by a sanitized
 mock/replay path; only an explicit decline permits repeated production calls. The standing
@@ -58,7 +58,7 @@ languages are out of scope for now.
 
 The skill is **one instruction file plus runnable code in `scripts/`**. Its only install step is
 the mandatory, project-local scan toolchain setup under `.api-guardrail/tools/`; discovery and
-reporting do not call vendors or external services. Semgrep, dependency-cruiser, and the
+reporting do not call vendors or external services. Semgrep and the
 TypeScript parser are pinned because a single parser miss must not silently hide a paid call.
 
 Every blocking question — key classification, the production accept/decline, the per-API price
@@ -101,21 +101,19 @@ hundreds of calls or the per-call price is unknown:
 ## Scan toolchain — every tool and what it does
 
 All engines are installed under the project's `.api-guardrail/tools/` directory and are
-git-ignored. Semgrep and dependency-cruiser are not optional extras: a scan is incomplete
-without either one, and the TypeScript parser is required because dependency-cruiser does not
-ship a TypeScript AST parser.
+git-ignored. Semgrep and the TypeScript parser are mandatory: a scan is incomplete without
+them.
 
 | Tool or script | Pinned version | Function | Why the guardrail needs it |
 |---|---|---|---|
 | **Semgrep** | `1.187.0` | AST-pattern matcher for Python, TypeScript, and JavaScript; runs the local rules in `semgrep_api_rules.yml` (no Semgrep account or cloud project). | Independent semantic confirmation of call/env shapes; can surface a call that the hand-written AST pass missed. |
-| **dependency-cruiser** | `18.9.0` | Builds a module/import/dependency graph for JS/TS projects; requires Node 22, 24, or >=26. | Identifies which files import HTTP clients, SDKs, and wrappers, and records module relationships for candidates. It is not a function-level call graph. |
-| **TypeScript compiler** | `5.9.3` | Parses `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` into an AST for `api_call_scanner.mjs`. | Required parser only; dependency-cruiser itself has no TypeScript parser. It is not installed as a general analysis framework. |
+| **TypeScript compiler** | `5.9.3` | Parses `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` into an AST for `api_call_scanner.mjs`; requires Node 22, 24, or >=26. | Required parser for the TS/JS AST channel. It is not installed as a general analysis framework. |
 | **Python `ast` channel** (`api_call_scanner.py`) | Python stdlib | Walks imports, aliases, calls, env reads, function/class scopes, snippets, and a lightweight `caller_chain`. | Structural Python discovery that regex cannot reliably provide. |
 | **Python regex channel** (`api_call_scanner.py`) | Python stdlib | Finds env names, HTTP verbs, URL/retry/pagination/fan-out signals, and dynamic strings. | Catches generated, dynamic, or multi-line shapes that the AST classifies poorly. |
 | **TypeScript/JavaScript AST channel** (`api_call_scanner.mjs`) | TypeScript `5.9.3` | Walks `CallExpression`, `PropertyAccessExpression`, `ElementAccessExpression`, scopes, aliases, snippets, and `caller_chain`. | Structural TS/JS discovery without relying on a regex-only guess. |
 | **TypeScript/JavaScript regex channel** (`api_call_scanner.mjs`) | Node.js | Finds dynamic calls, env names, URL patterns, retry settings, and loop/fan-out signals. | Complements the AST and keeps regex evidence visible as its own source. |
-| **`setup_scan_tools.py`** | Skill script | Installs and verifies Semgrep, dependency-cruiser, and the TypeScript parser in the project-local tool directory, and writes `.api-guardrail/.gitignore` for generated tools/reports/copies/ledgers. | Makes the mandatory toolchain reproducible and surfaces install errors before a scan. |
-| **`scan_api_calls.py`** | Skill script | Runs the four language channels plus Semgrep and dependency-cruiser, merges evidence, cross-validates candidates, writes `.api-guardrail/scan/latest.json`, and updates registry timestamps. | The single scan gate the coding agent must run at onboarding and before every execution. |
+| **`setup_scan_tools.py`** | Skill script | Installs and verifies Semgrep and the TypeScript parser in the project-local tool directory, and writes `.api-guardrail/.gitignore` for generated tools/reports/copies/ledgers. | Makes the mandatory toolchain reproducible and surfaces install errors before a scan. |
+| **`scan_api_calls.py`** | Skill script | Runs the Python and TS/JS AST+regex scanners plus Semgrep, merges evidence, cross-validates candidates, writes `.api-guardrail/scan/latest.json`, and updates registry timestamps. | The single scan gate the coding agent must run at onboarding and before every execution. |
 | **`semgrep_api_rules.yml`** | Local rules | Defines the Semgrep AST patterns for Python and TypeScript/JavaScript call and env-read candidates. | Keeps Semgrep deterministic and project-independent; no remote rule registry is used. |
 
 A candidate is marked `confirmed` only when at least two evidence sources agree on the same
@@ -124,7 +122,7 @@ candidates are never discarded just because one channel missed them.
 
 > **Coding agent:** run the explicit setup commands yourself before the first scan, then run
 > `--check`. Do not only tell the user about them, and do not rely on `scan_api_calls.py`'s
-> auto-install fallback. If Semgrep, dependency-cruiser, or TypeScript cannot be verified,
+> auto-install fallback. If Semgrep or TypeScript cannot be verified,
 > stop instead of claiming scan coverage.
 
 ## What the agent does
@@ -134,13 +132,13 @@ candidates are never discarded just because one channel missed them.
    then the host agent's existing project instruction file, otherwise a newly created
    `AGENTS.md`. The project registry is separate from project memory; user-global memory is
    never written.
-2. **Install and run the mandatory scan toolchain**: Semgrep, dependency-cruiser, and the
-   TypeScript parser in `.api-guardrail/tools/`. A missing engine or partial scan is a hard
+2. **Install and run the mandatory scan toolchain**: Semgrep and the TypeScript parser in
+   `.api-guardrail/tools/`. A missing engine or partial scan is a hard
    stop, never a reason to claim full coverage.
 3. **Discover** API key names, API call types, and the core call logic in Python and
-   TypeScript/JavaScript code using a full four-channel scan (Python AST + regex,
-   TypeScript/JavaScript AST + regex), Semgrep AST-pattern matches, dependency-cruiser module
-   relationships, `.env` reverse mapping, call-graph tracing, and manual code exploration. Run
+   TypeScript/JavaScript code using a full scan (Python AST + regex,
+   TypeScript/JavaScript AST + regex, Semgrep AST-pattern matches), `.env` reverse mapping,
+   call-graph tracing, and manual code exploration. Run
    a fresh incremental scan of changed files before every execution.
 4. **Show a table** of API types, call sites, risk level, duplicate/wasteful-call findings, and
    the related key names. Risk and scan freshness are re-read from the current code before
@@ -201,7 +199,7 @@ skills/api-call-guardrail/
     scan_policy.py               shared generated/skill-directory exclusion policy
     api_call_scanner.py          Python AST + Python regex scanner
     api_call_scanner.mjs         TypeScript/JavaScript AST + regex scanner
-    scan_api_calls.py            four-channel orchestrator and cross-validator
+    scan_api_calls.py            three-channel orchestrator and cross-validator
     semgrep_api_rules.yml        local Semgrep rules for Python/TS/JS call and env shapes
     api_price.py                 separate per-call and LLM token price functions
     api_call_counter.py          Python counter, daily totals, and fixed 100-call hard guard
@@ -218,8 +216,8 @@ Everything else is generated in the project under guardrail:
   daily/YYYY-MM-DD.jsonl   actual attempts, one JSON line per call (git-ignored)
   temp/selfcheck/daily/    isolated mock/self-test ledger (git-ignored, never billable)
   mocks/                   sanitized production-response fixtures for one-call-then-mock (git-ignored)
-  scan/latest.json         four-channel scan report with runtime/version evidence (git-ignored)
-  tools/                   pinned Semgrep, dependency-cruiser, TypeScript, and compatible runtimes (git-ignored)
+  scan/latest.json         scan report with runtime/version evidence (git-ignored)
+  tools/                   pinned Semgrep, TypeScript, and compatible runtimes (git-ignored)
   temp/<project>-<time>/   retained instrumented copy for user review (git-ignored)
 ```
 
@@ -251,7 +249,7 @@ python <skill-dir>/scripts/setup_scan_tools.py --root . \
   --python /path/to/python3.12 --yes
 ```
 
-or set `API_GUARDRAIL_PYTHON`. dependency-cruiser requires Node 22, 24, or >=26; setup downloads
+or set `API_GUARDRAIL_PYTHON`. The TS/JS AST scanner requires Node 22, 24, or >=26; setup downloads
 a portable Node 22 runtime under `.api-guardrail/tools/runtimes/` when the project Node is
 incompatible, or use `--node <path>` / `API_GUARDRAIL_NODE`. The `--check` output must show the
 exact pinned versions and selected runtimes; a mismatch is a failure. PATH tools are not used
@@ -376,9 +374,9 @@ local-only binding, browser force-open gate, and registry fields must remain.
   (`AGENTS.md`, or the host agent's existing project instruction file) before discovery and
   refreshed after the run, including the scan gate and scan times. User-global memory is never
   written.
-- A full four-channel scan runs at onboarding; a fresh incremental scan runs before every
+- A full scan runs at onboarding; a fresh incremental scan runs before every
   execution. Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence is
-  cross-validated; dependency-cruiser module relationships are recorded separately; missing
+  cross-validated; missing
   engines and partial scans are hard stops.
 - Production keys are called out; unknown key environment is treated as production.
 - Risk and scan freshness are revalidated on every run; source changed after either shows a

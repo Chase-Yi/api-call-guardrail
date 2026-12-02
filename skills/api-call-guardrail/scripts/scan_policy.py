@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shared exclusion policy for the scan channels.
 
-The Python scanner, the orchestrator, Semgrep, dependency-cruiser, and the
+The Python scanner, the orchestrator, Semgrep, and the
 incremental Git gate must agree on what is project source. Keeping the policy
 in one place prevents a channel from scanning generated copies, installed skill
 code, or virtual environments.

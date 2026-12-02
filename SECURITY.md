@@ -65,8 +65,7 @@ command) performs one project-local install. Review these exact actions before a
 | Step | Source | Pinned version | Destination |
 |---|---|---|---|
 | Semgrep venv | PyPI `semgrep` | `1.187.0` (requires Python 3.10–3.13; setup may use `uv python install 3.12`) | `.api-guardrail/tools/venv/` |
-| dependency-cruiser | npm | `18.9.0` (requires Node 22, 24, or >=26) | `.api-guardrail/tools/node/node_modules/` |
-| TypeScript parser | npm | `5.9.3` | `.api-guardrail/tools/node/node_modules/` |
+| TypeScript parser | npm | `5.9.3` (requires Node 22, 24, or >=26 for the scanner) | `.api-guardrail/tools/node/node_modules/` |
 | Portable Node runtime (only when project Node is incompatible) | nodejs.org official distribution | `22.14.0` | `.api-guardrail/tools/runtimes/` |
 
 The portable Node download is a scanner-only runtime; the project's own Node/Python environment
@@ -120,9 +119,9 @@ performs the same download and comparison without writing anything.
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count, plus optional `start`/`finish` events that attach response-side token usage without recounting. A guarded execution writes at most 100 attempt start rows. No payloads or secrets. |
 | `.api-guardrail/temp/selfcheck/daily/YYYY-MM-DD.jsonl` | Isolated mock/self-test ledger; ignored and never part of billable totals. |
 | `.api-guardrail/mocks/` | Sanitized production response fixtures used for the recommended one-call-then-mock path. Local and git-ignored; the user should still review a fixture before sharing it. |
-| `.api-guardrail/scan/latest.json` | Four-channel scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
+| `.api-guardrail/scan/latest.json` | Scan report: paths, lines, symbols, redacted snippets, evidence sources, and tool status. Local and git-ignored. |
 | Project agent memory | The marked standing procedure plus last-enforced date, project path, scan times, API types, production decision/override, and daily total. Target: existing `AGENTS.md`, the host agent's existing project instruction file, or a newly created `AGENTS.md`. This is project-scoped; there is no user-global fallback. |
-| `.api-guardrail/tools/` | Pinned Semgrep, dependency-cruiser, and TypeScript installation; local and git-ignored. |
+| `.api-guardrail/tools/` | Pinned Semgrep and TypeScript installation; local and git-ignored. |
 | `.api-guardrail/temp/<project>-<time>/` | A retained instrumented copy used only for counting. The original source must remain unchanged; the temp directory is git-ignored and the user can delete it. |
 | `scripts/dashboard_template.py` | The reviewed dashboard UI; the agent may adapt its presentation if needed. |
 

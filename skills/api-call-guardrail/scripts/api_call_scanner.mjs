@@ -3,8 +3,7 @@
  * TypeScript/JavaScript AST + regex candidate scanner.
  *
  * The TypeScript compiler is used only as the language parser. It is installed
- * by scripts/setup_scan_tools.py together with dependency-cruiser because
- * dependency-cruiser does not ship a TypeScript parser of its own.
+ * by scripts/setup_scan_tools.py as the dedicated parser for this scanner.
  *
  * Output intentionally contains candidate locations and redacted snippets, not
  * secret values. The scanner never makes a network request.

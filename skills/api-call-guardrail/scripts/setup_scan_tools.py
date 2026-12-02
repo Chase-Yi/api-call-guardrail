@@ -7,7 +7,6 @@ environment and makes removal as simple as deleting that directory.
 
 Installed tools:
   * Semgrep (inside a local virtual environment)
-  * dependency-cruiser
   * TypeScript compiler (parser needed for the TS/JS AST pass)
 
 It also writes ``.api-guardrail/.gitignore`` so the toolchain, scan reports,
@@ -46,7 +45,6 @@ GUARDRAIL_IGNORE_LINES = [
     "mocks/",
 ]
 SEMGREP_VERSION = "1.187.0"
-DEPENDENCY_CRUISER_VERSION = "18.9.0"
 TYPESCRIPT_VERSION = "5.9.3"
 MIN_PYTHON = (3, 10)
 MAX_PYTHON = (3, 13)
@@ -117,12 +115,6 @@ def semgrep_executable(venv_dir: Path) -> Path:
     if os.name == "nt":
         return venv_dir / "Scripts" / "semgrep.exe"
     return venv_dir / "bin" / "semgrep"
-
-
-def node_bin(tools_dir: Path, name: str) -> Path:
-    if os.name == "nt":
-        return tools_dir / "node" / "node_modules" / ".bin" / f"{name}.cmd"
-    return tools_dir / "node" / "node_modules" / ".bin" / name
 
 
 def package_version(tools_dir: Path, package: str) -> Optional[str]:
@@ -276,7 +268,7 @@ def download_node_runtime(tools_dir: Path) -> str:
         raise RuntimeError(f"downloaded Node archive did not contain a node binary under {destination.parent}")
     version = node_version(str(binary))
     if not node_compatible(version):
-        raise RuntimeError(f"downloaded Node is not compatible with dependency-cruiser: {version}")
+        raise RuntimeError(f"downloaded Node is not compatible with the TS/JS AST scanner: {version}")
     return str(binary)
 
 
@@ -341,39 +333,39 @@ def check_semgrep(tools_dir: Path, allow_global: bool = False) -> Dict[str, Any]
     return {"status": "ok", "path": str(candidate), "source": source, "version": version}
 
 
-def check_node_tools(tools_dir: Path, node_path: Optional[str] = None) -> Dict[str, Any]:
-    depcruise = node_bin(tools_dir, "depcruise")
+def check_typescript(tools_dir: Path, node_path: Optional[str] = None) -> Dict[str, Any]:
+    package_json = tools_dir / "node" / "node_modules" / "typescript" / "package.json"
     typescript_version = package_version(tools_dir, "typescript")
     node_runtime = node_path or find_compatible_node(tools_dir)
     node_version_value = node_version(node_runtime) if node_runtime else None
-    if not depcruise.is_file() or not typescript_version or not node_compatible(node_version_value):
+    node_text = (
+        f"{node_version_value[0]}.{node_version_value[1]}.{node_version_value[2]}"
+        if node_version_value
+        else None
+    )
+    if not typescript_version or not node_compatible(node_version_value):
         return {
             "status": "missing",
-            "path": str(depcruise),
-            "typescript_version": typescript_version,
+            "path": str(package_json),
+            "version": typescript_version,
             "node_path": node_runtime,
-            "node_version": f"{node_version_value[0]}.{node_version_value[1]}.{node_version_value[2]}" if node_version_value else None,
+            "node_version": node_text,
         }
-    result = run([str(depcruise), "--version"])
-    version = (result.stdout or "").strip().splitlines()[-1].strip() if result.stdout.strip() else ""
-    if result.returncode != 0:
-        return {"status": "broken", "path": str(depcruise), "detail": fail_detail(result)}
-    if version != DEPENDENCY_CRUISER_VERSION or typescript_version != TYPESCRIPT_VERSION:
+    if typescript_version != TYPESCRIPT_VERSION:
         return {
             "status": "version-mismatch",
-            "path": str(depcruise),
-            "version": version,
-            "expected": DEPENDENCY_CRUISER_VERSION,
-            "typescript_version": typescript_version,
-            "expected_typescript_version": TYPESCRIPT_VERSION,
+            "path": str(package_json),
+            "version": typescript_version,
+            "expected": TYPESCRIPT_VERSION,
+            "node_path": node_runtime,
+            "node_version": node_text,
         }
     return {
         "status": "ok",
-        "path": str(depcruise),
-        "version": version,
-        "typescript_version": typescript_version,
+        "path": str(package_json),
+        "version": typescript_version,
         "node_path": node_runtime,
-        "node_version": f"{node_version_value[0]}.{node_version_value[1]}.{node_version_value[2]}",
+        "node_version": node_text,
     }
 
 
@@ -399,20 +391,15 @@ def status_document(
         "node": {
             "path": selected_node,
             "version": f"{node_value[0]}.{node_value[1]}.{node_value[2]}" if node_value else None,
-            "supported": "22, 24, or >=26 (dependency-cruiser 18.9.0)",
+            "supported": "22, 24, or >=26 (TypeScript/JavaScript AST scanner)",
         },
         "semgrep": check_semgrep(tools_dir, allow_global),
-        "dependency_cruiser": check_node_tools(tools_dir, selected_node),
+        "typescript": check_typescript(tools_dir, selected_node),
         "provenance": {
             "semgrep": {
                 "source": "PyPI",
                 "version": SEMGREP_VERSION,
                 "installer": "pip in a project-local virtualenv",
-            },
-            "dependency_cruiser": {
-                "source": "npm registry",
-                "version": DEPENDENCY_CRUISER_VERSION,
-                "installer": "npm --ignore-scripts",
             },
             "typescript": {
                 "source": "npm registry",
@@ -461,37 +448,99 @@ def install_semgrep(tools_dir: Path, python_path: str, allow_global: bool = Fals
     return status
 
 
-def install_node_tools(tools_dir: Path, node_path: str) -> Dict[str, Any]:
-    existing = check_node_tools(tools_dir, node_path)
-    if existing["status"] == "ok":
-        log(f"dependency-cruiser already available: {existing['path']}")
+def prepare_node_toolchain(node_dir: Path) -> bool:
+    """Pin the Node tool manifest and drop packages outside the current toolchain.
+
+    Older skill versions installed extra engines in this directory. Removing any
+    package that is not part of ``NODE_TOOL_PACKAGES`` makes upgrades self-cleaning
+    without the installer having to know the old package names. Returns True when
+    the on-disk installation must be refreshed.
+    """
+    node_tool_packages = {"typescript"}
+    desired_dependencies = {"typescript": TYPESCRIPT_VERSION}
+    desired_package = {
+        "name": "api-call-guardrail-scan-tools",
+        "private": True,
+        "description": "Pinned scan engines for api-call-guardrail",
+        "dependencies": desired_dependencies,
+    }
+    node_dir.mkdir(parents=True, exist_ok=True)
+    package_json = node_dir / "package.json"
+    lock_file = node_dir / "package-lock.json"
+    package_changed = True
+    if package_json.is_file():
+        try:
+            current = json.loads(package_json.read_text(encoding="utf-8-sig"))
+            package_changed = current.get("dependencies") != desired_dependencies
+        except (OSError, json.JSONDecodeError):
+            package_changed = True
+    package_removed = False
+    modules = node_dir / "node_modules"
+    if modules.is_dir():
+        for entry in list(modules.iterdir()):
+            if entry.name in node_tool_packages or entry.name in {".bin", ".package-lock.json"}:
+                continue
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+                package_removed = True
+            except OSError:
+                pass
+        bin_dir = modules / ".bin"
+        if bin_dir.is_dir():
+            for shim in list(bin_dir.iterdir()):
+                if shim.name.split(".")[0].lower().startswith(("tsc", "tsserver")):
+                    continue
+                try:
+                    shim.unlink()
+                    package_removed = True
+                except OSError:
+                    pass
+    lock_has_extra = False
+    if lock_file.is_file():
+        try:
+            lock_data = json.loads(lock_file.read_text(encoding="utf-8", errors="ignore"))
+            for key in lock_data.get("packages") or {}:
+                if not key.startswith("node_modules/"):
+                    continue
+                name = key[len("node_modules/"):]
+                if "/" not in name and name not in node_tool_packages:
+                    lock_has_extra = True
+                    break
+        except (OSError, json.JSONDecodeError, AttributeError):
+            lock_has_extra = True
+    if package_changed:
+        package_json.write_text(json.dumps(desired_package, indent=2) + "\n", encoding="utf-8")
+    if package_changed or package_removed or lock_has_extra:
+        lock_file.unlink(missing_ok=True)
+    return package_changed or package_removed or lock_has_extra
+
+
+def install_typescript(tools_dir: Path, node_path: str) -> Dict[str, Any]:
+    node_dir = tools_dir / "node"
+    refresh = prepare_node_toolchain(node_dir)
+    existing = check_typescript(tools_dir, node_path)
+    if (
+        existing["status"] == "ok"
+        and not refresh
+        and (node_dir / "package-lock.json").is_file()
+    ):
+        log(f"TypeScript parser already available: {existing['path']}")
         return existing
     npm = npm_for_node(node_path)
     if not npm:
-        raise RuntimeError("npm was not found for the selected Node runtime; dependency-cruiser and the TypeScript parser are mandatory")
-    node_dir = tools_dir / "node"
-    node_dir.mkdir(parents=True, exist_ok=True)
-    package_json = node_dir / "package.json"
-    if not package_json.exists():
-        package_json.write_text(json.dumps({
-            "name": "api-call-guardrail-scan-tools",
-            "private": True,
-            "description": "Pinned scan engines for api-call-guardrail",
-            "dependencies": {
-                "dependency-cruiser": DEPENDENCY_CRUISER_VERSION,
-                "typescript": TYPESCRIPT_VERSION,
-            },
-        }, indent=2) + "\n", encoding="utf-8")
+        raise RuntimeError("npm was not found for the selected Node runtime; the TypeScript parser is mandatory for TS/JS AST scans")
     result = run([
-        npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--prefix", str(node_dir),
-        f"dependency-cruiser@{DEPENDENCY_CRUISER_VERSION}",
-        f"typescript@{TYPESCRIPT_VERSION}",
+        npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact",
+        "--prefix", str(node_dir), f"typescript@{TYPESCRIPT_VERSION}",
     ])
     if result.returncode != 0:
-        raise RuntimeError(f"dependency-cruiser installation failed:\n{fail_detail(result)}")
-    status = check_node_tools(tools_dir, node_path)
+        raise RuntimeError(f"TypeScript parser installation failed:\n{fail_detail(result)}")
+    status = check_typescript(tools_dir, node_path)
     if status["status"] != "ok":
-        raise RuntimeError(f"dependency-cruiser installation did not produce a pinned working binary: {status}")
+        raise RuntimeError(f"TypeScript parser installation did not produce the pinned parser: {status}")
     return status
 
 
@@ -508,7 +557,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--check", action="store_true", help="check only; never install")
     parser.add_argument("--yes", action="store_true", help="confirm network installation")
     parser.add_argument("--python", default=None, help="Python 3.10-3.13 interpreter for the Semgrep venv")
-    parser.add_argument("--node", default=None, help="compatible Node 22/24/26 binary for dependency-cruiser")
+    parser.add_argument("--node", default=None, help="compatible Node 22/24/26 binary for the TS/JS AST scanner")
     parser.add_argument("--allow-global-tools", action="store_true", help="allow a verified PATH fallback instead of a local tool")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
@@ -521,13 +570,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(status, indent=2))
         ready = (
             status["semgrep"]["status"] == "ok"
-            and status["dependency_cruiser"]["status"] == "ok"
+            and status["typescript"]["status"] == "ok"
         )
         return 0 if ready else 1
     if not args.yes:
         print(
             "Refusing to install without --yes. This installs Semgrep 1.187.0 and "
-            "dependency-cruiser 18.9.0 + TypeScript 5.9.3 under .api-guardrail/tools.",
+            "TypeScript 5.9.3 under .api-guardrail/tools.",
             file=sys.stderr,
         )
         return 2
@@ -539,10 +588,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if not node_path:
             raise RuntimeError(
-                "dependency-cruiser 18.9.0 requires Node 22, 24, or >=26; install one or "
+                "the TS/JS AST scanner requires Node 22, 24, or >=26; install one or "
                 "pass --node <path> so the setup can download a portable runtime."
             )
-        install_node_tools(tools_dir, node_path)
+        install_typescript(tools_dir, node_path)
         install_semgrep(tools_dir, compatible_python(args.python, allow_download=True), args.allow_global_tools)
         status = status_document(tools_dir, args.python, args.allow_global_tools, node_path)
         write_status(tools_dir, status)

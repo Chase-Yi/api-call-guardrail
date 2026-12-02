@@ -5,7 +5,6 @@ Channels:
   * Python ``ast`` + Python regex (``api_call_scanner.py``)
   * TypeScript/JavaScript AST + regex (``api_call_scanner.mjs``)
   * Semgrep AST-pattern matches (local rules)
-  * dependency-cruiser module graph
 
 The output is a candidate inventory, not proof that a call is billable. The
 agent must still read the enclosing function and caller chain and assign
@@ -34,7 +33,6 @@ from scan_policy import (
     is_excluded_path,
 )
 from setup_scan_tools import (
-    DEPENDENCY_CRUISER_VERSION,
     SEMGREP_VERSION,
     TYPESCRIPT_VERSION,
     ensure_guardrail_ignore,
@@ -161,17 +159,6 @@ def find_semgrep(root: Path, allow_global: bool = False) -> Optional[str]:
     return None
 
 
-def find_depcruise(root: Path, allow_global: bool = False) -> Optional[str]:
-    local = root / TOOLS_DIR / "node" / "node_modules" / "dependency-cruiser" / "bin" / "dependency-cruiser.mjs"
-    if local.is_file():
-        return str(local)
-    if allow_global:
-        found = shutil.which("depcruise")
-        if found:
-            return found
-    return None
-
-
 def find_typescript(root: Path) -> Optional[str]:
     package = root / TOOLS_DIR / "node" / "node_modules" / "typescript" / "package.json"
     if not package.is_file():
@@ -191,14 +178,8 @@ def tool_source(root: Path, path: str) -> str:
         return "PATH"
 
 
-def tool_version(path: str, root: Path, via_node: bool = False) -> Optional[str]:
-    node = shutil.which("node")
-    if via_node:
-        if not node:
-            return None
-        result = run([node, path, "--version"], root)
-    else:
-        result = run([path, "--version"], root)
+def tool_version(path: str, root: Path) -> Optional[str]:
+    result = run([path, "--version"], root)
     if result.returncode != 0:
         return None
     lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
@@ -248,41 +229,6 @@ def run_semgrep(root: Path, semgrep: str, paths: Optional[Iterable[Path]] = None
     return {"status": "ok", "matches": matches, "version": (run([semgrep, "--version"], root).stdout or "").strip()}
 
 
-def run_depcruise(
-    root: Path,
-    depcruise: str,
-    node: Optional[str],
-    paths: Optional[Iterable[Path]] = None,
-) -> Dict[str, Any]:
-    if depcruise.endswith(".mjs") and not node:
-        return {"status": "error", "detail": "a compatible node runtime is required to run dependency-cruiser", "modules": [], "edges": 0}
-    command = (
-        [node, depcruise] if depcruise.endswith(".mjs") and node else [depcruise]
-    ) + [
-        "--output-type", "json", "--no-config",
-        "--exclude", "node_modules|dist|build|vendor|coverage|\\.api-guardrail|\\.agents|\\.claude",
-        *([rel(root, str(path)) for path in paths] if paths is not None else ["."]),
-    ]
-    result = run(command, root)
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        detail = tail(result)
-        return {"status": "error", "detail": f"invalid dependency-cruiser JSON: {exc}; {detail}", "modules": [], "edges": 0}
-    if result.returncode != 0 and not payload.get("modules"):
-        return {"status": "error", "detail": tail(result), "modules": [], "edges": 0}
-    modules = payload.get("modules") or []
-    edges = sum(len(module.get("dependencies") or []) for module in modules)
-    normalized = []
-    for module in modules:
-        source = module.get("source") or ""
-        normalized.append({
-            "source": str(canonical_path(root / source)) if source else "",
-            "dependencies": [dep.get("resolved") or dep.get("module") or "" for dep in (module.get("dependencies") or [])],
-        })
-    return {"status": "ok", "modules": normalized, "edges": edges, "module_count": len(modules)}
-
-
 def candidate_key(item: Dict[str, Any]) -> Tuple[str, int, str]:
     return (str(canonical_path(str(item.get("file") or ""))), int(item.get("line") or 0), str(item.get("symbol") or ""))
 
@@ -312,9 +258,8 @@ def merge_core(py: Dict[str, Any], node: Dict[str, Any]) -> List[Dict[str, Any]]
     return sorted(merged.values(), key=lambda item: (item["file"], item["line"], item["symbol"]))
 
 
-def attach_evidence(calls: List[Dict[str, Any]], semgrep: Dict[str, Any], depcruise: Dict[str, Any], root: Path) -> List[Dict[str, Any]]:
+def attach_evidence(calls: List[Dict[str, Any]], semgrep: Dict[str, Any], root: Path) -> List[Dict[str, Any]]:
     semgrep_matches = semgrep.get("matches") or []
-    module_map = {module["source"]: module for module in (depcruise.get("modules") or [])}
     for call in calls:
         found_by = call.get("found_by") or []
         if isinstance(found_by, str):
@@ -333,11 +278,6 @@ def attach_evidence(calls: List[Dict[str, Any]], semgrep: Dict[str, Any], depcru
             if not call.get("snippet"):
                 call["snippet"] = matched[0].get("snippet") or ""
             call["semgrep_rules"] = sorted({match.get("rule") for match in matched if match.get("rule")})
-        module = module_map.get(file)
-        if module:
-            deps = [rel(root, dep) for dep in module.get("dependencies") or [] if dep]
-            call["module_dependencies"] = deps[:20]
-            call["module_dependency_count"] = len(deps)
         call["found_by"] = sorted(set(found_by))
         call["verification"] = (
             "confirmed" if len(call["found_by"]) >= 2 else "single-source"
@@ -412,7 +352,6 @@ def update_registry(root: Path, report: Dict[str, Any], phase: str) -> Optional[
         "python_ast_regex": "ok",
         "typescript_ast_regex": report["summary"]["typescript_ast"],
         "semgrep": report["tools"]["semgrep"]["status"],
-        "dependency_cruiser": report["tools"]["dependency_cruiser"]["status"],
         "node_runtime": (report.get("tools", {}).get("node") or {}).get("version"),
     }
     temporary = path.with_name(path.name + ".tmp")
@@ -451,19 +390,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"scan_api_calls: cannot write .api-guardrail/.gitignore: {exc}", file=sys.stderr)
         return 2
     semgrep = find_semgrep(root, args.allow_global_tools)
-    depcruise = find_depcruise(root, args.allow_global_tools)
     typescript = find_typescript(root)
     node = find_compatible_node(root / TOOLS_DIR, args.node, args.allow_global_tools)
     if semgrep and tool_version(semgrep, root) != SEMGREP_VERSION:
         semgrep = None
-    if depcruise and tool_version(depcruise, root, via_node=depcruise.endswith(".mjs")) != DEPENDENCY_CRUISER_VERSION:
-        depcruise = None
-    if not semgrep or not depcruise or not typescript or not node:
+    if not semgrep or not typescript or not node:
         missing = []
         if not semgrep:
             missing.append("Semgrep")
-        if not depcruise:
-            missing.append("dependency-cruiser")
         if not typescript:
             missing.append("TypeScript parser")
         if not node:
@@ -486,14 +420,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("scan_api_calls: toolchain setup failed; refusing a partial scan", file=sys.stderr)
             return 2
         semgrep = find_semgrep(root, args.allow_global_tools)
-        depcruise = find_depcruise(root, args.allow_global_tools)
         typescript = find_typescript(root)
         node = find_compatible_node(root / TOOLS_DIR, args.node, args.allow_global_tools)
         if semgrep and tool_version(semgrep, root) != SEMGREP_VERSION:
             semgrep = None
-        if depcruise and tool_version(depcruise, root, via_node=depcruise.endswith(".mjs")) != DEPENDENCY_CRUISER_VERSION:
-            depcruise = None
-        if not semgrep or not depcruise or not typescript or not node:
+        if not semgrep or not typescript or not node:
             print("scan_api_calls: toolchain setup completed but pinned engines or a compatible Node runtime are missing/version-mismatched", file=sys.stderr)
             return 2
     try:
@@ -517,7 +448,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
             "tools": {
                 "semgrep": {"status": "not-run", "matches": 0},
-                "dependency_cruiser": {"status": "not-run", "modules": 0, "edges": 0},
                 "typescript": {"status": "not-run", "parser": "typescript"},
                 "node": {"status": "not-run"},
             },
@@ -560,12 +490,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     errors.extend(parse_failures)
     calls = merge_core(py, ts)
     semgrep_result = run_semgrep(root, semgrep, only)
-    depcruise_result = run_depcruise(root, depcruise, node, only)
-    calls = attach_evidence(calls, semgrep_result, depcruise_result, root)
+    calls = attach_evidence(calls, semgrep_result, root)
     calls.extend(semgrep_only_candidates(calls, semgrep_result, root))
     calls.sort(key=lambda item: (item.get("file_display", ""), int(item.get("line") or 0), item.get("symbol", "")))
     status = "ok"
-    if errors or semgrep_result.get("status") != "ok" or depcruise_result.get("status") != "ok":
+    if errors or semgrep_result.get("status") != "ok":
         status = "partial"
     scanned_files = {
         str(canonical_path(path))
@@ -606,13 +535,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "version": semgrep_result.get("version"),
                 "source": tool_source(root, semgrep),
             },
-            "dependency_cruiser": {
-                "status": depcruise_result.get("status"),
-                "modules": depcruise_result.get("module_count", 0),
-                "edges": depcruise_result.get("edges", 0),
-                "version": DEPENDENCY_CRUISER_VERSION,
-                "source": tool_source(root, depcruise),
-            },
             "typescript": {
                 "status": "ok" if typescript else "missing",
                 "parser": "typescript",
@@ -633,7 +555,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "errors": errors + [
             item for item in [
                 semgrep_result.get("detail") if semgrep_result.get("status") != "ok" else None,
-                depcruise_result.get("detail") if depcruise_result.get("status") != "ok" else None,
             ] if item
         ],
     }
@@ -661,9 +582,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"({report['summary']['confirmed_count']} cross-validated)")
         print(f"semgrep: {report['tools']['semgrep']['status']} "
               f"({report['tools']['semgrep']['matches']} matches)")
-        print(f"dependency-cruiser: {report['tools']['dependency_cruiser']['status']} "
-              f"({report['tools']['dependency_cruiser']['modules']} modules, "
-              f"{report['tools']['dependency_cruiser']['edges']} edges)")
         if report["errors"]:
             print("errors: " + " | ".join(report["errors"]))
     else:
@@ -673,9 +591,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"({report['summary']['confirmed_count']} cross-validated)")
         print(f"semgrep: {report['tools']['semgrep']['status']} "
               f"({report['tools']['semgrep']['matches']} matches)")
-        print(f"dependency-cruiser: {report['tools']['dependency_cruiser']['status']} "
-              f"({report['tools']['dependency_cruiser']['modules']} modules, "
-              f"{report['tools']['dependency_cruiser']['edges']} edges)")
         for call in calls:
             print(f"  {call.get('file_display')}:{call.get('line')}\t{call.get('symbol')}\t"
                   f"{','.join(call.get('found_by') or [])}\t{call.get('enclosing')}")

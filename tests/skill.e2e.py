@@ -196,6 +196,23 @@ def check_installer_and_versions() -> None:
     require("checksum mismatch" in setup.lower(), "installer fails on a checksum mismatch")
     require("--ignore-scripts" in setup, "installer disables npm lifecycle scripts")
     require("provenance" in setup, "status output records provenance")
+    pins = [
+        pin
+        for pin in re.findall(r"^([A-Z][A-Z0-9_]+_VERSION) = ", setup, re.MULTILINE)
+        if pin != "NODE_RUNTIME_VERSION"
+    ]
+    require(
+        pins == ["SEMGREP_VERSION", "TYPESCRIPT_VERSION"],
+        "installer pins exactly the Semgrep and TypeScript versions",
+        str(pins),
+    )
+    require("check_typescript" in setup, "installer checks the TypeScript parser")
+
+    orchestrator = read(SKILL_DIR / "scripts" / "scan_api_calls.py")
+    require(
+        "\"module_dependencies\"" not in orchestrator,
+        "orchestrator emits no module-graph fields",
+    )
 
     version = declared_version()
     require(
@@ -488,6 +505,103 @@ def check_dashboard_nonblocking() -> None:
         require(stopped, "dashboard stops after --stop")
 
 
+# ---------------------------------------------------------------------------
+# 7. Old toolchain layouts are cleaned on upgrade
+# ---------------------------------------------------------------------------
+def check_node_toolchain_migration() -> None:
+    sys.path.insert(0, str(SKILL_DIR / "scripts"))
+    import setup_scan_tools
+
+    with tempfile.TemporaryDirectory(prefix="acg-toolchain-migration-") as temporary:
+        node_dir = Path(temporary) / "node"
+        modules = node_dir / "node_modules"
+        (modules / "typescript").mkdir(parents=True)
+        (modules / "typescript" / "package.json").write_text(
+            '{"version":"5.9.3"}', encoding="utf-8"
+        )
+        (modules / "old-engine").mkdir()
+        (modules / "old-engine" / "package.json").write_text(
+            '{"name":"old-engine"}', encoding="utf-8"
+        )
+        (modules / ".bin").mkdir()
+        (modules / ".bin" / "old-cli.cmd").write_text("@echo off\n", encoding="utf-8")
+        (node_dir / "package.json").write_text(
+            json.dumps({"dependencies": {"old-engine": "1.0.0", "typescript": "5.9.3"}}),
+            encoding="utf-8",
+        )
+        (node_dir / "package-lock.json").write_text(
+            json.dumps({"packages": {"node_modules/old-engine": {}, "node_modules/typescript": {}}}),
+            encoding="utf-8",
+        )
+
+        commands = []
+        real_npm_for_node = setup_scan_tools.npm_for_node
+        real_run = setup_scan_tools.run
+
+        def fake_run(command, cwd=None):
+            commands.append(list(command))
+            if command[-1] == "--version":
+                return subprocess.CompletedProcess(command, 0, "v26.13.0\n", "")
+            (node_dir / "package-lock.json").write_text(
+                json.dumps({"packages": {"node_modules/typescript": {}}}),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        try:
+            setup_scan_tools.npm_for_node = lambda _: "fake-npm"
+            setup_scan_tools.run = fake_run
+            status = setup_scan_tools.install_typescript(node_dir.parent, "fake-node")
+        finally:
+            setup_scan_tools.npm_for_node = real_npm_for_node
+            setup_scan_tools.run = real_run
+
+        require(status["status"] == "ok", "toolchain migration reinstalls the pinned parser")
+        require(not (modules / "old-engine").exists(), "toolchain migration removes the old engine")
+        require(
+            not (modules / ".bin" / "old-cli.cmd").exists(),
+            "toolchain migration removes old engine shims",
+        )
+        dependencies = json.loads((node_dir / "package.json").read_text(encoding="utf-8"))["dependencies"]
+        require(
+            dependencies == {"typescript": "5.9.3"},
+            "toolchain migration rewrites the manifest to the pinned parser",
+            str(dependencies),
+        )
+        require(
+            any("--ignore-scripts" in command for command in commands),
+            "toolchain migration keeps npm lifecycle scripts disabled",
+        )
+        require(
+            any("--save-exact" in command for command in commands),
+            "toolchain migration pins the parser exactly",
+        )
+        require(
+            any("typescript@5.9.3" in command for command in commands),
+            "toolchain migration installs the pinned parser",
+        )
+        require(
+            (node_dir / "package-lock.json").is_file(),
+            "toolchain migration regenerates the lockfile",
+        )
+
+        install_calls = len([command for command in commands if command and command[0] == "fake-npm"])
+        real_npm_for_node = setup_scan_tools.npm_for_node
+        real_run = setup_scan_tools.run
+        try:
+            setup_scan_tools.npm_for_node = lambda _: "fake-npm"
+            setup_scan_tools.run = fake_run
+            setup_scan_tools.install_typescript(node_dir.parent, "fake-node")
+        finally:
+            setup_scan_tools.npm_for_node = real_npm_for_node
+            setup_scan_tools.run = real_run
+        require(
+            len([command for command in commands if command and command[0] == "fake-npm"]) == install_calls,
+            "second migration pass is a no-op",
+            f"npm calls grew from {install_calls}",
+        )
+
+
 def main() -> int:
     print("api-call-guardrail skill e2e")
     check_env_isolation()
@@ -496,6 +610,7 @@ def main() -> int:
     check_registry_example()
     check_mock_fixture_helper()
     check_dashboard_nonblocking()
+    check_node_toolchain_migration()
     print(f"\nSKILL_E2E_PASS ({checks} checks)")
     return 0
 
