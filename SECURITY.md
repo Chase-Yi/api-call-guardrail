@@ -16,16 +16,21 @@ project's** agent memory document, as required by the skill; it never writes use
   installs pinned packages from PyPI and npm into `.api-guardrail/tools/`.
 - Prices come from the user or their invoice; no other source is used.
 - No secret values are printed, copied, logged, or stored. Only key names and file locations.
-  `.env` files are read only inside the scanner subprocess, one line at a time; the report and
-  stdout contain variable names, file paths, and line numbers only. The coding agent is
-  instructed never to open or print a `.env` file and never to request a secret in chat; the
-  scan report carries a `secret_isolation` block recording that no values are emitted. Scan
+  The approved reader is `env_names.py` / `read_env_names`: it reads each `.env` file one line at
+  a time, discards the value on that line, and returns variable names, file paths, and line
+  numbers only. The scanner uses the same function. The coding agent is instructed never to
+  open or print a `.env` file and never to request a secret in chat; the reader and scan report
+  carry a `secret_isolation` block recording that no values are emitted. Scan
   snippets redact token-like strings, but they still contain source text; the scan report is
   local and git-ignored. Do not share it without reviewing it.
 - No credentials are requested by the skill.
 - No counter injection or source edits in the original project. Counting and the hard guard
   happen only in a copy retained under `.api-guardrail/temp/`; the original source remains
-  unchanged.
+  unchanged. Paid-API logic is never replaced silently: the agent must warn, ask through the
+  question tool whether the revision can cause large-scale worthless duplicate calls, record
+  the explicit confirmation in `paid_api_edit_confirmations`, and edit only after that. Risky
+  existing logic is run only from the capped temporary copy, followed by a report of the
+  original `file:line` risk and the recommended fix.
 - For production keys, the agent recommends one real verification call followed by a sanitized
   mock/replay path before discussing run counts. The fixture destination is preflighted before
   the call, and the sanitized response is saved with `mock_fixture.py` using an atomic,

@@ -53,16 +53,30 @@ automatically on first use; pass `--no-auto-setup` to fail closed instead. Scans
 when an engine is missing, broken, or version-mismatched. `--check` is read-only and prints the
 status JSON.
 
-Env files are value-isolated: `api_call_scanner.py` reads them line by line in its own
-subprocess and emits variable names, paths, and line numbers only. The scan report includes a
-`secret_isolation` block (`env_values_emitted: false`, `env_names_only: true`) and never contains
-`.env` contents. The coding agent must use that names-only inventory instead of opening `.env`. Semgrep 1.187.0 requires Python 3.10–3.13: pass `--python <path>` (or
+Env files are value-isolated: `env_names.py` is the approved names-only reader. Run
+`python scripts/env_names.py --root . --json` or import `read_env_names`; it reads each env
+file line by line, discards the value on that line, and returns only names, paths, and line
+numbers. `api_call_scanner.py` uses the same function for its `env_declarations`, and the scan
+report includes a `secret_isolation` block (`env_values_emitted: false`, `env_names_only: true`)
+and never contains `.env` contents. The coding agent must use this reader (or the scan report's
+names-only inventory) instead of opening `.env`. Semgrep 1.187.0 requires Python 3.10–3.13: pass `--python <path>` (or
 set `API_GUARDRAIL_PYTHON`) when the default interpreter is newer. The TS/JS AST scanner
 requires Node 22, 24, or >=26: pass `--node <path>` / `API_GUARDRAIL_NODE`, or let setup
 download portable Node 22 under `.api-guardrail/tools/runtimes/`. The orchestrator invokes the
 Python AST and Node AST scanners as explicit runtime subprocess calls
 using those compatible binaries; it never falls back to regex-only scanning. PATH tools are
 rejected unless `--allow-global-tools` is explicitly provided.
+
+## Names-only env reader
+
+```bash
+python scripts/env_names.py --root . --json
+```
+
+This is the approved way to inspect env files. It reads line by line, discards every value, and
+returns only variable names, file paths, and line numbers. The Python API is
+`from env_names import read_env_names`; `api_call_scanner.py` uses the same function. Never open
+`.env` directly or print a value.
 
 ## Discovery scanner
 

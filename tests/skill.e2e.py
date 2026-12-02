@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL_DIR = ROOT / "skills" / "api-call-guardrail"
 SKILL_MD = SKILL_DIR / "SKILL.md"
 SCANNER = SKILL_DIR / "scripts" / "api_call_scanner.py"
+ENV_NAMES = SKILL_DIR / "scripts" / "env_names.py"
 SETUP = SKILL_DIR / "scripts" / "setup_scan_tools.py"
 README = ROOT / "README.md"
 PACKAGE = ROOT / "package.json"
@@ -137,6 +138,64 @@ def check_env_isolation() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 1b. Names-only env reader
+# ---------------------------------------------------------------------------
+def check_env_name_reader() -> None:
+    secret = "sk-live-ENVREADER1234567890SECRET"
+    with tempfile.TemporaryDirectory(prefix="acg-env-reader-") as temporary:
+        project = Path(temporary)
+        (project / ".env").write_text(
+            f"# comment\nVENDOR_API_KEY={secret}\nexport SECOND_KEY={secret}-two\nNOT_A_DECL\n",
+            encoding="utf-8",
+        )
+        nested = project / "pkg"
+        nested.mkdir()
+        (nested / ".env.local").write_text(f"THIRD_KEY={secret}\n", encoding="utf-8")
+
+        result = subprocess.run(
+            [sys.executable, str(ENV_NAMES), "--root", str(project), "--json"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        require(result.returncode == 0, "env names reader exits 0", result.stderr[-800:])
+        require(secret not in result.stdout, "env names reader keeps values out of stdout")
+        require(secret not in result.stderr, "env names reader keeps values out of stderr")
+        payload = json.loads(result.stdout)
+        require(secret not in json.dumps(payload), "env names reader keeps values out of JSON")
+        names = {item["name"] for item in payload.get("env_declarations", [])}
+        require(
+            {"VENDOR_API_KEY", "SECOND_KEY", "THIRD_KEY"}.issubset(names),
+            "env names reader returns every declared key name",
+            str(sorted(names)),
+        )
+        require("NOT_A_DECL" not in names, "env names reader ignores non-declarations")
+        for item in payload.get("env_declarations", []):
+            require(
+                set(item) == {"name", "file", "line"},
+                "env declaration contains names and locations only",
+                str(sorted(item)),
+            )
+        isolation = payload.get("secret_isolation") or {}
+        require(isolation.get("env_values_emitted") is False, "env reader marks values as not emitted")
+        require(isolation.get("env_names_only") is True, "env reader marks names-only output")
+        require(
+            isolation.get("env_files_read_line_by_line") is True,
+            "env reader marks line-by-line reads",
+        )
+
+        sys.path.insert(0, str(SKILL_DIR / "scripts"))
+        from env_names import read_env_names
+
+        api_payload = read_env_names(project)
+        require(secret not in json.dumps(api_payload), "read_env_names keeps values out of the API result")
+        require(
+            names == {item["name"] for item in api_payload.get("env_declarations", [])},
+            "CLI and read_env_names return the same names",
+        )
+
+
+# ---------------------------------------------------------------------------
 # 2. SKILL.md contract text
 # ---------------------------------------------------------------------------
 def check_skill_contract() -> None:
@@ -167,6 +226,14 @@ def check_skill_contract() -> None:
         ("pythonw.exe", "windowless dashboard interpreter"),
         ("CREATE_NO_WINDOW", "windowless dashboard creation flag"),
         ("start_new_session", "POSIX detached dashboard session"),
+        ("ENV FILE ACCESS — NAMES ONLY THROUGH THE SKILL FUNCTION", "top env-reader gate"),
+        ("env_names.py", "approved env reader CLI is named"),
+        ("read_env_names", "approved env reader function is named"),
+        ("PAID API CODE CHANGE GATE — WARN, CONFIRM, THEN EDIT", "top paid-API edit gate"),
+        ("large-scale worthless duplicate calls", "no-waste confirmation wording"),
+        ("paid_api_edit_confirmations", "paid-API edit decisions are recorded"),
+        ("run only that copy", "risky runs use the temporary copy"),
+        ("The close-out must also re-assert the two strengthened standing rules", "end-of-skill reinforcement"),
     ]
     for needle, label in required:
         require(needle in text, f"SKILL.md: {label}")
@@ -177,6 +244,20 @@ def check_skill_contract() -> None:
     require(
         "Do not open `.env` or `.env.*` yourself and never" in text,
         "SKILL.md: discovery section forbids direct .env reads",
+    )
+    tail = text[text.index("## 12. Final memory assertion"):]
+    require("env_names.py" in tail, "SKILL.md end: names-only env reader is re-asserted")
+    require(
+        "paid_api_edit_confirmations" in tail,
+        "SKILL.md end: paid-API edit gate is re-asserted",
+    )
+    memory_block = text[
+        text.index("<!-- api-call-guardrail:begin -->"):text.index("<!-- api-call-guardrail:end -->")
+    ]
+    require("env_names.py" in memory_block, "project memory block: names-only env reader rule")
+    require(
+        "Paid API code change gate" in memory_block,
+        "project memory block: paid-API edit gate rule",
     )
 
 
@@ -270,6 +351,11 @@ def check_registry_example() -> None:
         "use_host_question_tool_when_available",
         "never_request_secrets_in_chat",
         "isolate_env_values_from_agent_context",
+        "use_skill_env_name_reader",
+        "warn_before_paid_api_code_edit",
+        "confirm_no_wasteful_repeat_before_paid_api_edit",
+        "run_risky_paid_api_code_in_temp_copy",
+        "post_run_report_original_paid_api_risk",
         "preflight_mock_fixture_before_production_call",
         "atomic_fixture_write_with_fallback",
         "record_verification_call_even_if_fixture_save_fails",
@@ -279,6 +365,11 @@ def check_registry_example() -> None:
     require(
         registry["keys"][0]["production_decision"].get("mock_fixture_status") == "not_saved",
         "registry example records mock_fixture_status",
+    )
+    require(
+        registry["paid_api_edit_confirmations"][0].get("decision")
+        == "confirmed_no_large_scale_duplicate_calls",
+        "registry example records a paid-API edit confirmation",
     )
     require(
         "skill_update" in registry,
@@ -605,6 +696,7 @@ def check_node_toolchain_migration() -> None:
 def main() -> int:
     print("api-call-guardrail skill e2e")
     check_env_isolation()
+    check_env_name_reader()
     check_skill_contract()
     check_installer_and_versions()
     check_registry_example()

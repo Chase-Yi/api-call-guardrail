@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from scan_policy import EXCLUDED_DIR_NAMES, canonical_path, is_excluded_path
+from env_names import iter_env_files, read_env_declarations
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 TEXT_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
@@ -47,7 +48,6 @@ HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "req
 CLIENT_HINTS = {"client", "session", "api", "http", "sdk", "service", "gateway", "transport"}
 ENV_CALL_NAMES = {"os.getenv", "os.environ.get", "dotenv.get"}
 ENV_SUBSCRIPT_ROOT = "os.environ"
-ENV_DECL_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 PY_ENV_RE = re.compile(
     r"os\.(?:getenv|environ\.get|environ\[)\s*\(?['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]"
 )
@@ -331,55 +331,6 @@ def iter_files(root: Path, only: Optional[Sequence[Path]] = None) -> Tuple[List[
     return files, notes
 
 
-def iter_env_files(root: Path) -> Tuple[List[Path], List[str]]:
-    """Find .env-style files; only key names are read, never values."""
-    env_files: List[Path] = []
-    notes: List[str] = []
-    for current, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            name for name in dirnames
-            if name not in EXCLUDED_DIRS and not is_excluded_path(Path(current) / name, root)
-        ]
-        for filename in filenames:
-            if not filename.startswith(".env"):
-                continue
-            path = Path(current) / filename
-            if is_excluded_path(path, root):
-                continue
-            try:
-                if path.stat().st_size > MAX_FILE_BYTES:
-                    notes.append(f"skipped large env file: {path}")
-                    continue
-            except OSError:
-                continue
-            env_files.append(path)
-    return env_files, notes
-
-
-def scan_env_declarations(paths: Sequence[Path]) -> List[Dict[str, Any]]:
-    """Extract declaration names only, never values.
-
-    Env files are read one line at a time and the right-hand side is discarded
-    immediately; no value ever enters the report, a log, or stdout.
-    """
-    declarations: List[Dict[str, Any]] = []
-    for path in paths:
-        try:
-            with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
-                for line_no, line in enumerate(handle, 1):
-                    match = ENV_DECL_RE.match(line)
-                    if not match:
-                        continue
-                    declarations.append({
-                        "name": match.group(1),
-                        "file": str(path),
-                        "line": line_no,
-                    })
-        except OSError:
-            continue
-    return declarations
-
-
 def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
     files, notes = iter_files(root, only)
     env_files, env_notes = (iter_env_files(root) if only is None else ([], []))
@@ -433,7 +384,7 @@ def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
             "line": item["line"],
             "enclosing": item["enclosing"],
         })
-    declarations = scan_env_declarations(env_files)
+    declarations = read_env_declarations(env_files)
     for item in declarations:
         item["read_at"] = reads_by_name.get(item["name"], [])
     return {

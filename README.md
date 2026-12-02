@@ -40,7 +40,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.14.0
+## What the skill does — v2.15.0
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. It installs a project-local scan toolchain, cross-checks call
@@ -66,13 +66,19 @@ question, and the Run confirmation — goes through the host agent's interactive
 when one exists, not as prose in a reply. After the first full scan, each distinct API type is
 asked once whether its price is known (per-call or input/output token rates); `unknown` is
 recorded in the registry and never blocks a run. `.env` values stay outside the agent context:
-the scanner reads env files in a subprocess and emits variable names only, and the agent is
-forbidden to open, print, or paste them.
+the skill's `env_names.py` / `read_env_names` reader returns key names, paths, and line numbers
+only, and the agent is forbidden to open, print, or paste env values.
 
 The one-call-then-mock path preflights the fixture destination **before** the production call,
 then saves the sanitized response with an atomic, retried write and fallback directories. A
 save failure keeps the verification call recorded and is retried from the captured payload; it
 never triggers another production call.
+
+Before replacing paid-API logic in the developer's files, the agent must show a warning, use the
+question tool to confirm the revised logic will not cause large-scale worthless duplicate calls,
+and record the decision. Risky existing paid-API logic is run only from a capped
+`.api-guardrail/temp/` copy; after the run, the agent reports the original `file:line` risk and
+recommends the real fix.
 
 Setup installs only pinned artifacts from PyPI, the npm registry, and `nodejs.org/dist`. The
 portable Node archive is SHA-256 verified against the official `SHASUMS256.txt` values before
@@ -197,6 +203,7 @@ skills/api-call-guardrail/
     README.md                    usage examples and the ledger contract
     setup_scan_tools.py          mandatory engines + compatible Python/Node runtime installer
     scan_policy.py               shared generated/skill-directory exclusion policy
+    env_names.py                 names-only env reader (read_env_names)
     api_call_scanner.py          Python AST + Python regex scanner
     api_call_scanner.mjs         TypeScript/JavaScript AST + regex scanner
     scan_api_calls.py            three-channel orchestrator and cross-validator
@@ -374,6 +381,11 @@ local-only binding, browser force-open gate, and registry fields must remain.
   (`AGENTS.md`, or the host agent's existing project instruction file) before discovery and
   refreshed after the run, including the scan gate and scan times. User-global memory is never
   written.
+- `.env` values are never read into the agent context: `scripts/env_names.py` /
+  `read_env_names` returns key names, paths, and line numbers only.
+- Before any paid-API code replacement, a warning and an explicit no-large-scale-duplicate-call
+  confirmation are recorded; risky existing logic runs only from a capped temporary copy, and
+  the original risk is reported afterward.
 - A full scan runs at onboarding; a fresh incremental scan runs before every
   execution. Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep call evidence is
   cross-validated; missing

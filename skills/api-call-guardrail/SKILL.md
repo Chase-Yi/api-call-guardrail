@@ -12,7 +12,7 @@ description: >
   incremental scan and explicit confirmation before every execution; force-open the local daily
   dashboard in a browser after every execution; and report actual daily call totals.
 license: MIT
-version: 2.14.0
+version: 2.15.0
 ---
 
 # API Call Guardrail
@@ -57,6 +57,42 @@ version: 2.14.0
 > the per-API price question, the Run confirmation, and the update choice. Do not ask these as
 > prose in a normal reply. Only when the host has no such tool may you ask a direct question
 > and stop. Full rules are in "Asking the user — use the host's question tool" below.
+>
+> **ENV FILE ACCESS — NAMES ONLY THROUGH THE SKILL FUNCTION.**
+>
+> Never open, `cat`, grep, diff, copy, or paste `.env`, `.env.*`, a secret-manager export, or a
+> credential store, and never run `printenv`/`env`/`set`-style dumps. To discover env key names
+> you MUST call the skill's names-only reader:
+>
+> ```bash
+> python <skill-dir>/scripts/env_names.py --root . --json
+> ```
+>
+> or import `read_env_names` from `<skill-dir>/scripts/env_names.py`. It reads env files line
+> by line, discards every value immediately, and returns only variable names, file paths, and
+> line numbers (`secret_isolation.env_names_only: true`). Values must be loaded by the program
+> at runtime and never printed. If a value appears in output, stop and recommend rotation.
+>
+> **PAID API CODE CHANGE GATE — WARN, CONFIRM, THEN EDIT.**
+>
+> Before you modify, refactor, or replace any code that can make a paid API call in the
+> developer's project, you MUST:
+>
+> 1. Show a clear warning that names the file/line and describes the paid-call risk, including
+>    how the change could create large-scale worthless duplicate calls.
+> 2. Use the host's question tool to ask the developer to confirm that the revised logic will
+>    not cause a large number of worthless repeated calls.
+> 3. Only after an explicit confirmation may you replace the paid-API logic in the real files.
+>    Silence, a prior approval, or "looks fine" is not confirmation.
+>
+> When you only need to run or debug the program, do not fix the original paid-API code in
+> place: if existing logic is risky, create a modified temporary copy under
+> `.api-guardrail/temp/`, enforce the 100-call cap, and run only that copy. After the run, tell
+> the developer exactly where the original paid-API logic is risky and recommend fixing it.
+> Never leave the risk only in the temporary copy.
+>
+> Both rules are project-standing rules: write them into the project memory block below and
+> refresh them at close-out.
 >
 > **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
@@ -146,15 +182,21 @@ version: 2.14.0
 >     before the request and attach prompt/completion tokens in the matching finish event after
 >     the response; never count the finish event again. Use the LLM token cost function, never
 >     a per-call price.
-> 11. Never open, read, print, copy, or paste `.env` or secret-store values; use the scanner's
->     names-only output. If a value appears in output, stop and recommend rotation. Never
->     invent a price; never present a per-run total.
+> 11. Never open, read, print, copy, or paste `.env` or secret-store values. Call
+>     `scripts/env_names.py` / `read_env_names` for names, paths, and line numbers only. If a
+>     value appears in output, stop and recommend rotation. Never invent a price; never present
+>     a per-run total.
 > 12. At the end of every API-call task, refresh this memory entry with the last enforced date,
 >     project path, scan times, and daily totals, so the next task starts from the same
 >     discipline.
 > 13. At the start of every session, check this skill for a newer release; when one exists, open
 >     a blocking prompt with the installed and remote versions and let the user choose **Upgrade
 >     now** or **Later**. Never upgrade silently.
+> 14. **Paid API code change gate.** Before replacing paid-API logic in project files, warn the
+>     developer, ask through the question tool whether the new logic can cause large-scale
+>     worthless duplicate calls, and edit only after explicit confirmation. Run risky paid-API
+>     code only from a capped copy under `.api-guardrail/temp/`, then report where the original
+>     logic is risky and recommend fixing it.
 > <!-- api-call-guardrail:end -->
 > ```
 >
@@ -178,6 +220,7 @@ generated inside the project under `.api-guardrail/`:
 | `.api-guardrail/mocks/` | Sanitized production-response fixtures for the recommended one-call-then-mock path; git-ignored and never used for billable counts. |
 | `scripts/setup_scan_tools.py` | Mandatory first-run installer for Semgrep, TypeScript, and compatible scanner runtimes. |
 | `scripts/scan_policy.py` | Shared generated/skill-directory exclusion policy for all scan channels. |
+| `scripts/env_names.py` | Names-only env reader: `read_env_names` / CLI returns key names, file paths, and line numbers; values are discarded line by line. |
 | `scripts/api_call_scanner.py` | Python AST + Python regex candidate scanner and `.env` name mapper. |
 | `scripts/api_call_scanner.mjs` | TypeScript/JavaScript AST + regex candidate scanner. |
 | `scripts/scan_api_calls.py` | Three-channel orchestrator: runs both language scanners and Semgrep; cross-validates call evidence and writes the scan report. |
@@ -285,14 +328,16 @@ Rules:
 
 `.env`, `.env.*`, and secret-manager payloads are value-isolated from the agent context:
 
-- The Python scanner opens env files in a subprocess, reads one line at a time, and emits only
-  variable names, file paths, line numbers, and read sites. Values are never stored in the
-  report, snippets, notes, stdout, or logs. `secret_isolation` in the scan report records this
-  guarantee.
+- **Use the skill's names-only reader.** Run
+  `python <skill-dir>/scripts/env_names.py --root . --json` or import `read_env_names` from
+  `scripts/env_names.py`. It reads env files one line at a time, discards every value on that
+  line, and returns only variable names, file paths, and line numbers. The same function backs
+  the Python scanner's `env_declarations`, so both paths produce identical names-only output.
+  `secret_isolation` in the output records this guarantee.
 - You (the coding agent) must never open, `cat`, grep, diff, copy, or paste a `.env` file, a
   secret-manager export, or a credential store. Do not run `printenv`, `env`, `Get-ChildItem
-  Env:`, `set`, or equivalent commands. Use the scan report's `env_declarations` / `env_keys`
-  names only.
+  Env:`, `set`, or equivalent commands. Use `env_names.py` / `read_env_names` or the scan
+  report's `env_declarations` / `env_keys` names only.
 - Run instrumented programs with the variables loaded at runtime by the program itself; never
   echo, log, or include a value in a URL, header dump, error message, prompt, report, or chat
   message. Sanitize captured output before showing it.
@@ -300,6 +345,35 @@ Rules:
   types it directly in the terminal.
 - If a value becomes visible in a terminal, message, log, or model context, do not repeat it;
   tell the user it was exposed and recommend rotating the credential.
+
+### Paid API code changes — warn, confirm, then edit
+
+Editing paid-API logic is a separate gate from running it. Changing a retry, loop, pagination,
+fan-out, caching, or deduplication path can multiply billable calls even when the code looks
+smaller. The agent must not silently replace such logic in the developer's files.
+
+1. **Warn before editing.** Show a warning with the exact `file:line`, the paid API involved,
+   the current risk (bounds, retries, loops, duplicate or unchanged-data calls), the proposed
+   change, and how the change could cause **large-scale worthless duplicate calls**.
+2. **Ask, then wait.** Use the host's question tool (see "Asking the user") with explicit
+   choices such as `Confirmed — the revised logic will not cause large-scale worthless
+   duplicate calls` / `Revise the plan` / `Cancel`. Only the explicit confirmation choice
+   permits the edit. Silence, a previous approval, or "looks fine" is not confirmation.
+3. **Record the decision.** Store the confirmation in `.api-guardrail/registry.json` under
+   `paid_api_edit_confirmations` (timestamp, files, symbol, risk summary, decision) before
+   editing. If the user chooses revise or cancel, do not edit the file.
+4. **Run risky logic only from a temporary copy.** When the task is to run or debug the
+   program, never run the original when its paid-API logic is risky. Copy the working tree to
+   `.api-guardrail/temp/<project>-<timestamp>/`, apply the safer call-count logic only there,
+   enforce the 100-call ceiling, and run that copy. The original source stays byte-for-byte
+   unchanged.
+5. **Report the original risk after the run.** Tell the developer the exact original
+   `file:line`, what is risky, the evidence from the run, and the recommended real fix. A
+   temporary-copy workaround never replaces that report, and the agent must not imply the
+   original code was fixed.
+
+Both rules are standing project rules and must be present in the project memory block at the
+top of this skill and re-asserted at close-out.
 
 ### Install provenance and artifact integrity
 
@@ -432,8 +506,9 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
    current day's ledger and the dashboard aggregates by day.
 6. **Never print, copy, store, or open a secret value.** Record key **names** and locations
    only. Treat `.env`, `.env.*`, secret-manager exports, and credential stores as isolated:
-   never read those files or run `printenv`/`env`/`set`-style dumps. Use the scanner's
-   names-only inventory. If a value appears in output, stop and recommend rotation.
+   never read those files directly or run `printenv`/`env`/`set`-style dumps. Call
+   `scripts/env_names.py` / `read_env_names` or use the scanner's names-only inventory. If a
+   value appears in output, stop and recommend rotation.
 7. **Never invent a price, and never require one.** A price is optional; if it is missing,
    show `Unknown` in the price/cost fields and continue. Missing price must not block, delay,
    or cause a refusal to run. Never show `$0` or "free" for an unknown price.
@@ -489,9 +564,17 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     answer in the registry even when the answer is "unknown". A missing price still never
     blocks a run, and the same type is not asked again unless the user supplies an update or a
     new API type appears.
-19. **Keep environment values out of the agent context.** Never open or read `.env` files;
-    the scanner emits names only. Run programs with values loaded at runtime, never echo them,
-    and sanitize output before showing it. If a value is exposed, stop and recommend rotation.
+19. **Keep environment values out of the agent context.** Never open or read `.env` files
+    directly; call `scripts/env_names.py` / `read_env_names` and use the names-only output.
+    Run programs with values loaded at runtime, never echo them, and sanitize output before
+    showing it. If a value is exposed, stop and recommend rotation.
+20. **Warn and confirm before changing paid-API code.** Before modifying or replacing paid-API
+    logic in the developer's files, show a warning naming the file/line and the duplicate-call
+    risk, then use the question tool to confirm the revised logic will not cause large-scale
+    worthless repeated calls. Edit the real files only after explicit confirmation, and record
+    the decision in `paid_api_edit_confirmations`. When a run is needed and existing logic is
+    risky, run a capped modified copy under `.api-guardrail/temp/`; after the run, report the
+    original risk and recommend the real fix.
 
 ## 2. Phase 0 — Read the project record and project agent memory
 
@@ -539,8 +622,9 @@ cover it yet; do not pretend that a partial regex pass is a full inventory.
 Search manifests, configuration, secret-manager references, source code, and the scan report's
 names-only env inventory for names such as `*_API_KEY`, `*_TOKEN`, `*_SECRET`,
 `*_CLIENT_SECRET`, and SDK credential fields. Do not open `.env` or `.env.*` yourself and never
-read a value; the Python scanner extracts declaration names in a subprocess. `.env.example` is
-safe to read only when it contains placeholders. See "Environment secret isolation".
+read a value; call `scripts/env_names.py` / `read_env_names` (or use the scanner report) for
+names, paths, and line numbers only. `.env.example` is safe to read only when it contains
+placeholders. See "Environment secret isolation".
 
 | Key name | Declared at | Read at | Used by |
 |---|---|---|---|
@@ -1052,10 +1136,19 @@ existing record; do not erase previously approved entries.
       "node_runtime": "22.14.0"
     }
   },
+  "paid_api_edit_confirmations": [
+    {
+      "confirmed_at": "2026-12-02T10:00:00Z",
+      "files": ["src/vendor_client.py"],
+      "symbol": "fetch_orders",
+      "risk_summary": "retry loop could multiply paid calls",
+      "decision": "confirmed_no_large_scale_duplicate_calls"
+    }
+  ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.14.0",
-    "remote_version": "2.14.0",
+    "installed_version": "2.15.0",
+    "remote_version": "2.15.0",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1086,6 +1179,11 @@ existing record; do not erase previously approved entries.
     "use_host_question_tool_when_available": true,
     "never_request_secrets_in_chat": true,
     "isolate_env_values_from_agent_context": true,
+    "use_skill_env_name_reader": true,
+    "warn_before_paid_api_code_edit": true,
+    "confirm_no_wasteful_repeat_before_paid_api_edit": true,
+    "run_risky_paid_api_code_in_temp_copy": true,
+    "post_run_report_original_paid_api_risk": true,
     "preflight_mock_fixture_before_production_call": true,
     "atomic_fixture_write_with_fallback": true,
     "record_verification_call_even_if_fixture_save_fails": true,
@@ -1118,7 +1216,9 @@ existing record; do not erase previously approved entries.
       "Check for a newer skill release at the start of every session; when one exists, open a blocking prompt with the installed and remote versions and let the user choose Upgrade now or Later; never upgrade silently.",
       "Use the host's interactive question tool for every gate when it exists; do not ask required decisions as ordinary reply prose.",
       "After the initial full scan, ask every distinct API type once whether its price is known; record provided or unknown; a missing price never blocks a run.",
-      "Never open or read .env values; use the scanner's names-only inventory and keep secrets out of the model context.",
+      "Never open or read .env values; call scripts/env_names.py / read_env_names and keep secrets out of the model context.",
+      "Before changing paid-API code in project files, warn the developer and ask through the question tool whether the revised logic can cause large-scale worthless duplicate calls; edit only after explicit confirmation and record it in paid_api_edit_confirmations.",
+      "Run risky paid-API logic only from a capped temporary copy under .api-guardrail/temp/ and report the original file:line risk and recommended fix after the run.",
       "Preflight the mock-fixture destination before the one production verification call; save the sanitized response atomically with retries and fallbacks; a save failure never authorizes another production call."
     ]
   }
@@ -1684,6 +1784,8 @@ response body in project memory.
 
 | Situation | Action |
 |---|---|
+| Developer asks to change paid-API code | Warn with `file:line` and duplicate-call risk, ask through the question tool, record the confirmation in `paid_api_edit_confirmations`, and edit only after explicit approval. |
+| Existing paid-API logic is risky during a run | Run a capped modified copy under `.api-guardrail/temp/`; after the run, report the original `file:line` risk and recommend the real fix. |
 | Project is not Python/TypeScript/JavaScript | Stop; explain the current scope; do not run a partial scan or imply full coverage. |
 | A key cannot be classified | Treat it as production, show the row, ask again. |
 | Price is unknown | Show `Unknown`; count calls only; never show zero cost; never block the run for it. |
@@ -1721,7 +1823,9 @@ response body in project memory.
 - [ ] On acceptance, exactly one production call ran and its sanitized fixture is under `.api-guardrail/mocks/` (or the reported fallback); `verification_call_completed_at`, `mock_fixture`, and `mock_fixture_status` are recorded, and subsequent development/tests used mock/replay with `API_GUARDRAIL_SELF_TEST=1`.
 - [ ] After verification is recorded, every later estimate uses 0 production calls and the mock fixture; a missing/unusable fixture stops the work instead of silently calling production again. A failed fixture save was retried from the captured payload, not by another production call.
 - [ ] On explicit decline, the override is recorded in the registry and repeated in the report; silence was never treated as a decline.
-- [ ] Keys found by name; no values stored or printed.
+- [ ] Keys found by name through `scripts/env_names.py` / `read_env_names` (or the scanner's names-only report); no `.env` value was opened, stored, or printed.
+- [ ] Before any paid-API code replacement, a warning was shown and an explicit no-large-scale-duplicate-call confirmation was recorded in `paid_api_edit_confirmations`.
+- [ ] Risky existing paid-API logic was run only from a capped `.api-guardrail/temp/` copy; after the run, the original `file:line` risk and recommended real fix were reported to the developer.
 - [ ] Every paid API type has a core call location, risk, and key.
 - [ ] Risk was revalidated against the current code; `risk_reviewed_at` and `risk_evidence` are current.
 - [ ] Duplicate/unchanged-data and other wasteful-call findings are reviewed and recorded in `risk_reason`.
@@ -1741,7 +1845,7 @@ response body in project memory.
 - [ ] The post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
 - [ ] A run that hit the hard stop was reported as truncated/partial; the remaining calls were not silently retried.
-- [ ] The project agent memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, production decision/override, post-run browser gate result, any exit code, scan times, and daily total.
+- [ ] The project agent memory block was refreshed after the run with the date, project path, parameter-derived estimate, 100-call ceiling, production decision/override, post-run browser gate result, any exit code, scan times, daily total, the names-only env-reader rule, and the paid-API edit warning/confirmation rule.
 - [ ] No secret value, fabricated price, per-run log, hidden scan bypass, raised/removed hard cap, or stale-risk/scan claim exists.
 
 ## 12. Final memory assertion — do not skip this
@@ -1760,3 +1864,15 @@ times, the scan status, the production recommendation decision and any recorded 
 whether the post-run dashboard browser gate opened, whether the hard stop fired (exit code
 `101`), and the daily total. If the project memory target is unavailable, say so plainly and
 stop; never fall back to user-global memory and never silently skip this requirement.
+
+The close-out must also re-assert the two strengthened standing rules:
+
+- **Env files are names-only.** The only approved reader is `scripts/env_names.py` /
+  `read_env_names`; it returns variable names, file paths, and line numbers, never values. The
+  agent must never open, print, or paste `.env` contents.
+- **Paid-API code changes are gated.** Before replacing paid-API logic in project files, the
+  agent warns the developer and asks through the question tool whether the revised logic can
+  cause large-scale worthless duplicate calls; it edits only after explicit confirmation and
+  records the decision in `paid_api_edit_confirmations`. Risky existing logic runs only from a
+  capped `.api-guardrail/temp/` copy, and after the run the agent reports the original
+  `file:line` risk and recommends the real fix.
