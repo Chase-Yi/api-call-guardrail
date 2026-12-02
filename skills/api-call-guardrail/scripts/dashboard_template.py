@@ -243,10 +243,12 @@ def load_registry(root: Path) -> Dict[str, Any]:
         policy = {}
     scan_raw = raw.get("scan")
     scan = scan_raw if isinstance(scan_raw, dict) else {}
+    agent_tool_raw = raw.get("agent_tool_calls")
     return {
         "present": registry_path(root).is_file(),
         "keys": key_map,
         "api_calls": api_map,
+        "agent_tool_calls": agent_tool_raw if isinstance(agent_tool_raw, list) else [],
         "policy": policy,
         "scan": {
             "last_scan_at": str(scan.get("last_scan_at") or ""),
@@ -521,8 +523,18 @@ def scan_review_status(root: Path, scan: Dict[str, Any], api_calls: Dict[str, Di
     return False, ""
 
 
-def read_agent_tool_scan(root: Path, scan: Dict[str, Any]) -> Dict[str, Any]:
-    """Summarize the latest agent tool-loop scan for the dashboard."""
+def read_agent_tool_scan(
+    root: Path,
+    scan: Dict[str, Any],
+    registry: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Summarize the latest agent tool-loop scan for the dashboard.
+
+    Findings come from the scan report and from the registry. The registry copy
+    matters because the agent may have to explore the code by hand when the
+    scanner cannot resolve a hand-written dispatcher; those manual findings are
+    stored in ``registry.agent_tool_calls`` and must still reach the dashboard.
+    """
     result: Dict[str, Any] = {
         "status": str(scan.get("agent_tool_status") or "missing"),
         "sites": int(scan.get("agent_tool_sites") or 0),
@@ -531,38 +543,100 @@ def read_agent_tool_scan(root: Path, scan: Dict[str, Any]) -> Dict[str, Any]:
         "tool_definitions": int(scan.get("agent_tool_definitions") or 0),
         "paid_definitions": int(scan.get("agent_tool_paid_definitions") or 0),
         "findings": [],
+        "has_findings": False,
+        "highest_risk": "",
+        "manual_findings": 0,
     }
-    report_value = str(scan.get("report") or "")
-    if not report_value:
-        return result
-    try:
-        payload = json.loads((root / report_value).read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return result
-    tool_block = payload.get("agent_tool_calls") if isinstance(payload, dict) else None
-    if not isinstance(tool_block, dict):
-        return result
     findings: List[Dict[str, Any]] = []
-    for site in (tool_block.get("sites") or [])[:20]:
-        if not isinstance(site, dict):
-            continue
-        limit = site.get("limit") if isinstance(site.get("limit"), dict) else {}
-        paid = site.get("paid_tools_only") if isinstance(site.get("paid_tools_only"), list) else []
-        findings.append({
-            "file": str(site.get("file_display") or ""),
-            "line": site.get("line"),
-            "framework": str(site.get("framework") or "unknown"),
-            "enclosing": str(site.get("enclosing") or ""),
-            "limit_status": str(limit.get("status") or "unknown"),
-            "limit_name": str(limit.get("name") or ""),
-            "limit_value": limit.get("value"),
-            "risk": str(site.get("risk") or "UNKNOWN").upper(),
-            "paid_tools": [
-                str(tool.get("name") or "")
-                for tool in paid if isinstance(tool, dict)
-            ][:8],
-        })
+    seen: set = set()
+    report_value = str(scan.get("report") or "")
+    payload: Any = None
+    if report_value:
+        try:
+            payload = json.loads((root / report_value).read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            payload = None
+    tool_block = payload.get("agent_tool_calls") if isinstance(payload, dict) else None
+    if isinstance(tool_block, dict):
+        for site in (tool_block.get("sites") or [])[:20]:
+            if not isinstance(site, dict):
+                continue
+            limit = site.get("limit") if isinstance(site.get("limit"), dict) else {}
+            paid = site.get("paid_tools_only") if isinstance(site.get("paid_tools_only"), list) else []
+            file_display = str(site.get("file_display") or "")
+            findings.append({
+                "file": file_display,
+                "line": site.get("line"),
+                "framework": str(site.get("framework") or "unknown"),
+                "enclosing": str(site.get("enclosing") or ""),
+                "limit_status": str(limit.get("status") or "unknown"),
+                "limit_name": str(limit.get("name") or ""),
+                "limit_value": limit.get("value"),
+                "risk": str(site.get("risk") or "UNKNOWN").upper(),
+                "paid_tools": [
+                    str(tool.get("name") or "")
+                    for tool in paid if isinstance(tool, dict)
+                ][:8],
+                "source": "scan",
+                "evidence": "",
+            })
+            seen.add(f"{file_display}:{site.get('line')}")
+    registry_findings = (registry or {}).get("agent_tool_calls")
+    manual = 0
+    if isinstance(registry_findings, list):
+        for item in registry_findings:
+            if not isinstance(item, dict):
+                continue
+            loop = str(item.get("loop") or "")
+            key = loop.strip()
+            if key and key in seen:
+                continue
+            limit = item.get("limit") if isinstance(item.get("limit"), dict) else {}
+            paid_names = item.get("paid_tools") if isinstance(item.get("paid_tools"), list) else []
+            file_display = loop.rsplit(":", 1)[0] if ":" in loop else loop
+            try:
+                line_value: Any = int(loop.rsplit(":", 1)[1]) if ":" in loop else None
+            except (IndexError, ValueError):
+                line_value = None
+            findings.append({
+                "file": file_display,
+                "line": line_value,
+                "framework": str(item.get("framework") or "unknown"),
+                "enclosing": str(item.get("enclosing") or ""),
+                "limit_status": str(limit.get("status") or "unknown"),
+                "limit_name": str(limit.get("name") or ""),
+                "limit_value": limit.get("value"),
+                "risk": str(item.get("risk") or "UNKNOWN").upper(),
+                "paid_tools": paid_names[:8],
+                "paid_calls_without_limit": [
+                    str(name) for name in (item.get("paid_calls_without_limit") or [])[:8]
+                ],
+                "source": "manual",
+                "evidence": str(item.get("evidence") or "")[:400],
+            })
+            if key:
+                seen.add(key)
+            manual += 1
     result["findings"] = findings
+    result["has_findings"] = bool(findings)
+    result["manual_findings"] = manual
+    if findings:
+        result["sites"] = max(result["sites"], len(findings))
+        result["unbounded"] = max(
+            result["unbounded"],
+            sum(1 for f in findings if f.get("limit_status") == "unbounded"),
+        )
+        result["paid_without_limit"] = max(
+            result["paid_without_limit"],
+            sum(1 for f in findings if f.get("paid_calls_without_limit")),
+        )
+        if result["status"] in {"missing", "ok"} and manual:
+            result["status"] = "manual"
+    risks = [str(item.get("risk") or "UNKNOWN").upper() for item in findings]
+    result["highest_risk"] = (
+        min(risks, key=lambda risk: RISK_ORDER.get(risk, RISK_ORDER["UNKNOWN"]))
+        if risks else ""
+    )
     return result
 
 
@@ -663,6 +737,32 @@ def build_state(
     scan_state = dict(registry["scan"])
     scan_state["stale"] = scan_stale
     scan_state["stale_reason"] = scan_stale_reason
+    agent_tool_scan = read_agent_tool_scan(root, scan_state, registry)
+    tool_tab_required = bool(agent_tool_scan.get("findings")) or int(tool_usage.get("total") or 0) > 0
+    for row in rows:
+        api_type_lower = row["type"].lower()
+        llm_like = (
+            row["pricing_mode"] == "llm_tokens"
+            or api_type_lower.startswith(("llm", "openai", "anthropic", "agent", "chat"))
+            or "completion" in api_type_lower
+        )
+        row["tool_calls_applicable"] = bool(llm_like and tool_tab_required)
+        row["agent_tool_risk"] = (
+            str(agent_tool_scan.get("highest_risk") or "") if row["tool_calls_applicable"] else ""
+        )
+        if not row["tool_calls_applicable"]:
+            row["agent_tool_note"] = ""
+        elif any(
+            row["type"] in (finding.get("paid_calls_without_limit") or [])
+            for finding in agent_tool_scan.get("findings", [])
+        ):
+            row["agent_tool_note"] = "tool loop without an explicit limit"
+        elif int(agent_tool_scan.get("paid_without_limit") or 0) > 0:
+            row["agent_tool_note"] = "tool loop without an explicit limit"
+        elif agent_tool_scan.get("findings"):
+            row["agent_tool_note"] = "bounded tool loop"
+        else:
+            row["agent_tool_note"] = "tool calls recorded; no loop finding"
     return {
         "day": day,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -680,7 +780,8 @@ def build_state(
         "scan": scan_state,
         "tool_calls": tool_usage,
         "tool_ledger_present": bool(tool_usage.get("ledger_present")),
-        "agent_tool_scan": read_agent_tool_scan(root, scan_state),
+        "agent_tool_scan": agent_tool_scan,
+        "tool_tab_required": tool_tab_required,
     }
 
 
@@ -849,6 +950,29 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .pill.unknown{background:rgba(255,255,255,.06);color:var(--fg2);border:1px solid var(--glass-line)}
   .chip{display:inline-block;border-radius:7px;padding:2px 7px;margin:1px 2px;font-size:10.5px;
         background:rgba(0,246,255,.08);border:1px solid rgba(0,246,255,.22);color:var(--accent3)}
+  .panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+  .panel-head h2{margin:0}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap}
+  .tab{border:1px solid var(--line);background:rgba(255,255,255,.035);color:var(--fg2);
+       border-radius:999px;padding:6px 12px;font-size:11.5px;font-weight:700;letter-spacing:.03em;
+       transition:border-color .18s ease,background .18s ease,color .18s ease}
+  .tab:hover{border-color:var(--line2);color:var(--fg)}
+  .tab.active{background:rgba(0,246,255,.12);border-color:var(--line2);color:var(--accent);box-shadow:0 0 16px rgba(0,246,255,.14)}
+  .tab-badge{display:inline-block;margin-left:5px;border-radius:999px;padding:0 6px;
+             background:rgba(0,246,255,.16);color:var(--accent);font-size:10px}
+  .tool-link{cursor:pointer;border:1px solid rgba(0,246,255,.28);background:rgba(0,246,255,.08);
+             color:var(--accent3);border-radius:7px;padding:2px 7px;font:inherit;font-size:10.5px;
+             margin-top:4px;display:inline-flex;align-items:center;gap:5px}
+  .tool-link:hover{border-color:var(--accent);color:var(--accent)}
+  .mini-dot{width:7px;height:7px;border-radius:50%;background:var(--fg3);display:inline-block}
+  .mini-dot.critical{background:var(--bad)}.mini-dot.high{background:#ffc08a}
+  .mini-dot.medium{background:var(--warn)}.mini-dot.low,.mini-dot.ok{background:var(--accent)}
+  .tool-table{min-width:820px}
+  .tool-table th:nth-child(1){width:26%}
+  .tool-table th:nth-child(2){width:22%}
+  .tool-table th:nth-child(3){width:18%}
+  .tool-table th:nth-child(4){width:14%}
+  .tool-table th:nth-child(5){width:20%}
   .env{color:var(--fg2);font-size:11px}.env.production{color:#ff9aaa}.env.test{color:var(--accent3)}
   .risk-reason{max-width:420px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
     overflow:hidden;overflow-wrap:anywhere;line-height:1.35}
@@ -927,31 +1051,37 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="card" id="costCard"><div class="k" id="costLabel">estimated cost · selected day</div><div class="v" id="cost">—</div><div class="m" id="costNote">Unknown until a price is supplied</div></div>
   <div class="card"><div class="k">API types in view</div><div class="v" id="types">—</div><div class="m">registered types plus any ledger type</div></div>
   <div class="card"><div class="k">execution hard cap</div><div class="v">100</div><div class="m">calls per process · exit 101 · cannot be raised</div></div>
-  <div class="card"><div class="k">tool calls · selected day</div><div class="v" id="toolCalls">—</div><div class="m" id="toolCallsNote">separate ledger · 100 per process · exit 102</div></div>
-  <div class="card"><div class="k">agent tool loops</div><div class="v" id="toolLoops">—</div><div class="m" id="toolLoopsNote">tool-loop scan unavailable</div></div>
+  <div class="card"><div class="k">tool calls · selected day</div><div class="v" id="toolCalls">—</div><div class="m" id="toolCallsNote">inside the LLM tool calls tab · 100 per process · exit 102</div></div>
   <div class="card"><div class="k">last code scan</div><div class="v" id="scanTime">—</div><div class="m" id="scanNote">scan status unavailable</div></div>
   <div class="card"><div class="k">dashboard</div><div class="v" id="clock">—</div><div class="m">127.0.0.1 only · no external requests</div></div>
 </div>
 <div class="panel">
-  <h2>Daily API call totals</h2>
-  <div class="panel-note">One row per API type on wide screens; one full-width card per type when the view is narrow or zoomed.</div>
-  <div class="tablewrap">
-    <table>
-      <thead><tr><th>API type</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th>unit price</th><th class="num" id="costHead">estimated cost · selected day</th><th>core call logic</th></tr></thead>
-      <tbody id="rows"><tr class="empty-row"><td colspan="7" class="empty">waiting for the first record…</td></tr></tbody>
-    </table>
+  <div class="panel-head">
+    <h2>Daily API call totals</h2>
+    <div class="tabs" role="tablist" aria-label="Call views">
+      <button class="tab active" id="tab-api" type="button" role="tab" aria-selected="true" aria-controls="view-api" tabindex="0">API calls</button>
+      <button class="tab" id="tab-tools" type="button" role="tab" aria-selected="false" aria-controls="view-tools" tabindex="-1" hidden>LLM tool calls <span class="tab-badge" id="toolTabBadge">0</span></button>
+    </div>
   </div>
-</div>
-<div class="panel">
-  <h2>Agent tool-call loop scan</h2>
-  <div class="panel-note">Every paid tool must have an explicit loop/tool-call limit. The instrumented copy also hard-stops at 100 tool calls per process (exit 102).</div>
-  <div class="tablewrap">
-    <table>
-      <thead><tr><th>tool loop</th><th>framework</th><th>limit</th><th>risk</th><th>paid tools reachable</th></tr></thead>
-      <tbody id="toolRows"><tr class="empty-row"><td colspan="5" class="empty">no agent tool-loop scan recorded yet</td></tr></tbody>
-    </table>
+  <div id="view-api" role="tabpanel" aria-labelledby="tab-api">
+    <div class="panel-note">One row per API type on wide screens; one full-width card per type when the view is narrow or zoomed. An LLM row with agent tool calls carries a <strong>tool calls</strong> link to the dedicated risk sub-tab.</div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>API type</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th>unit price</th><th class="num" id="costHead">estimated cost · selected day</th><th>core call logic</th></tr></thead>
+        <tbody id="rows"><tr class="empty-row"><td colspan="7" class="empty">waiting for the first record…</td></tr></tbody>
+      </table>
+    </div>
   </div>
-  <div class="panel-note" id="toolCounts">Tool calls by name: —</div>
+  <div id="view-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
+    <div class="panel-note" id="toolRiskNote">No LLM tool-call data recorded for this project yet.</div>
+    <div class="tablewrap">
+      <table class="tool-table">
+        <thead><tr><th>tool loop</th><th>framework</th><th>limit</th><th>risk</th><th>paid tools reachable</th></tr></thead>
+        <tbody id="toolRows"><tr class="empty-row"><td colspan="5" class="empty">no agent tool-loop scan recorded yet</td></tr></tbody>
+      </table>
+    </div>
+    <div class="panel-note" id="toolCounts">Tool calls by name: —</div>
+  </div>
 </div>
 <footer>Daily cumulative counts, not per-run totals. Every instrumented execution is hard-stopped at 100 API attempts (exit 101) and 100 tool calls (exit 102), even when more calls were approved. The dashboard reads only the local ledgers; it does not call vendors or send data anywhere.</footer>
 <script>
@@ -960,6 +1090,28 @@ const params = new URLSearchParams(location.search);
 let selectedDay = DAY_RE.test(params.get("day") || "") ? params.get("day") : "";
 const daySelect = document.getElementById("day");
 const live = document.getElementById("live");
+const tabApi = document.getElementById("tab-api");
+const tabTools = document.getElementById("tab-tools");
+const viewApi = document.getElementById("view-api");
+const viewTools = document.getElementById("view-tools");
+let tabInitialized = false;
+function setTab(name){
+  const tools = name === "tools" && !tabTools.hidden;
+  tabApi.classList.toggle("active", !tools);
+  tabTools.classList.toggle("active", tools);
+  tabApi.setAttribute("aria-selected", String(!tools));
+  tabTools.setAttribute("aria-selected", String(tools));
+  tabApi.tabIndex = tools ? -1 : 0;
+  tabTools.tabIndex = tools ? 0 : -1;
+  viewApi.hidden = tools;
+  viewTools.hidden = !tools;
+}
+tabApi.addEventListener("click", () => setTab("api"));
+tabTools.addEventListener("click", () => setTab("tools"));
+document.getElementById("rows").addEventListener("click", (event) => {
+  const link = event.target.closest ? event.target.closest("[data-tool-tab]") : null;
+  if (link) setTab("tools");
+});
 function localDay(){const d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");}
 function esc(s){return String(s===undefined||s===null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function renderDays(days, selected){
@@ -1011,22 +1163,43 @@ function render(d){
   const scanClock = scanStamp ? scanStamp.slice(11, 16) + " · " : "";
   document.getElementById("scanNote").textContent = scan.stale ? (scanClock + (scan.stale_reason || "scan is stale")) : `${scanClock}status ${scan.status || "missing"} · ${scan.candidate_count ?? 0} candidates`;
   const toolCalls = d.tool_calls || {};
+  const agentTool = d.agent_tool_scan || {};
+  const toolTabRequired = Boolean(d.tool_tab_required);
+  tabTools.hidden = !toolTabRequired;
   document.getElementById("toolCalls").textContent = num(toolCalls.total || 0);
-  document.getElementById("toolCallsNote").textContent = toolCalls.ledger_present ? "separate ledger · 100 per process · exit 102" : "no tool-call ledger for this day";
+  document.getElementById("toolCallsNote").textContent = toolTabRequired
+    ? `${num(agentTool.sites || 0)} loops · ${num(agentTool.unbounded || 0)} unbounded · inside the LLM tool calls tab`
+    : "no LLM tool-call data · 100 per process · exit 102";
+  document.getElementById("toolTabBadge").textContent = num(toolCalls.total || agentTool.sites || 0);
   const toolNames = Array.isArray(toolCalls.tools) ? toolCalls.tools : [];
   document.getElementById("toolCounts").textContent = toolNames.length
     ? "Tool calls by name: " + toolNames.map((item) => `${item.name} ${num(item.calls)}`).join(" · ")
     : "Tool calls by name: —";
-  const agentTool = d.agent_tool_scan || {};
-  document.getElementById("toolLoops").textContent = num(agentTool.sites || 0);
-  document.getElementById("toolLoopsNote").textContent = `${num(agentTool.unbounded || 0)} unbounded · ${num(agentTool.paid_without_limit || 0)} paid without limit · ${num(agentTool.paid_definitions || 0)} paid tools`;
+  const highestToolRisk = String(agentTool.highest_risk || "").toUpperCase();
+  const manualCount = num(agentTool.manual_findings || 0);
+  const manualNote = manualCount > 0 ? ` ${manualCount} of them came from manual code review (the scanner could not resolve the dispatcher).` : "";
+  if (agentTool.paid_without_limit > 0) {
+    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "high")}">${esc(highestToolRisk || "HIGH")}</span> ${num(agentTool.paid_without_limit)} paid tool loop(s) have no explicit limit.${esc(manualNote)} Add max steps/turns/tool calls and keep the 100-tool-call monitor (exit 102).`;
+  } else if (agentTool.has_findings) {
+    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "low")}">${esc(highestToolRisk || "LOW")}</span> ${num(agentTool.sites)} agent tool loop(s) found; every paid tool must keep an explicit limit.${esc(manualNote)} The instrumented copy still stops at 100 tool calls (exit 102).`;
+  } else {
+    document.getElementById("toolRiskNote").textContent = toolNames.length
+      ? `Tool calls recorded (${num(toolCalls.total || 0)}), but the latest scan found no agent loop. Inspect the scan report before running.`
+      : "No LLM tool-call data recorded for this project yet.";
+  }
+  if (!tabInitialized) {
+    tabInitialized = true;
+    setTab(location.hash === "#tool-calls" && toolTabRequired ? "tools" : "api");
+  } else if (tabTools.hidden) {
+    setTab("api");
+  }
   const sub = `day ${d.day} · ${d.total_calls.toLocaleString()} actual attempts`;
   document.getElementById("sub").textContent = d.registry_present ? sub : sub + " · registry.json not found";
   const banners=[];
   if(!d.registry_present) banners.push("The project record is missing. Run the guardrail onboarding before using counts.");
   if(!d.ledger_present) banners.push("No ledger for this day yet. Instrumented calls will create it.");
   if(scan.stale) banners.push(`Code scan is stale: ${scan.stale_reason || "run the pre-run scan"}.`);
-  if(agentTool.status && !["ok", "missing"].includes(agentTool.status)) banners.push(`Agent tool-loop scan is ${agentTool.status}; inspect the scan report before running.`);
+  if(agentTool.status && !["ok", "missing", "manual"].includes(agentTool.status)) banners.push(`Agent tool-loop scan is ${agentTool.status}; inspect the scan report before running.`);
   if(Number(agentTool.paid_without_limit || 0) > 0) banners.push(`${agentTool.paid_without_limit} paid tool loop(s) have no confirmed limit. Add max steps/turns/tool calls before running; the instrumented copy still enforces 100 tool calls (exit 102).`);
   const stale = d.rows.filter((r) => r.risk_stale).map((r) => r.type);
   if(stale.length) banners.push(`Risk review is stale for: ${stale.join(", ")}. Re-read the current code and update registry before running.`);
@@ -1038,7 +1211,7 @@ function render(d){
   } else {
     toolBody.innerHTML = findings.map((f) => `<tr>
       <td class="mono" data-label="Tool loop">${esc(f.file)}:${esc(f.line)}<div class="env">${esc(f.enclosing || "module")}</div></td>
-      <td data-label="Framework">${esc(f.framework)}</td>
+      <td data-label="Framework">${esc(f.framework)}${f.source === "manual" ? '<div class="env">manual code review</div>' : ""}</td>
       <td data-label="Limit"><span class="pill ${f.limit_status === "bounded" || f.limit_status === "bounded-by-loop" ? "low" : "high"}">${esc(f.limit_status)}</span>${f.limit_name ? `<div class="env">${esc(f.limit_name)}${f.limit_value === null || f.limit_value === undefined ? "" : "=" + esc(f.limit_value)}</div>` : ""}</td>
       <td data-label="Risk"><span class="pill ${riskClass(f.risk)}">${esc(f.risk)}</span></td>
       <td data-label="Paid tools">${Array.isArray(f.paid_tools) && f.paid_tools.length ? f.paid_tools.map((name) => `<span class="chip">${esc(name)}</span>`).join(" ") : "<span class=\"env\">none resolved</span>"}</td>
@@ -1047,7 +1220,7 @@ function render(d){
   const body=document.getElementById("rows");
   if(!d.rows.length){body.innerHTML='<tr class="empty-row"><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
   body.innerHTML=d.rows.map(r=>`<tr>
-    <td class="mono" data-label="API type">${esc(r.type)}</td>
+    <td class="mono" data-label="API type">${esc(r.type)}${r.tool_calls_applicable?`<div><button type="button" class="tool-link" data-tool-tab="1" title="Open the LLM tool calls risk sub-tab">tool calls <span class="mini-dot ${riskClass(r.agent_tool_risk)}"></span></button></div>`:""}${r.agent_tool_note?`<div class="env">${esc(r.agent_tool_note)}</div>`:""}</td>
     <td data-label="Risk"><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env risk-reason" title="${esc(r.risk_reason)}">${esc(r.risk_reason)}</div>`:""}<div class="env">${r.risk_reviewed_at?`reviewed ${esc(r.risk_reviewed_at)}`:"risk review time missing"}</div>${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}</td>
     <td data-label="Key / environment">${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
     <td class="num" data-label="Calls">${num(r.calls)}${tokenLabel(r)}</td>
@@ -1097,7 +1270,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.16.0"
+    server_version = "api-call-guardrail/2.17.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

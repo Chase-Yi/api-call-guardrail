@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dedicated E2E for the v2.16.0 features.
+"""Dedicated E2E for the v2.16.0 and v2.17.0 features.
 
 Run from the repository root (it may use the network on a fresh checkout to
 install the pinned scan toolchain):
@@ -18,7 +18,12 @@ Covers:
   * the no-change incremental pre-run scan does not erase tool-loop findings;
   * the runtime tool-call monitor: 250 attempts -> exactly 100 rows, exit 102,
     separate .tools.jsonl ledger, no API ledger;
-  * the dashboard state exposes tool-call totals and agent tool-loop findings.
+  * the user-supplied price book: per-call and per-token prices, an "unknown"
+    answer that stores null and points at the project owner, updates with
+    history, and no network access;
+  * the dashboard state exposes tool-call totals and agent tool-loop findings,
+    and renders them inside one panel as an "LLM tool calls" sub-tab (no
+    separate tool-call panel).
 """
 
 from __future__ import annotations
@@ -144,17 +149,33 @@ def write_fixture(root: Path, *, bounded: bool = False) -> None:
     registry = {
         "version": 1,
         "project": "agent-fixture",
-        "keys": [{"name": "VENDOR_API_KEY", "environment": "test", "declared_at": ".env:1"}],
-        "api_calls": [{
-            "type": "vendor::orders",
-            "core_logic": "src/tools.py:4",
-            "risk": "LOW",
-            "risk_reason": "one call",
-            "risk_reviewed_at": now,
-            "risk_evidence": {"files": ["src/tools.py", "src/agent.py"]},
-            "key": "VENDOR_API_KEY",
-            "price": None,
-        }],
+        "keys": [
+            {"name": "VENDOR_API_KEY", "environment": "test", "declared_at": ".env:1"},
+            {"name": "LLM_API_KEY", "environment": "test", "declared_at": ".env:2"},
+        ],
+        "api_calls": [
+            {
+                "type": "vendor::orders",
+                "core_logic": "src/tools.py:4",
+                "risk": "LOW",
+                "risk_reason": "one call",
+                "risk_reviewed_at": now,
+                "risk_evidence": {"files": ["src/tools.py", "src/agent.py"]},
+                "key": "VENDOR_API_KEY",
+                "price": None,
+            },
+            {
+                "type": "llm::chat_completion",
+                "pricing_mode": "llm_tokens",
+                "core_logic": "src/agent.py:13",
+                "risk": "CRITICAL",
+                "risk_reason": "the agent loop calls the model on every turn",
+                "risk_reviewed_at": now,
+                "risk_evidence": {"files": ["src/agent.py"]},
+                "key": "LLM_API_KEY",
+                "price": None,
+            },
+        ],
         "policy": {"require_scan_before_every_run": True},
     }
     (root / ".api-guardrail" / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
@@ -284,7 +305,44 @@ def check_full_initialization() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 3. Runtime tool-call monitor
+# 3. User-supplied price book
+# ---------------------------------------------------------------------------
+def check_price_book(root: Path) -> None:
+    price_book = SCRIPTS / "price_book.py"
+    result = run([PY, str(price_book), "set", "--root", str(root),
+                  "--type", "vendor::orders", "--amount", "0.12", "--unit", "CNY", "--json"], root)
+    require(result.returncode == 0, "price book sets a per-call price", result.stderr[-800:])
+    result = run([PY, str(price_book), "set", "--root", str(root),
+                  "--type", "llm::chat_completion", "--mode", "llm_tokens", "--unit", "USD",
+                  "--input-per-million", "0.5", "--output-per-million", "1.5", "--json"], root)
+    require(result.returncode == 0, "price book sets LLM token rates", result.stderr[-800:])
+    result = run([PY, str(price_book), "unknown", "--root", str(root),
+                  "--type", "vendor::orders", "--json"], root)
+    require(result.returncode == 0, "price book records an unknown answer", result.stderr[-800:])
+    unknown = json.loads(result.stdout)
+    require(unknown["price"] is None, "unknown price is stored as null")
+    require(
+        unknown["price_discovery"]["recommended_ask_project_owner"] is True,
+        "unknown price recommends the project manager/owner",
+    )
+    result = run([PY, str(price_book), "set", "--root", str(root),
+                  "--type", "vendor::orders", "--amount", "0.15", "--unit", "CNY", "--json"], root)
+    require(result.returncode == 0, "price book updates the price", result.stderr[-800:])
+    updated = json.loads(result.stdout)
+    require(updated["price_history_count"] == 3, "price book keeps a history of changes")
+    result = run([PY, str(price_book), "show", "--root", str(root), "--json"], root)
+    require(result.returncode == 0, "price book show exits 0", result.stderr[-800:])
+    shown = json.loads(result.stdout)
+    types = {item["type"]: item for item in shown["api_types"]}
+    require(types["vendor::orders"]["price"]["amount"] == 0.15, "price book shows the updated price")
+    require(
+        types["llm::chat_completion"]["price"]["input_per_million"] == 0.5,
+        "price book shows the token price",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Runtime tool-call monitor
 # ---------------------------------------------------------------------------
 def check_tool_counter(root: Path) -> None:
     script = root / "run_tools.py"
@@ -359,6 +417,19 @@ def check_dashboard(root: Path) -> None:
             state["tool_calls"]["tools"][0]["name"] == "fetch_orders",
             "dashboard groups tool calls by name",
         )
+        require(state["tool_tab_required"] is True, "dashboard enables the LLM tool-calls sub-tab")
+        llm_rows = [row for row in state["rows"] if row["type"] == "llm::chat_completion"]
+        require(len(llm_rows) == 1, "dashboard has the LLM API row")
+        require(
+            llm_rows[0]["tool_calls_applicable"] is True,
+            "LLM API row links to the tool-calls sub-tab",
+        )
+        vendor_rows = [row for row in state["rows"] if row["type"] == "vendor::orders"]
+        require(len(vendor_rows) == 1, "dashboard has the vendor API row")
+        require(
+            vendor_rows[0]["priced"] is True and vendor_rows[0]["price_amount"] == 0.15,
+            "dashboard reads the user-supplied price book",
+        )
         require(state["agent_tool_scan"]["status"] == "ok", "dashboard shows the tool-loop status")
         require(
             state["agent_tool_scan"]["paid_without_limit"] >= 1,
@@ -367,6 +438,57 @@ def check_dashboard(root: Path) -> None:
         require(
             any(finding["limit_status"] == "unbounded" for finding in state["agent_tool_scan"]["findings"]),
             "dashboard lists the unbounded loop",
+        )
+        with OPENER.open(f"http://127.0.0.1:{port}/", timeout=3) as response:
+            html = response.read().decode("utf-8")
+        require('id="tab-tools"' in html, "dashboard HTML has the LLM tool-calls sub-tab")
+        require('role="tablist"' in html, "dashboard HTML has a tab list")
+        require("data-tool-tab" in html, "dashboard HTML links an LLM row to the sub-tab")
+        require("Agent tool-call loop scan" not in html, "tool calls are not a separate dashboard panel")
+
+        # A manual (agent-explored) tool loop lives only in the registry; the sub-tab must
+        # still open and carry its risk.
+        registry_file = root / ".api-guardrail" / "registry.json"
+        registry_doc = json.loads(registry_file.read_text(encoding="utf-8-sig"))
+        manual_registry = dict(registry_doc)
+        manual_registry["agent_tool_calls"] = [
+            {
+                "loop": "src/handwritten_agent.py:41",
+                "framework": "openai-chat-completions (hand-written dispatcher)",
+                "enclosing": "run_agent",
+                "limit": {"status": "unbounded", "name": None, "value": None},
+                "paid_tools": ["fetch_orders"],
+                "paid_calls_without_limit": ["llm::chat_completion"],
+                "risk": "CRITICAL",
+                "found_by": ["manual"],
+                "evidence": "scanner reported no site; hand-written dispatcher",
+            }
+        ]
+        manual_registry["scan"] = dict(registry_doc.get("scan") or {})
+        for field in ("agent_tool_sites", "agent_tool_unbounded", "agent_tool_paid_without_limit"):
+            manual_registry["scan"][field] = 0
+        registry_file.write_text(json.dumps(manual_registry, indent=2), encoding="utf-8")
+        with OPENER.open(f"http://127.0.0.1:{port}/api/state", timeout=3) as response:
+            manual_state = json.loads(response.read().decode("utf-8"))
+        require(
+            manual_state["tool_tab_required"] is True,
+            "a manual tool loop keeps the LLM tool-calls sub-tab open",
+        )
+        require(
+            manual_state["agent_tool_scan"]["manual_findings"] == 1,
+            "dashboard counts the manual tool loop",
+        )
+        require(
+            manual_state["agent_tool_scan"]["highest_risk"] == "CRITICAL",
+            "dashboard keeps the manual tool-loop risk",
+        )
+        require(
+            any(finding.get("source") == "manual" for finding in manual_state["agent_tool_scan"]["findings"]),
+            "dashboard lists the manual tool loop",
+        )
+        require(
+            all(row["tool_calls_applicable"] for row in manual_state["rows"] if row["type"] == "llm::chat_completion"),
+            "manual tool loop still links the LLM API row",
         )
     finally:
         process.terminate()
@@ -396,10 +518,11 @@ def check_bounded_fixture() -> None:
 
 
 def main() -> int:
-    print("api-call-guardrail new-feature e2e (v2.16.0)")
+    print("api-call-guardrail new-feature e2e (v2.17.0)")
     check_policy_only()
     fixture = check_full_initialization()
     try:
+        check_price_book(fixture["root"])
         check_tool_counter(fixture["root"])
         check_dashboard(fixture["root"])
     finally:

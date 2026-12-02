@@ -7,16 +7,20 @@ description: >
   mode (full initialization vs policy-only) through the question tool before any setup. In
   full mode, install and run mandatory Python AST + regex, TypeScript/JavaScript AST + regex,
   Semgrep, and AI-agent tool-loop scans; cross-validate call evidence; find API keys, call
-  types, core logic, duplicate/wasteful calls, and risk; find agent tool handlers that make
-  paid API calls and require an explicit loop/tool-call limit for each; write the standing
-  process only to the current project's agent memory document (never user-global memory);
-  estimate calls from the actual invocation parameters and hard-stop every instrumented
-  execution at 100 API attempts (exit code 101) and 100 tool calls (exit code 102); require a
-  fresh pre-run incremental scan and explicit confirmation before every execution; force-open
-  the local daily dashboard in a browser after every execution; and report actual daily call
-  and tool-call totals.
+  types, core logic, duplicate/wasteful calls, and risk; classify the project (API-only,
+  agent-tool-only, both, neither), choose the scan channels, and manually explore the codebase
+  when a scanner is uncertain or unsupported; find agent tool handlers that make paid API calls
+  and require an explicit loop/tool-call limit for each; ask every API-type price once at
+  onboarding, store it in the project registry, never ask again before every run, update it
+  only from user-supplied information (never search for prices), and recommend asking the
+  project manager when the user answers unknown; write the standing process only to the
+  current project's agent memory document (never user-global memory); estimate calls from the
+  actual invocation parameters and hard-stop every instrumented execution at 100 API attempts
+  (exit code 101) and 100 tool calls (exit code 102); require a fresh pre-run incremental scan
+  and explicit confirmation before every execution; force-open the local daily dashboard in a
+  browser after every execution; and report actual daily call and tool-call totals.
 license: MIT
-version: 2.16.0
+version: 2.17.0
 ---
 
 # API Call Guardrail
@@ -90,6 +94,28 @@ version: 2.16.0
 > prose in a normal reply. Only when the host has no such tool may you ask a direct question
 > and stop. Full rules are in "Asking the user — use the host's question tool" below.
 >
+> **PRICE LIFECYCLE GATE — ASK ONCE, STORE LOCALLY, UPDATE FROM THE USER.**
+>
+> Prices are user-supplied facts. Never browse, search, or infer a price from the internet,
+> vendor documentation, an invoice, or another project. Never fill an unknown price yourself.
+>
+> 1. In full initialization, after the initial scan, ask **once per distinct API type** for
+>    its price: per-call amount + unit, or input/output token rates + unit. Offer `Unknown`
+>    as a complete answer.
+> 2. Store the answer in the project's local `.api-guardrail/registry.json` under
+>    `api_calls[].price` and `price_discovery`; use `scripts/price_book.py set` /
+>    `unknown` or merge the same fields. That file is the price book for later sessions.
+> 3. **Never ask the price again before every run.** Before a run, read the stored price.
+>    Ask again only when (a) a new API type appears, (b) the user says the price changed or
+>    supplies a new price, or (c) the stored answer is unknown and the user now knows it. A
+>    user update is merged immediately into the registry and dashboard; do not rerun the
+>    program just to price it.
+> 4. On the **first unknown answer**, record `price: null`, `price_known: false`, and
+>    `price_discovery.response: "unknown"`, and recommend that the user ask the project
+>    manager/owner for the real unit price. Show `Unknown` in cost fields and continue; a
+>    missing price never blocks a run.
+> 5. If the user does not know, force `unknown`; never search, estimate, or invent.
+>
 > **ENV FILE ACCESS — NAMES ONLY THROUGH THE SKILL FUNCTION.**
 >
 > Never open, `cat`, grep, diff, copy, or paste `.env`, `.env.*`, a secret-manager export, or a
@@ -160,6 +186,37 @@ version: 2.16.0
 >    bound). Never present the temporary-copy cap as a fix of the original.
 > 5. In policy-only mode, state the finding and recommended bound; do not install or run
 >    the monitor.
+>
+> **PROJECT CLASSIFICATION & TOOL SELECTION — DECIDE, SCAN, THEN EXPLORE.**
+>
+> In full initialization, before scanning, classify what the project needs:
+>
+> | Classification | Meaning | Channels |
+> |---|---|---|
+> | `api-only` | Paid outbound API calls, no agent tool loop. | API AST/regex + Semgrep; the tool scanner should report 0 loops. |
+> | `agent-tool-only` | Agent tool loops whose tools do not call paid APIs; the model call itself may still be paid. | Tool scanner + API scanners for the model client. |
+> | `both` | Agent tool loops plus paid API calls in tools or elsewhere. | All channels; combine API and tool-loop risk. |
+> | `neither` | No paid call or agent tool loop found. | All channels report none; say so with evidence and do not instrument. |
+>
+> 1. Always run the orchestrator `scan_api_calls.py`; it runs the Python AST/regex,
+>    TypeScript/JavaScript AST/regex, Semgrep, and agent tool-loop channels. Never run only
+>    one channel because you assume the others are irrelevant.
+> 2. Choose which findings need monitoring. An agent loop always needs the tool-loop check;
+>    every outbound paid call, including the model request inside the loop, needs the
+>    API-call check.
+> 3. If a scanner is uncertain, unsupported, finds nothing, or the framework/dispatcher is
+>    generated or hidden, **explore the codebase yourself**: entrypoints, agent
+>    construction, tool registry/dispatch, model client, SDK wrappers, language-server
+>    definitions/references, lockfiles, and one end-to-end model → tool → model trace.
+>    Record manual findings with `found_by: ["manual"]`, the evidence, and a confidence.
+>    A scanner miss is not proof of absence, and a regex hit is not proof of a call.
+> 4. Record the decision in `.api-guardrail/registry.json` under
+>    `project_classification` (classification, needs_api_call_monitoring,
+>    needs_agent_tool_call_monitoring, reason, channels_used, manual_exploration,
+>    decided_at).
+> 5. Do not instrument or run when the classification is `neither`; report the evidence. Do
+>    not claim coverage for a channel you did not run. In policy-only mode, give the
+>    classification advice only; do not install or run tools.
 >
 > **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
@@ -274,6 +331,14 @@ version: 2.16.0
 > 16. **Install mode.** Record `install_mode: full` or `install_mode: policy-only` here.
 >     Policy-only writes only this block into an existing project agent markdown file and
 >     never installs scans, ledgers, the dashboard, or runtime counters.
+> 17. **Classify and choose channels.** Classify the project as `api-only`,
+>     `agent-tool-only`, `both`, or `neither`; run the orchestrator; if a scanner is
+>     uncertain, unsupported, or finds nothing, explore the codebase manually and record
+>     `found_by: ["manual"]` + evidence in the registry's `project_classification`.
+> 18. **Price lifecycle.** Ask once per API type at onboarding and store the user-supplied
+>     price in `.api-guardrail/registry.json` (`price_book.py`). Never ask again before
+>     every run; update from user conversation. On the first `unknown`, record it and
+>     recommend asking the project manager/owner; never search for or invent a price.
 > <!-- api-call-guardrail:end -->
 > ```
 >
@@ -299,6 +364,7 @@ generated inside the project under `.api-guardrail/`:
 | `scripts/scan_policy.py` | Shared generated/skill-directory exclusion policy for all scan channels. |
 | `scripts/env_names.py` | Names-only env reader: `read_env_names` / CLI returns key names, file paths, and line numbers; values are discarded line by line. |
 | `scripts/install_mode.py` | Install-mode helper: `status` is read-only; `apply --mode policy-only` writes or updates the marked policy block in one existing project agent markdown file; full initialization follows the gates in this file. |
+| `scripts/price_book.py` | Local, user-supplied price book: `set` records a per-call or LLM-token price; `unknown` records the explicit unknown answer plus the project-manager recommendation; `show` prints stored prices. Never reads `.env` or a network. |
 | `scripts/api_call_scanner.py` | Python AST + Python regex candidate scanner and `.env` name mapper. |
 | `scripts/api_call_scanner.mjs` | TypeScript/JavaScript AST + regex candidate scanner. |
 | `scripts/scan_api_calls.py` | Scan orchestrator: runs both language scanners, Semgrep, and the agent tool-loop scanner; cross-validates call evidence and writes the scan report. |
@@ -444,6 +510,54 @@ Rules:
 - Only when the host has no question tool may you ask as a direct question in the reply and
   then stop and wait. Do not bury a question in prose alongside other work.
 
+### Price lifecycle — ask once, store locally, update from the user
+
+The price book is the project registry (`.api-guardrail/registry.json`). Prices are
+**user-supplied facts**; the agent must never search for, infer, or invent a price.
+
+At full onboarding, after the initial scan, ask every distinct API type **once**:
+
+- `per_call`: "What is the price for one call, and in what unit? (`Unknown` is a complete
+  answer.)"
+- `llm_tokens`: "What are the input and output token prices, and in what token unit?
+  (`Unknown` is a complete answer.)"
+- Always add: "If you don't know, choose `Unknown` — please ask the project
+  manager/owner for the real price and tell me later. I will not search for it."
+
+Record the answer with the helper (or merge the same fields into the registry):
+
+```bash
+python <skill-dir>/scripts/price_book.py set --root . --type vendor::order_detail \
+    --amount 0.12 --unit CNY --json
+python <skill-dir>/scripts/price_book.py set --root . --type llm::chat_completion \
+    --mode llm_tokens --unit USD --input-per-million 0.50 \
+    --output-per-million 1.50 --json
+python <skill-dir>/scripts/price_book.py unknown --root . --type vendor::order_detail --json
+python <skill-dir>/scripts/price_book.py show --root . --json
+```
+
+The helper writes `api_calls[].price`, `price_discovery`, and `price_history` and never
+reads `.env` or makes a network request.
+
+| Stored state | Before a run | Ask the price again? |
+|---|---|---|
+| `provided` (per-call or token rates) | Read the stored price; show it in the estimate and dashboard. | **No.** |
+| `unknown` | Show `Unknown` and `cost not tracked`; the run still proceeds on call counts. | **No**, unless the user now says they know it. |
+| New API type discovered | Ask once for that type. | Yes, once. |
+| User supplies or updates a price | Merge it into the registry immediately, record history, refresh the dashboard. | No re-ask; no rerun just to price it. |
+
+Rules:
+
+- **Never ask the same type again before every run.** A stored price is read, not re-asked.
+  Ask again only for a new type, a user-supplied change, or an `unknown` the user now knows.
+- **First `unknown` triggers the project-manager recommendation.** Store `price: null`,
+  `price_known: false`, `price_discovery.response: "unknown"`, and
+  `recommended_ask_project_owner: true`; tell the user plainly to ask the project
+  manager/owner for the real unit price.
+- **Never search, browse, or infer a price.** Do not query vendor pricing pages, an invoice,
+  a colleague's project, or a search engine. If the user does not know, force `unknown`.
+- A missing price never blocks a run; show `Unknown`, never `$0` or "free".
+
 ### Environment secret isolation
 
 `.env`, `.env.*`, and secret-manager payloads are value-isolated from the agent context:
@@ -524,6 +638,53 @@ Rules:
 - Inspect `setup_scan_tools.py`, `scan_api_calls.py`, `scan_policy.py`, `api_call_scanner.py`,
   `api_call_scanner.mjs`, and `semgrep_api_rules.yml` before approving setup if you need a
   supply-chain review.
+
+### Project classification and scan-channel selection
+
+The agent must decide **what this project actually needs monitored** before it starts a
+scan, choose the right scripts, and explore the code when the scanners cannot decide alone.
+
+| Classification | Signals | Channels to use | Monitoring decision |
+|---|---|---|---|
+| `api-only` | HTTP/SDK calls, no model tool list, no tool dispatch loop | Python/TS AST + regex, Semgrep | API-call counting; the tool scanner should report 0 loops |
+| `agent-tool-only` | Model calls with `tools`/`bind_tools`/`ToolNode` and tool executions, no paid HTTP in handlers; the model itself may still be a paid API | Agent tool-loop scanner + API scanners for the model client | Tool-loop limits; count the model request as an API call when it is paid |
+| `both` | Agent tool loops plus paid calls in tools or elsewhere | All channels, including Semgrep and the agent tool scanner | Both API counting and tool-loop limits |
+| `neither` | No paid API call and no agent tool loop found after all channels and manual exploration | All channels | Do not instrument; say so with evidence |
+
+Workflow:
+
+1. Read manifests, lockfiles, framework config, and the import graph; identify the model
+   client (OpenAI/Anthropic/Google/local), agent framework, tool registry, and dispatcher.
+2. Run the orchestrator `scan_api_calls.py`; it runs every channel. Do not run only the
+   API scanner or only the tool scanner because you assume the other is irrelevant.
+3. Read `call_candidates`, `agent_tool_calls`, `summary`, and `errors`. If the scan is
+   `partial`, fix the parse/engine problem before classifying.
+4. Classify the project and write `project_classification` to the registry (see Phase 3).
+5. If a scanner is uncertain, unsupported, finds nothing, or the framework/dispatcher is
+   generated or hidden, **explore the codebase yourself**:
+   - entrypoints: CLI, HTTP routes, workers, cron, queue consumers, notebooks, tests;
+   - agent construction: `Agent(...)`, `Runner.run`, `AgentExecutor`, `StateGraph`,
+     `ReActAgent`, `CodeAgent`, `generateText`, `streamText`, `bind_tools`;
+   - tool registry/dispatch: decorators, `tools=[...]`, `tool({ execute })`,
+     `register_function`, `ToolNode`, `switch`/dict dispatch, wrapper functions;
+   - model client and SDK wrappers: `chat.completions`, `responses`, `messages`,
+     `generate_content`, `generateText`;
+   - language-server definitions/references for aliases and wrappers;
+   - one end-to-end trace: model call → returned tool call → handler → outbound API.
+6. Record manual evidence with `found_by: ["manual"]`, the enclosing function, the
+   `file:line`, and a confidence (`high`, `medium`, `low`). A scanner miss is not proof of
+   absence; a regex hit is not proof of a call.
+7. A manually found **agent tool loop** must be written where the dashboard reads it: add it
+   to the registry's `agent_tool_calls` array (same fields as a scanner site: `loop`,
+   `framework`, `enclosing`, `limit`, `paid_tools`, `paid_calls_without_limit`, `risk`,
+   `found_by`, `evidence`) and keep `scan.agent_tool_scanner_note` explaining why the scanner
+   missed it. The dashboard merges the registry array with the scan report, so a manual
+   finding still opens the "LLM tool calls" sub-tab with its risk. A plain batch or
+   pagination loop that calls a paid API is an **API-call** risk, not an agent tool loop:
+   record it in that API type's `risk` / `risk_reason` / `risk_evidence`, not in
+   `agent_tool_calls`.
+8. If the project is `neither`, do not instrument or run; report the evidence. If a
+   channel was not run, do not claim coverage for it.
 
 ### Agent tool-calling loop scan and monitor
 
@@ -699,9 +860,13 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
    never read those files directly or run `printenv`/`env`/`set`-style dumps. Call
    `scripts/env_names.py` / `read_env_names` or use the scanner's names-only inventory. If a
    value appears in output, stop and recommend rotation.
-7. **Never invent a price, and never require one.** A price is optional; if it is missing,
-   show `Unknown` in the price/cost fields and continue. Missing price must not block, delay,
-   or cause a refusal to run. Never show `$0` or "free" for an unknown price.
+7. **Never invent, search for, or require a price.** Prices are user-supplied facts only.
+   Ask once per API type at onboarding, store the answer in the project's local
+   `.api-guardrail/registry.json` (`price_book.py`), and read it before later runs. Never
+   ask the same type again before every run. If the user does not know, force `unknown`,
+   record it, and recommend asking the project manager/owner; never browse, query vendor
+   pricing pages, or infer. A missing price is shown as `Unknown` and never blocks, delays,
+   or refuses a run; never show `$0` or "free" for an unknown price.
 8. **Production-key recommendation gate.** Treat every production key as stronger than a
    test key. Before asking for a price, run count, or approval, the agent must proactively
    recommend the production-safe path in the reply, the question, and the suggestion:
@@ -727,7 +892,8 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     procedure in the project's agent memory before discovery and again after the final daily
     report. A task is not complete until that close-out write is done or the user has been told
     plainly that the project memory target is unavailable. Do not use a global-memory fallback.
-12. **Prices come only from the user or their invoice.** No other source is used.
+12. **Prices come only from the user or their invoice.** No other source is used; never
+    search or browse for a price, and never copy one from another project.
 13. **Never delete or edit the daily ledger to make a result look better.** Only the user may
     reset it.
 14. **Never instrument the original program.** Copy the working tree to
@@ -746,14 +912,17 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     files, and report path in the registry and show scan/risk freshness before the estimate.
 17. **A scanner miss is not proof of absence, and a regex hit is not proof of a call.** Read
     the enclosing function and caller chain for every candidate that could reach a paid
-    endpoint.
-18. **Use the host's question tool for every gate, and ask the price question once per API
-    type.** If the host exposes an interactive question tool, every required decision goes
-    through it, not prose. After the initial full scan, ask every distinct API type at least
-    once whether the user knows its price (per-call, or input/output token rates); record the
-    answer in the registry even when the answer is "unknown". A missing price still never
-    blocks a run, and the same type is not asked again unless the user supplies an update or a
-    new API type appears.
+    endpoint. An agent tool loop you find by hand goes into the registry's `agent_tool_calls`
+    so the dashboard's "LLM tool calls" sub-tab shows its risk and labels it manual; a plain
+    batch or pagination loop over a paid API is an API-call risk, not a tool loop.
+18. **Use the host's question tool for every gate, and ask the price once per API type at
+    onboarding.** If the host exposes an interactive question tool, every required decision
+    goes through it, not prose. After the initial full scan, ask every distinct API type once
+    whether the user knows its price (per-call, or input/output token rates); record the
+    answer in the registry even when the answer is "unknown". Never ask again before every
+    run; read the stored price. Update it only from a user-supplied change or a new type, and
+    on the first "unknown" recommend asking the project manager/owner. A missing price still
+    never blocks a run.
 19. **Keep environment values out of the agent context.** Never open or read `.env` files
     directly; call `scripts/env_names.py` / `read_env_names` and use the names-only output.
     Run programs with values loaded at runtime, never echo them, and sanitize output before
@@ -778,6 +947,19 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     `.api-guardrail/temp/` copy (respecting the paid-API edit gate), wrap the copy's central
     tool dispatcher with `tool_call_counter.py` / `.mjs` (100 tool calls, exit `102`), and
     report the original `file:line` risk plus the recommended real fix after the run.
+23. **Classify the project and choose the scan channels.** Before scanning, classify the
+    project as `api-only`, `agent-tool-only`, `both`, or `neither`. Run the orchestrator (all
+    channels), read the evidence, and record `project_classification` in the registry. If a
+    scanner is uncertain, unsupported, or finds nothing, manually explore entrypoints, agent
+    construction, tool registry/dispatch, model client, SDK wrappers, language-server
+    definitions/references, lockfiles, and one end-to-end model → tool → model trace; record
+    `found_by: ["manual"]`. A scanner miss is not proof of absence; do not instrument a
+    `neither` project.
+24. **The price book is the source of truth after onboarding.** Read
+    `.api-guardrail/registry.json` before every run; do not ask again. Merge user updates
+    immediately (`price_history`, `last_updated_at`, `source: "user"`), refresh the
+    dashboard, and do not rerun just to price. On the first unknown answer, recommend the
+    project manager/owner; never search for or invent a price.
 
 ## 2. Phase 0 — Read the project record and project agent memory
 
@@ -825,6 +1007,22 @@ project agent memory write.
 Do this for **Python, TypeScript, and JavaScript** projects only. Read files; do not execute an
 API call during discovery. If the project is another language, stop and say this skill does not
 cover it yet; do not pretend that a partial regex pass is a full inventory.
+
+### 3.0 Classify the project and choose channels
+
+Before scanning, classify what this project actually needs monitored (see the top
+"Project classification & tool selection" gate):
+
+- `api-only` — paid outbound calls, no agent tool loop;
+- `agent-tool-only` — agent tool loops whose tools do not call paid APIs (the model may still
+  be a paid API);
+- `both` — agent tool loops plus paid API calls;
+- `neither` — no paid call or agent tool loop after all channels and manual exploration.
+
+Read manifests, lockfiles, framework config, and the import graph first. Then run the full
+orchestrator; never run only one channel because you assume the others are irrelevant. If a
+scanner is uncertain, unsupported, or finds nothing, follow §3.6 and record manual evidence.
+Write the classification and channels to the registry in Phase 3.
 
 ### 3.1 Find key names (never values)
 
@@ -1050,6 +1248,17 @@ After the automated passes, read the repository deliberately:
    rely on regex for type flow.
 9. Record a confidence level and the exact evidence for every conclusion.
 
+When the automated scan is ambiguous, unsupported, or empty, this exploration is **not
+optional**. Record manual findings in the registry with `found_by: ["manual"]`, the
+`file:line`, the enclosing function, and a confidence. Do not downgrade the project to "no
+paid calls" just because every scanner returned zero.
+
+Manual evidence must be visible to the user, not only stored: an agent tool loop you found by
+hand goes into the registry's `agent_tool_calls` array so the dashboard's "LLM tool calls"
+sub-tab shows it with its risk, and the `scan.agent_tool_scanner_note` records why the scanner
+stopped short. Say in the report that a finding came from manual code review, not from the
+scanner.
+
 If the project is a monorepo, check workspace packages, shared libraries, and services that
 are imported by the application. If the call is behind a remote service or a binary with no
 readable source, stop and ask the user; do not guess a count.
@@ -1247,25 +1456,41 @@ Rules:
 - The hard cap is unchanged for test and production keys: **100 API attempts per instrumented
   execution**, exit code `101` before attempt 101. A production override never raises it.
 
-### 4.3 Price discovery — mandatory once per API type
+### 4.3 Price intake — once per API type at onboarding, never before every run
 
-After the initial full scan and before the first execution, ask the price question for **every
-distinct API type** in the discovery table, even when the user previously said price is
-optional. Ask through the host's question tool with a freeform price field; one question per
-type, never bundled with classification or run approval.
+Ask the price question for every distinct API type **once**, after the initial full scan and
+before the first execution. Use the host's question tool with a freeform field; one question
+per type, never bundled with classification or run approval. Always offer `Unknown` as a
+complete answer.
 
 1. For a `per_call` API type: **do you know the price for one call, and in what unit?** Use the
    user's unit verbatim (for example `CNY`, `USD`, `credits`). Do not convert currency.
 2. For an `llm_tokens` API type: **do you know the input and output prices, and in what token
    unit?** Ask for both rates. If the user gives a price per 1K tokens or per token, convert
    it to a per-1M rate with `scripts/api_price.py`'s `to_per_million`; do not convert currency.
+3. Add the `Unknown` recommendation: "If you don't know, choose `Unknown` — please ask the
+   project manager/owner for the real price and tell me later. I will not search for it."
 
-Record the answer in the registry's `price_discovery` for that type: `asked_at`,
-`response` (`provided`, `unknown`, or `declined`), and `price_known`. A blank answer is a
-complete answer recorded as `unknown`. A missing price must never block, delay, or cause a
-refusal to run. Do not ask the same type again unless its pricing model changes or the user
-supplies an update later (§5.1). If a later scan discovers a new API type, ask that type once
-before estimating its first run.
+Record the answer in the project's local price book (`.api-guardrail/registry.json`) with
+`scripts/price_book.py set` / `unknown`, or merge the same fields:
+
+- `price` (`amount` + `unit` + `per` for `per_call`; `unit` +
+  `input_per_million` + `output_per_million` for `llm_tokens`);
+- `price_discovery` (`asked_at`, `response`, `price_known`, `source: "user"`,
+  `last_updated_at`, `recommended_ask_project_owner`);
+- `price_history` (each user-supplied change, with a timestamp).
+
+**Do not ask the same type again before every run.** Before a run, read the stored price and
+show it; §6.3 never re-asks. Ask again only when a new API type appears, the user supplies a
+price update, or an `unknown` answer is replaced by user knowledge. A user update is merged
+immediately (§5.1), and the dashboard refreshes without a rerun.
+
+A blank answer is a complete answer recorded as `unknown`. A missing price must never block,
+delay, or cause a refusal to run. On the **first** `unknown` answer, tell the user to ask the
+project manager/owner for the real unit price; record `recommended_ask_project_owner: true`
+and `price_known: false`. Never search, browse, or infer a price; if the user does not know,
+force `unknown`. If a later scan discovers a new API type, ask that type once before estimating
+its first run.
 
 ## 5. Phase 3 — Write the project record
 
@@ -1315,9 +1540,20 @@ existing record; do not erase previously approved entries.
       "price_discovery": {
         "asked_at": "2026-11-29T10:00:00Z",
         "response": "provided",
-        "price_known": true
+        "price_known": true,
+        "source": "user",
+        "last_updated_at": "2026-11-29T10:00:00Z",
+        "recommended_ask_project_owner": false
       },
-      "price": {"amount": 0.12, "unit": "CNY", "per": "call"}
+      "price": {"amount": 0.12, "unit": "CNY", "per": "call"},
+      "price_history": [
+        {
+          "recorded_at": "2026-11-29T10:00:00Z",
+          "event": "set",
+          "price": {"amount": 0.12, "unit": "CNY", "per": "call"},
+          "source": "user"
+        }
+      ]
     },
     {
       "type": "llm::chat_completion",
@@ -1337,13 +1573,21 @@ existing record; do not erase previously approved entries.
       "price_discovery": {
         "asked_at": "2026-11-29T10:00:00Z",
         "response": "unknown",
-        "price_known": false
+        "price_known": false,
+        "source": "user",
+        "last_updated_at": "2026-11-29T10:00:00Z",
+        "recommended_ask_project_owner": true,
+        "recommended_at": "2026-11-29T10:00:00Z",
+        "recommendation": "Ask the project manager/owner for the real unit price and supply it later; do not search the internet or invent a price."
       },
-      "price": {
-        "unit": "USD",
-        "input_per_million": 0.5,
-        "output_per_million": 1.5
-      }
+      "price_history": [
+        {
+          "recorded_at": "2026-11-29T10:00:00Z",
+          "event": "unknown",
+          "price": null,
+          "source": "user"
+        }
+      ]
     }
   ],
   "agent_tool_calls": [
@@ -1356,6 +1600,26 @@ existing record; do not erase previously approved entries.
       "recommendation": "Keep the bound and wrap the central tool dispatcher with tool_call_counter."
     }
   ],
+  "project_classification": {
+    "classification": "both",
+    "needs_api_call_monitoring": true,
+    "needs_agent_tool_call_monitoring": true,
+    "reason": "OpenAI agent tool loop with a paid order tool plus direct API calls",
+    "channels_used": [
+      "python-ast",
+      "python-regex",
+      "typescript-ast",
+      "typescript-regex",
+      "semgrep",
+      "agent-tool-scanner",
+      "manual"
+    ],
+    "manual_exploration": [
+      "read src/agent.py dispatcher and caller chain",
+      "confirmed the fetch_orders handler reaches the vendor HTTP call"
+    ],
+    "decided_at": "2026-11-29T10:00:00Z"
+  },
   "scan": {
     "last_scan_at": "2026-11-29T10:00:00Z",
     "last_full_scan_at": "2026-11-29T10:00:00Z",
@@ -1392,8 +1656,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.16.0",
-    "remote_version": "2.16.0",
+    "installed_version": "2.17.0",
+    "remote_version": "2.17.0",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1431,6 +1695,18 @@ existing record; do not erase previously approved entries.
     "max_tool_calls_per_execution": 100,
     "tool_budget_exit_code": 102,
     "tool_budget_cannot_be_raised": true,
+    "classify_project_before_scanning": true,
+    "select_scan_channels_by_project_type": true,
+    "manual_exploration_when_scanner_ambiguous": true,
+    "record_project_classification_in_registry": true,
+    "never_trust_scanner_alone": true,
+    "price_intake_once_at_onboarding": true,
+    "never_ask_price_before_every_run": true,
+    "update_price_from_user_conversation": true,
+    "recommend_project_owner_on_first_unknown_price": true,
+    "never_search_or_browse_for_prices": true,
+    "force_unknown_when_user_does_not_know": true,
+    "store_prices_in_project_registry_json": true,
     "isolate_env_values_from_agent_context": true,
     "use_skill_env_name_reader": true,
     "warn_before_paid_api_code_edit": true,
@@ -1475,7 +1751,10 @@ existing record; do not erase previously approved entries.
       "Preflight the mock-fixture destination before the one production verification call; save the sanitized response atomically with retries and fallbacks; a save failure never authorizes another production call.",
       "Ask the install mode through the question tool after download and before initialization: full project setup or policy-only (write only the marked policy block into an existing agent markdown file; no .api-guardrail, scans, ledgers, dashboard, or runtime counters).",
       "Scan AI agent tool/function-calling loops and require an explicit max steps/turns or tool-call limit for every paid tool; retries, timeouts, and framework defaults are not sufficient.",
-      "Wrap the instrumented copy's central tool dispatcher with tool_call_counter.py/.mjs: 100 tool calls per process, exit 102, separate daily tool ledger; the cap cannot be raised."
+      "Wrap the instrumented copy's central tool dispatcher with tool_call_counter.py/.mjs: 100 tool calls per process, exit 102, separate daily tool ledger; the cap cannot be raised.",
+      "Classify the project before scanning (api-only, agent-tool-only, both, neither), run all scan channels, and manually explore the codebase when a scanner is ambiguous, unsupported, or empty; record found_by manual evidence.",
+      "Ask each API type's price once at onboarding, store it in .api-guardrail/registry.json, and never ask again before every run; read the stored price, update it only from user-supplied information.",
+      "On the first unknown price, record unknown and recommend that the user ask the project manager/owner; never search, browse, or invent a price."
     ]
   }
 }
@@ -1498,23 +1777,28 @@ explicit decision; a new acceptance must also clear `verification_call_completed
 If a policy already exists, do not silently weaken it. If the user explicitly changes a rule,
 record the change and continue.
 
-### 5.1 Price supplied later
+### 5.1 Price updates from the user — merge immediately, never re-ask
 
-A price can arrive after onboarding, during the run, or after the run has finished. Handle it
-without guessing and without rerunning the program:
+A price can arrive after onboarding, during the run, or after the run has finished. Update the
+local price book without guessing and without rerunning the program:
 
-1. Merge the price into the matching `api_calls[].price` in `.api-guardrail/registry.json`;
-   set `price_discovery.response` to `provided`, refresh `asked_at`, and preserve all other
-   fields and previously approved entries.
-2. Do not rerun the program just to add a price. The actual calls already exist in the daily
+1. Run the helper (or merge the same fields):
+   `python <skill-dir>/scripts/price_book.py set --root . --type <type> ...` for a supplied
+   price, or `price_book.py unknown --root . --type <type>` for an explicit unknown. It updates
+   `api_calls[].price`, `price_discovery` (`response`, `price_known`, `source: "user"`,
+   `last_updated_at`, `recommended_ask_project_owner`), and appends `price_history`.
+2. Preserve all other registry fields and previously approved entries.
+3. Do not rerun the program just to add a price. The actual calls already exist in the daily
    ledger.
-3. Refresh the dashboard. It rereads the registry and daily ledger on every refresh and
+4. Refresh the dashboard. It rereads the registry and daily ledger on every refresh and
    recalculates unit price, per-type cost, and total cost from the actual counts.
-4. Report the daily call total and the now-known cost. Types still missing a price remain
+5. Report the daily call total and the now-known cost. Types still missing a price remain
    `Unknown`; never invent a total for them.
-5. Write the price into the project registry, the project agent memory, and record the
-   price-supplied date in the project memory close-out note. Prices are not credentials; do
-   not put them in a secret field.
+6. For an `unknown` answer, record `recommended_ask_project_owner: true` and repeat the
+   recommendation to ask the project manager/owner. Never search, browse, or infer the price.
+7. Write the price-update date into the project agent memory close-out note. Prices are not
+   credentials; do not put them in a secret field.
+8. Do not ask the same API type again before a run; read the stored price book.
 
 ## 6. Phase 4 — Estimate before every execution
 
@@ -1652,9 +1936,11 @@ changes only how many calls the user asks for, not the cap.
 
 Read the registry, rescan the current code for new or changed call types, and show the estimated
 call counts. **The approval gate is the call-count estimate; price is supplementary.** Never
-ask for a price, wait for a price, or refuse to run because a price is missing. Always show the
-price and cost fields. If the user provided a price earlier, include the optional cost estimate;
-otherwise show `Unknown`. Then show a table like this:
+ask for a price again before a run, wait for a price, or refuse to run because a price is
+missing. Read the stored price book; if the user supplied an update in this conversation, merge
+it first (§5.1) and refresh the dashboard. Always show the price and cost fields. If the user
+provided a price earlier, include the optional cost estimate; otherwise show `Unknown`. Then
+show a table like this:
 
 | API type | Billing | Risk | Key environment | Estimated calls | Hard ceiling | Calls before stop | Unit price | Estimated cost |
 |---|---|---|---|---:|---:|---:|---|---:|
@@ -1971,11 +2257,17 @@ so no terminal window is created and closing the parent shell does not stop it. 
 the command returns as soon as the health check passes.
 
 The dashboard serves the EPAM dark/cyan glass UI and reads the project record and selected
-day's ledgers. It shows a separate **tool calls · selected day** card, a **tool calls by name**
-line, and an **Agent tool-call loop scan** panel with each loop's framework, limit status,
-risk, and paid tools. Tool calls are never added to API-call totals. The **Recorded day**
-control lists days that contain recorded API calls or tool calls in this project, defaults to
-the latest recorded day, and shows that day's records when selected.
+day's ledgers. It keeps tool-call information inside the same **Daily API call totals** panel:
+a **tool calls · selected day** card and a **tool calls by name** line, plus an **LLM tool calls**
+sub-tab that carries the tool-loop risk (framework, limit status, risk, and paid tools) for the
+API that also uses tool calling. An LLM API row with tool calls links straight to that sub-tab.
+The sub-tab exists only when the scan found tool call sites, the runtime monitor recorded tool
+calls, or the registry's `agent_tool_calls` holds a finding you recorded after manual
+exploration. It labels manual findings as "manual code review" and states how many came from
+the manual pass, so the user can tell scanner evidence from your own reading. There is no
+separate tool-call panel. Tool calls are never added to API-call totals. The
+**Recorded day** control lists days that contain recorded API calls or tool calls in this
+project, defaults to the latest recorded day, and shows that day's records when selected.
 It renders **one row per API type** in the wide horizontal table and **one full-width card per
 API type** when the viewport is narrow or zoomed. The table uses fixed columns and wrapped text;
 cards use stacked labels and values. Neither mode may squeeze text, overlap fields, or create
@@ -2132,10 +2424,13 @@ response body in project memory.
 | Existing paid-API logic is risky during a run | Run a capped modified copy under `.api-guardrail/temp/`; after the run, report the original `file:line` risk and recommend the real fix. |
 | Project is not Python/TypeScript/JavaScript | Stop; explain the current scope; do not run a partial scan or imply full coverage. |
 | A key cannot be classified | Treat it as production, show the row, ask again. |
-| Price is unknown | Show `Unknown`; count calls only; never show zero cost; never block the run for it. |
+| Price is unknown (first answer) | Record `unknown`, show `Unknown`, never block the run, and recommend that the user ask the project manager/owner for the real price. Never search for it. |
+| A stored price exists or the user updates it | Read the registry; do not re-ask. Merge a user update with `price_book.py` and refresh the dashboard without rerunning. |
+| Scanner does not recognize the framework or returns no findings | Manually explore entrypoints, agent construction, tool registry/dispatch, model client, SDK wrappers, and LSP references; record `found_by: ["manual"]` evidence. Do not claim the project is clean. |
 | API type or core logic not found | Stop, name what is missing, ask the user. |
 | Scan toolchain missing or setup fails | Stop; report the exact missing engine and the installer error. Do not run, and do not replace the scan with a regex-only guess. |
 | Scan report is `partial` | Stop; inspect `.api-guardrail/scan/latest.json` errors, fix the engine/parse issue, and rerun the scan before estimating. |
+| Project has both API calls and agent tool loops | Classify it `both`, show API and tool-loop risk together, and apply both hard caps. |
 | Real invocation parameters are unknown | Do not guess and do not run; ask for the argument, config, or row count needed to compute calls. |
 | 100-call hard stop fires (exit 101) | Report the run as truncated at the ceiling; do not retry the remainder in the same approval, and never remove the guard. |
 | User insists on more than 100 calls | Explain the fixed ceiling; split into separately reviewed executions or reduce the parameters. The cap is never raised. |
@@ -2163,9 +2458,12 @@ response body in project memory.
 
 - [ ] The install mode (full initialization or policy-only) was chosen through the question tool after download and before any setup, and recorded as `install_mode` in the marked project memory block.
 - [ ] In policy-only mode, only the marked block was written to an existing agent markdown file; no `.api-guardrail/`, scan toolchain, scans, ledgers, dashboard, or runtime counters were created.
+- [ ] The project was classified (`api-only`, `agent-tool-only`, `both`, or `neither`), all scan channels ran, `project_classification` is in the registry, and manual exploration with `found_by: ["manual"]` was recorded when a scanner was ambiguous, unsupported, or empty.
 - [ ] The agent tool-loop scan ran with the orchestrator; `agent_tool_calls.status` is `ok` and `summary.paid_call_without_limit_count` is 0, or the run was stopped and the copy was bounded.
 - [ ] Every paid tool has an explicit max steps/turns/iterations or tool-call limit; retries, timeouts, and framework defaults were not accepted as the limit.
 - [ ] The instrumented copy's central tool dispatcher calls `record_tool_call` / `recordToolCall`; the 101st tool call exits with code `102`; the separate `.api-guardrail/daily/<day>.tools.jsonl` ledger is written.
+- [ ] The dashboard keeps tool-call information inside the same "Daily API call totals" panel; an LLM API row with tool calls links to the "LLM tool calls" risk sub-tab, and the sub-tab shows the loop limit, risk, paid tools, and tool-call totals.
+- [ ] A tool loop found by manual code review was written to the registry's `agent_tool_calls`, so the same sub-tab opens and carries its risk; the report says the finding is manual.
 - [ ] The post-run report names the original unbounded loop/tool risk and the recommended real fix; the tool hard stop (exit `102`) is reported if it fired.
 - [ ] The standing guardrail procedure was written to the current project's agent memory document (`AGENTS.md` or the existing host project instruction file) before discovery; no user-global memory was written.
 - [ ] The coding agent explicitly ran `setup_scan_tools.py --yes` and `--check` itself; it did not merely tell the user or rely on auto-install.
@@ -2185,7 +2483,8 @@ response body in project memory.
 - [ ] Risk was revalidated against the current code; `risk_reviewed_at` and `risk_evidence` are current.
 - [ ] Duplicate/unchanged-data and other wasteful-call findings are reviewed and recorded in `risk_reason`.
 - [ ] The user answered test/production for each key (or it is marked production).
-- [ ] Optional prices stored with the user's unit, or left blank.
+- [ ] Prices were asked once per API type at onboarding and stored in `.api-guardrail/registry.json` (`price` + `price_discovery` + `price_history`); they were not asked again before every run.
+- [ ] A user-supplied price update was merged immediately (no rerun); a first `unknown` triggered the project manager/owner recommendation; no web or vendor price search was performed.
 - [ ] `.api-guardrail/registry.json` contains the policy and is read at the start of later tasks.
 - [ ] The pre-run estimate was derived from the actual invocation parameters, and the formula/multipliers were shown.
 - [ ] The pre-run estimate table showed call counts, the **fixed 100-call ceiling**, and how many calls could execute and be refused; the user explicitly said **Run**.
@@ -2220,14 +2519,22 @@ whether the post-run dashboard browser gate opened, whether the hard stop fired 
 `101`), and the daily total. If the project memory target is unavailable, say so plainly and
 stop; never fall back to user-global memory and never silently skip this requirement.
 
-The close-out must also re-assert the four strengthened standing rules:
+The close-out must also re-assert the six strengthened standing rules:
 
 - **Install mode is chosen, not assumed.** The block records `install_mode: full` or
   `install_mode: policy-only`. Policy-only has no `.api-guardrail/`, scan toolchain, ledger,
   dashboard, or runtime counters; it is a written project policy only.
+- **Project classification is recorded, not guessed.** The project is `api-only`,
+  `agent-tool-only`, `both`, or `neither`; all channels ran; manual exploration with
+  `found_by: ["manual"]` evidence is recorded when a scanner was ambiguous, unsupported, or
+  empty. A scanner miss is never proof of absence.
 - **Agent tool loops are bounded.** Every paid tool has an explicit max steps/turns or
   tool-call limit; the tool-loop scan reports zero paid calls without a limit; the instrumented
   copy uses `tool_call_counter` with a 100-tool-call ceiling and exit code `102`.
+- **The price book is user-supplied and asked once.** The registry stores the user's price
+  (`price` + `price_discovery` + `price_history`); the agent never asks again before every run,
+  updates only from user-supplied information, never searches for a price, and recommends the
+  project manager/owner on the first `unknown`.
 - **Env files are names-only.** The only approved reader is `scripts/env_names.py` /
   `read_env_names`; it returns variable names, file paths, and line numbers, never values. The
   agent must never open, print, or paste `.env` contents.

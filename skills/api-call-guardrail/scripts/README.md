@@ -113,6 +113,35 @@ Python AST and Node AST scanners as explicit runtime subprocess calls
 using those compatible binaries; it never falls back to regex-only scanning. PATH tools are
 rejected unless `--allow-global-tools` is explicitly provided.
 
+## Project classification and manual exploration
+
+Before scanning, classify the project as `api-only`, `agent-tool-only`, `both`, or `neither`.
+Always run the orchestrator (`scan_api_calls.py`) so every channel runs; read its report and
+then choose what needs monitoring. If a scanner is uncertain, unsupported, or returns no
+findings, explore the codebase manually (entrypoints, agent construction, tool registry and
+dispatcher, model client, SDK wrappers, LSP references, lockfiles, one end-to-end model → tool
+→ model trace). Record manual evidence with `found_by: ["manual"]` and a confidence in the
+registry's `project_classification` block. A scanner miss is not proof of absence.
+
+## Price book — user-supplied, asked once
+
+```bash
+python scripts/price_book.py set --root . --type vendor::order_detail \
+    --amount 0.12 --unit CNY --json
+python scripts/price_book.py set --root . --type llm::chat_completion \
+    --mode llm_tokens --unit USD --input-per-million 0.50 \
+    --output-per-million 1.50 --json
+python scripts/price_book.py unknown --root . --type vendor::order_detail --json
+python scripts/price_book.py show --root . --json
+```
+
+The helper stores `api_calls[].price`, `price_discovery`, and `price_history` in
+`.api-guardrail/registry.json`. Ask every API type once at onboarding; never ask again before
+every run. If the user updates a price, merge it immediately and refresh the dashboard without
+a rerun. If the user answers `unknown`, record it and recommend that they ask the project
+manager/owner for the real price. Never browse or search for a price, and never invent one.
+A missing price never blocks a run; show `Unknown`.
+
 ## Names-only env reader
 
 ```bash
@@ -196,9 +225,15 @@ for automated tests and is rejected unless `--self-test` is active or
 URL with the host agent's browser and say so. A URL in text is not a substitute for the panel.
 
 The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the selected day's
-API and tool ledgers, and keeps the EPAM dark/cyan liquid-glass presentation. It shows a
-separate tool-call total, tool calls by name, and an **Agent tool-call loop scan** panel with
-framework, limit status, risk, and paid tools; tool calls are never added to API totals. It displays **one row per API
+API and tool ledgers, and keeps the EPAM dark/cyan liquid-glass presentation. Tool-call
+information lives inside the same "Daily API call totals" panel: an LLM API row with tool
+calls links to the dedicated **LLM tool calls** risk sub-tab, which shows framework, limit
+status, risk, paid tools, and tool-call totals. The sub-tab merges the scan report with the
+registry's `agent_tool_calls` array, so a loop the agent found by hand (scanner could not
+resolve a dispatcher) still opens the sub-tab; those rows are labelled "manual code review"
+and the risk line says how many findings came from the manual pass. Tool calls are never
+added to API totals; the separate tool-call KPI card remains a summary only. It displays
+**one row per API
 type** in the wide horizontal table and **one full-width card per API type** in the narrow or
 zoomed layout. The table uses fixed columns and wrapped text; cards stack labels and values.
 Test every change at multiple viewport widths and zoom levels: no horizontal page overflow,

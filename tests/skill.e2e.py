@@ -211,7 +211,7 @@ def check_skill_contract() -> None:
         ("vscode_askQuestions", "GitHub Copilot question tool is named"),
         ("AskUserQuestion", "Claude Code question tool is named"),
         ("Ask one decision per prompt", "one-decision-per-prompt rule"),
-        ("Price discovery — mandatory once per API type", "mandatory price question section"),
+        ("Price intake — once per API type at onboarding, never before every run", "mandatory price question section"),
         ("price_discovery", "registry records the price answer"),
         ("Environment secret isolation", "env isolation section"),
         ("secret_isolation", "scan report records env isolation"),
@@ -220,7 +220,7 @@ def check_skill_contract() -> None:
         ("npm install --ignore-scripts", "npm lifecycle scripts are disabled"),
         ("https://nodejs.org/dist/v22.14.0/", "Node download source is named"),
         ("Never request a secret value through the question tool or chat", "no-secrets-in-chat rule"),
-        ("After the initial full scan and before the first execution, ask the price question", "price question timing"),
+        ("before the first execution", "price question timing"),
         ("If a later scan discovers a new API type, ask that type once", "new API type price question"),
         ("use_host_question_tool_when_available", "question-tool policy flag"),
         ("ask_price_once_per_api_type_after_first_scan", "price policy flag"),
@@ -250,7 +250,14 @@ def check_skill_contract() -> None:
         ("stopWhen: stepCountIs", "Vercel AI SDK limit shape is named"),
         ("Agent tool-calling loop scan and monitor", "tool-loop section"),
         ("request_limit", "Pydantic AI request limit is named"),
-        ("The close-out must also re-assert the four strengthened standing rules", "end-of-skill reinforcement"),
+        ("PRICE LIFECYCLE GATE — ASK ONCE, STORE LOCALLY, UPDATE FROM THE USER", "top price-lifecycle gate"),
+        ("PROJECT CLASSIFICATION & TOOL SELECTION — DECIDE, SCAN, THEN EXPLORE", "top classification gate"),
+        ("Project classification and scan-channel selection", "classification section"),
+        ("Price lifecycle — ask once, store locally, update from the user", "price lifecycle section"),
+        ("price_book.py", "price book helper is named"),
+        ("Never search, browse, or infer a price", "no price search rule"),
+        ("recommend that the user ask the project manager/owner", "unknown-price recommendation"),
+        ("The close-out must also re-assert the six strengthened standing rules", "end-of-skill reinforcement"),
     ]
     for needle, label in required:
         require(needle in text, f"SKILL.md: {label}")
@@ -279,6 +286,9 @@ def check_skill_contract() -> None:
     require("install_mode: full" in memory_block, "project memory block: install mode is recorded")
     require("Agent tool-loop limit" in memory_block, "project memory block: tool-loop limit rule")
     require("tool_call_counter.py" in memory_block, "project memory block: tool-call monitor rule")
+    require("Classify and choose channels" in memory_block, "project memory block: classification rule")
+    require("Price lifecycle" in memory_block, "project memory block: price lifecycle rule")
+    require("price_book.py" in memory_block, "project memory block: price book helper")
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +395,18 @@ def check_registry_example() -> None:
         "agent_tool_call_scan_required",
         "require_bounded_tool_loops_for_paid_tools",
         "tool_budget_cannot_be_raised",
+        "classify_project_before_scanning",
+        "select_scan_channels_by_project_type",
+        "manual_exploration_when_scanner_ambiguous",
+        "record_project_classification_in_registry",
+        "never_trust_scanner_alone",
+        "price_intake_once_at_onboarding",
+        "never_ask_price_before_every_run",
+        "update_price_from_user_conversation",
+        "recommend_project_owner_on_first_unknown_price",
+        "never_search_or_browse_for_prices",
+        "force_unknown_when_user_does_not_know",
+        "store_prices_in_project_registry_json",
     ):
         require(policy.get(key) is True, f"registry policy sets {key}")
     require(
@@ -402,6 +424,27 @@ def check_registry_example() -> None:
     require(
         registry["scan"].get("agent_tool_paid_without_limit") == 0,
         "registry example records zero paid tools without a limit",
+    )
+    require(
+        isinstance(registry.get("project_classification"), dict),
+        "registry example records the project classification",
+    )
+    require(
+        registry["project_classification"].get("classification") == "both",
+        "registry example classifies the project as both",
+    )
+    require(
+        isinstance(registry["api_calls"][0].get("price_history"), list)
+        and registry["api_calls"][0]["price_history"],
+        "registry example records price history",
+    )
+    require(
+        registry["api_calls"][1].get("price_discovery", {}).get("recommended_ask_project_owner") is True,
+        "registry example recommends the project owner for an unknown price",
+    )
+    require(
+        registry["api_calls"][0].get("price_discovery", {}).get("source") == "user",
+        "registry example marks prices as user-supplied",
     )
     require(
         registry["keys"][0]["production_decision"].get("mock_fixture_status") == "not_saved",
@@ -1057,7 +1100,102 @@ def check_tool_call_counter() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 11. Orchestrator/dashboard wiring for the new channel
+# 11. User-supplied price book: once, stored, updatable, unknown recommendation
+# ---------------------------------------------------------------------------
+def check_price_book() -> None:
+    price_book = SKILL_DIR / "scripts" / "price_book.py"
+    with tempfile.TemporaryDirectory(prefix="acg-price-book-") as temporary:
+        project = Path(temporary)
+        registry_dir = project / ".api-guardrail"
+        registry_dir.mkdir()
+        registry = {
+            "version": 1,
+            "keys": [],
+            "api_calls": [
+                {"type": "vendor::order_detail", "pricing_mode": "per_call", "price": None},
+                {"type": "llm::chat_completion", "pricing_mode": "llm_tokens", "price": None},
+            ],
+            "policy": {},
+        }
+        (registry_dir / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
+
+        code, payload = run_json([
+            sys.executable, str(price_book), "set", "--root", str(project),
+            "--type", "vendor::order_detail", "--amount", "0.12", "--unit", "CNY", "--json",
+        ])
+        require(code == 0, "price book set per-call exits 0", str(payload))
+        require(payload.get("price", {}).get("amount") == 0.12, "price book stores the per-call amount")
+        require(payload.get("price", {}).get("unit") == "CNY", "price book stores the unit")
+        require(
+            payload.get("price_discovery", {}).get("source") == "user",
+            "price book marks the price as user-supplied",
+        )
+        require(payload.get("price_history_count") == 1, "price book records the first price history row")
+
+        code, payload = run_json([
+            sys.executable, str(price_book), "set", "--root", str(project),
+            "--type", "llm::chat_completion", "--mode", "llm_tokens", "--unit", "USD",
+            "--input-per-million", "0.5", "--output-per-million", "1.5", "--json",
+        ])
+        require(code == 0, "price book set token price exits 0", str(payload))
+        require(
+            payload.get("price", {}).get("input_per_million") == 0.5
+            and payload.get("price", {}).get("output_per_million") == 1.5,
+            "price book stores both token rates",
+        )
+        require(payload.get("pricing_mode") == "llm_tokens", "price book records llm_tokens mode")
+
+        code, payload = run_json([
+            sys.executable, str(price_book), "unknown", "--root", str(project),
+            "--type", "vendor::order_detail", "--json",
+        ])
+        require(code == 0, "price book unknown exits 0", str(payload))
+        require(payload.get("price") is None, "price book clears an unknown price")
+        discovery = payload.get("price_discovery") or {}
+        require(discovery.get("response") == "unknown", "price book records the unknown response")
+        require(discovery.get("price_known") is False, "price book marks the unknown price as unknown")
+        require(
+            discovery.get("recommended_ask_project_owner") is True,
+            "price book recommends the project manager/owner",
+        )
+        require("project manager/owner" in str(payload.get("next_step") or ""), "price book explains the next step")
+
+        code, payload = run_json([
+            sys.executable, str(price_book), "set", "--root", str(project),
+            "--type", "vendor::order_detail", "--amount", "0.15", "--unit", "CNY", "--json",
+        ])
+        require(code == 0, "price book update exits 0", str(payload))
+        require(payload.get("price", {}).get("amount") == 0.15, "price book updates the amount")
+        require(payload.get("price_history_count") == 3, "price book keeps price history")
+        require(
+            payload.get("price_discovery", {}).get("recommended_ask_project_owner") is False,
+            "price book clears the recommendation after a supplied price",
+        )
+
+        code, payload = run_json([
+            sys.executable, str(price_book), "show", "--root", str(project), "--json",
+        ])
+        require(code == 0, "price book show exits 0", str(payload))
+        types = {item["type"]: item for item in payload.get("api_types", [])}
+        require(types["vendor::order_detail"]["price"]["amount"] == 0.15, "price book show returns the latest price")
+        require(types["llm::chat_completion"]["price_history_count"] == 1, "price book show keeps token price history")
+
+        code, _ = run_json([
+            sys.executable, str(price_book), "set", "--root", str(project),
+            "--type", "vendor::order_detail", "--amount", "-1", "--unit", "CNY", "--json",
+        ])
+        require(code == 2, "price book rejects a negative price")
+        code, _ = run_json([
+            sys.executable, str(price_book), "set", "--root", str(project),
+            "--type", "missing::type", "--amount", "1", "--unit", "CNY", "--json",
+        ])
+        require(code == 3, "price book rejects an unknown API type")
+        stored = json.loads((registry_dir / "registry.json").read_text(encoding="utf-8-sig"))
+        require(len(stored["api_calls"][0]["price_history"]) == 3, "price book history survives validation errors")
+
+
+# ---------------------------------------------------------------------------
+# 12. Orchestrator/dashboard wiring for the new channel
 # ---------------------------------------------------------------------------
 def check_new_channel_wiring() -> None:
     orchestrator = read(SKILL_DIR / "scripts" / "scan_api_calls.py")
@@ -1077,8 +1215,78 @@ def check_new_channel_wiring() -> None:
     require("tool_ledger_path" in dashboard, "dashboard has a separate tool ledger path")
     require("read_tool_usage" in dashboard, "dashboard reads tool usage")
     require("agent_tool_scan" in dashboard, "dashboard exposes the tool-loop scan")
-    require("Agent tool-call loop scan" in dashboard, "dashboard renders the tool-loop panel")
+    require("role=\"tablist\"" in dashboard, "dashboard has a unified tab list")
+    require("id=\"tab-tools\"" in dashboard, "dashboard has the LLM tool calls sub-tab")
+    require("LLM tool calls" in dashboard, "dashboard names the LLM tool calls sub-tab")
+    require("data-tool-tab" in dashboard, "dashboard links LLM API rows to the tool sub-tab")
+    require("tool_calls_applicable" in dashboard, "dashboard marks LLM rows with tool calls")
+    require("Agent tool-call loop scan" not in dashboard, "tool calls are not a separate dashboard panel")
     require("exit 102" in dashboard, "dashboard states the tool-call exit code")
+    require(
+        '"agent_tool_calls": agent_tool_raw if isinstance(agent_tool_raw, list) else []' in dashboard,
+        "dashboard reads agent_tool_calls from the registry",
+    )
+    require("manual_findings" in dashboard, "dashboard counts manual tool-loop findings")
+    require("manual code review" in dashboard, "dashboard labels manual tool-loop findings")
+
+
+def check_manual_tool_finding_reaches_dashboard() -> None:
+    """A manual (agent-explored) tool loop must reach the dashboard sub-tab."""
+    import importlib.util
+
+    with tempfile.TemporaryDirectory(prefix="acg-manual-") as temp_dir:
+        root = Path(temp_dir)
+        (root / ".api-guardrail").mkdir(parents=True)
+        registry = {
+            "version": 1,
+            "project": "manual-fixture",
+            "api_calls": [
+                {
+                    "type": "llm::chat_completion",
+                    "pricing_mode": "llm_tokens",
+                    "core_logic": "src/agent.py:44",
+                    "risk": "CRITICAL",
+                    "risk_reason": "unbounded agent loop",
+                    "risk_reviewed_at": "2026-12-02T00:00:00+00:00",
+                    "risk_evidence": {"files": ["src/agent.py"]},
+                    "key": "LLM_API_KEY",
+                    "price": {"unit": "USD", "input_per_million": 0.5, "output_per_million": 1.5},
+                }
+            ],
+            "agent_tool_calls": [
+                {
+                    "loop": "src/agent.py:56",
+                    "framework": "openai-chat-completions (hand-written dispatcher)",
+                    "enclosing": "run_agent",
+                    "limit": {"status": "unbounded", "name": None, "value": None},
+                    "paid_tools": ["fetch_order_detail"],
+                    "paid_calls_without_limit": ["llm::chat_completion"],
+                    "risk": "CRITICAL",
+                    "found_by": ["manual"],
+                    "evidence": "hand-written dispatcher; scanner reported no site",
+                }
+            ],
+            "scan": {"status": "ok", "agent_tool_status": "ok", "agent_tool_sites": 0},
+        }
+        (root / ".api-guardrail" / "registry.json").write_text(
+            json.dumps(registry), encoding="utf-8"
+        )
+        spec = importlib.util.spec_from_file_location("acg_dashboard_manual", DASHBOARD)
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(module)
+        state = module.build_state(root, "", False, [])
+        scan = state["agent_tool_scan"]
+        require(state["tool_tab_required"] is True, "manual tool loop enables the tool sub-tab")
+        require(scan["manual_findings"] == 1, "manual tool loop is counted")
+        require(scan["highest_risk"] == "CRITICAL", "manual tool loop keeps its risk")
+        require(scan["status"] == "manual", "manual tool loop is marked as manual")
+        row = state["rows"][0]
+        require(row["tool_calls_applicable"] is True, "LLM row links to the manual finding")
+        require(
+            row["agent_tool_note"] == "tool loop without an explicit limit",
+            "LLM row states the missing tool limit",
+        )
 
 
 def main() -> int:
@@ -1094,7 +1302,9 @@ def main() -> int:
     check_install_mode()
     check_agent_tool_scanner()
     check_tool_call_counter()
+    check_price_book()
     check_new_channel_wiring()
+    check_manual_tool_finding_reaches_dashboard()
     print(f"\nSKILL_E2E_PASS ({checks} checks)")
     return 0
 

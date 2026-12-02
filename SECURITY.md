@@ -4,8 +4,10 @@
 
 The skill is instructions for a coding agent plus local code templates in `scripts/`, currently
 for Python and TypeScript/JavaScript projects. It reads the project's source and configuration
-to identify API key **names**, call types, core call locations, and AI-agent tool/function-calling
-loops. Project data is written only inside `.api-guardrail/`. The agent also writes the standing
+to identify API key **names**, call types, core call locations, AI-agent tool/function-calling
+loops, and the project classification. Project data is written only inside `.api-guardrail/`.
+Prices are user-supplied facts stored in the project registry; the agent never searches,
+browses, or infers a price, and never asks for the same price again before every run. The agent also writes the standing
 procedure to the **current project's** agent memory document, as required by the skill; it never
 writes user-global memory. Before any setup, the agent asks whether to fully initialize the
 project or to run **policy-only**; policy-only writes only the marked policy block into one
@@ -18,7 +20,11 @@ dashboard, or runtime counters.
   `127.0.0.1` and reads local files. The only network access is the one-time project-local
   toolchain setup invoked by the first guarded scan or by the explicit setup command; it
   installs pinned packages from PyPI and npm into `.api-guardrail/tools/`.
-- Prices come from the user or their invoice; no other source is used.
+- Prices come from the user or their invoice; no other source is used. The agent must never
+  search or browse for a price, and never invents one. The local price book
+  (`.api-guardrail/registry.json` via `price_book.py`) stores the user's per-call or token
+  rates and an explicit `unknown` answer; a missing price is shown as `Unknown` and never
+  blocks a run.
 - No secret values are printed, copied, logged, or stored. Only key names and file locations.
   The approved reader is `env_names.py` / `read_env_names`: it reads each `.env` file one line at
   a time, discards the value on that line, and returns variable names, file paths, and line
@@ -96,8 +102,8 @@ version-checked PATH fallback; it is not the default. `npx skills add` may show 
 based on the skill's documented network-install behavior; this is an install-time assessment,
 not evidence of vendor calls or telemetry. To audit offline, inspect `setup_scan_tools.py`,
 `scan_api_calls.py`, `agent_tool_scanner.py`, `tool_call_counter.py`, `tool_call_counter.mjs`,
-`install_mode.py`, `semgrep_api_rules.yml`, and the generated `.api-guardrail/tools/status.json`
-before running the scan. Mock/self-check traffic uses `API_GUARDRAIL_SELF_TEST=1` and writes
+`install_mode.py`, `price_book.py`, `semgrep_api_rules.yml`, and the generated
+`.api-guardrail/tools/status.json` before running the scan. Mock/self-check traffic uses `API_GUARDRAIL_SELF_TEST=1` and writes
 under `.api-guardrail/temp/selfcheck/`, never the real daily ledger.
 
 ## Updater supply chain
@@ -130,7 +136,7 @@ performs the same download and comparison without writing anything.
 
 | File | Contents |
 |---|---|
-| `.api-guardrail/registry.json` | API types, key names, test/production classification, production decision and verification/fixture state, risk, optional prices, and standing policy. |
+| `.api-guardrail/registry.json` | API types, key names, test/production classification, production decision and verification/fixture state, risk, the user-supplied price book (`price`, `price_discovery`, `price_history`), project classification, agent tool loops (including loops the agent found by hand after manual code review), and standing policy. |
 | `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, `daily/`, and `mocks/` out of the project's Git history; `registry.json` stays reviewable. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count, plus optional `start`/`finish` events that attach response-side token usage without recounting. A guarded execution writes at most 100 attempt start rows. No payloads or secrets. |
 | `.api-guardrail/daily/YYYY-MM-DD.tools.jsonl` | Agent tool calls: timestamp, tool name, and count. Kept separate from API-call totals; a guarded execution writes at most 100 tool rows. No payloads or secrets. |
