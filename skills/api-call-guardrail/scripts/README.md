@@ -269,11 +269,11 @@ run shows every source in risk order. Ledger rows carrying `source` attribute ex
 without it are marked `focus-inferred` or `type total (not source-attributed)`. The tool view
 merges the scan report with the registry's `agent_tool_calls` array, so a loop the agent found
 by hand still appears, labelled "manual code review"; a manual entry inside a scanner-found
-loop range is folded into that finding. It displays **one row per API source** in the wide
-horizontal table and **one full-width card per source** in the narrow or zoomed layout. The
-table uses fixed columns and wrapped text; cards stack labels and values. Test every change at
-multiple viewport widths and zoom levels: no horizontal page overflow, squeezed text, or
-overlapping fields is acceptable. The **Recorded day** dropdown contains only
+loop range is folded into that finding. It displays **one table row per API source at every zoom level and viewport width**; the table
+wrapper scrolls horizontally instead of collapsing into cards, so the page itself never
+overflows. The table uses fixed columns and wrapped text. Test every change at multiple
+viewport widths and zoom levels: no horizontal page overflow, squeezed text, or overlapping
+fields is acceptable. The **Recorded day** dropdown contains only
 dates with at least one recorded API call in this project and defaults to the latest recorded
 date. Use `--self-test` to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for
 mock/self-check runs. Price and cost fields are always visible; an unknown price is shown as

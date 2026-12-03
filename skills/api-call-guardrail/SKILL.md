@@ -23,7 +23,7 @@ description: >
   and explicit confirmation before every execution; force-open the local daily dashboard in a
   browser after every execution; and report actual daily call and tool-call totals.
 license: MIT
-version: 2.19.0
+version: 2.19.1
 ---
 
 # API Call Guardrail
@@ -416,7 +416,7 @@ generated inside the project under `.api-guardrail/`:
 | `scripts/api_call_counter.mjs` | Node.js counter template with the same two-phase ledger and hard-cap rules. |
 | `scripts/tool_call_counter.py` | Python tool-call monitor template: central dispatcher wrapper, 100 tool calls per process, exit 102, separate daily tool ledger. |
 | `scripts/tool_call_counter.mjs` | Node.js tool-call monitor template with the same hard cap and separate ledger. |
-| `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling, scan/risk freshness indicators, one row/card per API type, and the post-run `--reuse` browser force-open gate. |
+| `scripts/dashboard_template.py` | The local daily dashboard UI template, with the EPAM dark/cyan Apple-style liquid-glass styling, scan/risk freshness indicators, one table row per API source at every zoom level, and the post-run `--reuse` browser force-open gate. |
 
 All executable examples live in `scripts/`. Use them as templates for the project under
 guardrail; do not copy code fragments into a second implementation unless the project's
@@ -1824,8 +1824,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.19.0",
-    "remote_version": "2.19.0",
+    "installed_version": "2.19.1",
+    "remote_version": "2.19.1",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -2454,12 +2454,13 @@ tool calls, or the registry's `agent_tool_calls` holds a finding you recorded af
 exploration. It labels manual findings as "manual code review" so the user can tell scanner
 evidence from your own reading. The **Recorded day** control lists days that contain recorded
 API calls or tool calls in this project, defaults to the latest recorded day, and shows that
-day's records when selected. The API table renders **one row per source** on wide screens and
-**one full-width card per source** when the viewport is narrow or zoomed; the table uses fixed
-columns and wrapped text, cards use stacked labels and values. Neither mode may squeeze text,
-overlap fields, or create horizontal page overflow. The coding agent may adapt the presentation
-for a project, but must keep daily aggregation, recorded-day filtering, the per-source API
-layout, the separate tool-risk view, run-focus ordering, browser force-open behavior, and
+day's records when selected. The API table **always stays a table**, one row per source, at
+every viewport width and browser zoom level — it never collapses into stacked cards. The
+tablewrapper scrolls horizontally inside the panel when the available width is smaller than the
+table, so the page itself never overflows horizontally. Columns use fixed widths and wrapped
+text; no field may be squeezed or overlapped. The coding agent may adapt the presentation for a
+project, but must keep daily aggregation, recorded-day filtering, the always-table per-source
+API layout, the separate tool-risk view, run-focus ordering, browser force-open behavior, and
 registry fields.
 
 Run the program once, within the confirmed scope. Do not retry a paid run after a failure
@@ -2683,7 +2684,7 @@ response body in project memory.
 - [ ] The central counter records every outbound attempt in the daily ledger.
 - [ ] LLM types are marked `llm_tokens`, use `begin_api_call`/`finish_api_call` (or Node equivalents) so response-side tokens attach to the counted start event, and use `llm_cost_from_tokens` or `llm_cost_from_text`—not `per_call_cost`.
 - [ ] After the execution, `dashboard_template.py --root . --reuse` was run, the command returned (background server), and a browser page is open/refreshing (reopened if the user had closed it); `--no-open` was not used and a URL in text was not treated as sufficient.
-- [ ] The dashboard shows one row per API type (wide view) or one full-width card per API type (narrow/zoomed view) without horizontal page overflow, squeezed text, or overlapping fields.
+- [ ] The dashboard shows one table row per API source at every zoom level and viewport width (the table wrapper scrolls instead of collapsing into cards), without horizontal page overflow, squeezed text, or overlapping fields.
 - [ ] The post-run table uses actual daily counts.
 - [ ] A price supplied later was merged into the registry; the dashboard recomputed the cost without a rerun.
 - [ ] A run that hit the hard stop was reported as truncated/partial; the remaining calls were not silently retried.

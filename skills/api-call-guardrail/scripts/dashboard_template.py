@@ -1505,26 +1505,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
     header{align-items:stretch}
     .controls{width:100%}
   }
-  @media(max-width:1400px){
-    .tablewrap{overflow:visible}
-    table{min-width:0;table-layout:auto}
-    thead{display:none}
-    tbody{display:grid;gap:12px}
-    tbody tr{display:block;min-width:0;padding:12px 14px;border:1px solid rgba(255,255,255,.11);
-      border-radius:14px;background:rgba(255,255,255,.035)}
-    tbody tr:hover{background:rgba(0,246,255,.055)}
-    tbody td{display:block;min-width:0;padding:7px 0;border-bottom:none;font-size:12px;
-      text-align:left;overflow-wrap:anywhere;word-break:break-word}
-    tbody td::before{content:attr(data-label);display:block;color:var(--fg3);font-size:10px;
-      font-weight:700;letter-spacing:.5px;text-transform:uppercase;margin-bottom:4px;
-      overflow-wrap:anywhere}
-    tbody td.num,tbody td.price{text-align:left;white-space:normal}
-    tbody td.cost{padding-left:0}
-    .risk-reason{max-width:none;display:block;overflow:visible;-webkit-line-clamp:unset}
-    tbody tr.empty-row{padding:0;border:0;background:none}
-    tbody td.empty{display:block;padding:34px 10px}
-    tbody td.empty::before{display:none}
-  }
   @media(max-width:700px){
     body{padding:16px 14px 48px}
     h1{font-size:17px}
@@ -1855,7 +1835,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.19.0"
+    server_version = "api-call-guardrail/2.19.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

@@ -86,7 +86,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.19.0
+## What the skill does — v2.19.1
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. After download and before any setup it asks one question: full
@@ -484,15 +484,16 @@ contain at least one recorded API or tool call in this project's ledgers (or the
 ledger under `--self-test`); it defaults to the latest recorded day and never offers empty
 dates.
 
-The wide layout is a horizontal table with **one row per API source**. At narrow widths or
-higher browser zoom it becomes **one full-width card per API source**, with the same fields
-stacked as label/value pairs; the LLM tool-call risk cards use the same responsive behavior.
-The table uses fixed column widths and wrapped text; cards use `min-width:0` and wrapped
-values. At every zoom level there must be no horizontal page overflow, overlapping fields, or
-squeezed text. The EPAM dark/cyan liquid-glass template can be adapted for a project (driven by
-registry/scan data, never by hardcoded project names), but the daily aggregation, per-source
-layout, separate tool-risk view, run-focus ordering, responsive behavior, local-only binding,
-browser force-open gate, and registry fields must remain.
+The API view is **always a horizontal table with one row per API source** — at every viewport
+width and every browser zoom level it stays a table and never collapses into stacked cards.
+When the available width is smaller than the table, the table wrapper scrolls horizontally
+inside the panel, so the page itself never overflows. The table uses fixed column widths and
+wrapped text, with `min-width:0` and wrapped values so no field is squeezed or overlapped. The
+LLM tool-call risk view remains a set of cards, one per risk point. The EPAM dark/cyan
+liquid-glass template can be adapted for a project (driven by registry/scan data, never by
+hardcoded project names), but the daily aggregation, always-table per-source layout, separate
+tool-risk view, run-focus ordering, local-only binding, browser force-open gate, and registry
+fields must remain.
 
 ## Core guarantees
 
@@ -553,10 +554,10 @@ browser force-open gate, and registry fields must remain.
 - After every instrumented program exits, the agent runs the dashboard with `--reuse` and
   ensures its page is open and refreshing (reopening it only if the user closed it). `--no-open`
   is reserved for automated tests, and a URL in text is not a substitute for the panel.
-- The dashboard shows one row per API source (file:line) on wide screens and one full-width
-  card per source when narrow or zoomed; fixed columns, wrapped values, and zero horizontal
-  page overflow keep text from crowding at any zoom level. The LLM tool-call risk lives in its
-  own tab, one card per risk point, with no API counts.
+- The dashboard shows one table row per API source (file:line) at every zoom level and
+  viewport width; the table wrapper scrolls horizontally instead of collapsing into cards, so
+  fixed columns and wrapped values keep text readable and the page itself never overflows. The
+  LLM tool-call risk lives in its own tab, one card per risk point, with no API counts.
 - The original source is never instrumented: a copy is created under `.api-guardrail/temp/`,
   run, and retained for inspection. It is ignored by git and can be deleted by the user.
 - Project writes stay inside `.api-guardrail/`; the only outside write is the single
