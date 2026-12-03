@@ -16,7 +16,7 @@ blocking question through its question tool:
 | Choice | Result |
 |---|---|
 | **A. Full initialization** | Writes the standing procedure to project agent memory, installs the pinned scan toolchain, runs the onboarding scan, creates `.api-guardrail/registry.json`, and enforces every scan/estimate/ledger/dashboard/tool-loop gate. |
-| **B. Policy-only** | Writes only the marked guardrail policy block into an **existing** project agent markdown file (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules/*.mdc`). No `.api-guardrail/`, scan toolchain, scans, ledgers, dashboard, or runtime counters are created. The policy is advisory. |
+| **B. Policy-only** | Copies the project standard from `references/api-call-and-tool-calling-policy.md` into an **existing** project agent markdown file (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules/*.mdc`). That standard is the team's development and testing rules for billable API calls and LLM tool calling — hard ceilings, loop and retry bounds, tool-loop limits, waste prevention, test/fixture rules, secrets, prices, counting, and a review checklist — with no skill, script, scan, or dashboard instructions. No `.api-guardrail/`, scan toolchain, scans, ledgers, dashboard, or runtime counters are created. The policy is advisory. |
 
 Policy-only is applied with:
 
@@ -24,8 +24,11 @@ Policy-only is applied with:
 python <skill-dir>/scripts/install_mode.py apply --root . --mode policy-only --json
 ```
 
-The helper extracts the block from `SKILL.md`, preserves every unrelated line, is idempotent,
-and records `install_mode: policy-only`. `install_mode.py status --root . --json` is read-only.
+The helper copies the marked block from `references/api-call-and-tool-calling-policy.md`,
+preserves every unrelated line, is idempotent, and records `install_mode: policy-only`.
+`install_mode.py show --mode policy-only` prints the exact text, and
+`install_mode.py status --root . --json` is read-only and lists every candidate file: when more
+than one exists, the agent asks which document to update and passes it as `--target`.
 If no existing agent markdown file is found, the helper exits `3`; the agent must then offer
 full initialization or ask for an explicit `--target <path>` instead of silently creating
 `AGENTS.md`.
@@ -57,7 +60,7 @@ Paste this prompt into your coding agent; it installs the skill, asks whether to
 initialize or write policy-only, and checks whether a newer release exists:
 
 ```text
-Install the api-call-guardrail skill into this project. After it is downloaded and before any setup, ask me through your question tool to choose A. Full initialization (scan toolchain, onboarding scan, registry, ledgers, dashboard, runtime gates) or B. Policy-only (write only the guardrail policy block into an existing project agent markdown file; do not create .api-guardrail or run scans). Then follow the skill for my choice. If I choose A, classify the project (api-only / agent-tool-only / both / neither), run `python <installed-skill-dir>/scripts/setup_scan_tools.py --root . --yes` and `--check`, then `python <installed-skill-dir>/scripts/scan_api_calls.py --root . --phase init --update-registry`; read the report, manually explore the code if a scanner is uncertain or unsupported, and report both API-call and agent tool-loop findings. Ask each API type's price once, store it with `price_book.py` in `.api-guardrail/registry.json`, never ask again before every run, never search for a price, and on `unknown` recommend that I ask the project manager/owner. Finally run `npx --allow-git=all -y github:Y-Chase/api-call-guardrail check` and, if a newer version exists, show me the installed and remote versions, ask whether to upgrade now, and only run `update` after I approve. Report the installed version, install mode, classification, setup/scan status, tool-loop findings, price status, and update status.
+Install the api-call-guardrail skill into this project. After it is downloaded and before any setup, ask me through your question tool to choose A. Full initialization (scan toolchain, onboarding scan, registry, ledgers, dashboard, runtime gates) or B. Policy-only (copy the project standard from `references/api-call-and-tool-calling-policy.md` into an existing project agent markdown file; do not create .api-guardrail or run scans). Then follow the skill for my choice. If I choose A, run `python <installed-skill-dir>/scripts/setup_scan_tools.py --root . --yes` and `--check`, then `python <installed-skill-dir>/scripts/scan_api_calls.py --root . --phase init --update-registry`; read the report, manually explore the code if a scanner is uncertain or unsupported, and report both API-call and agent tool-loop findings. Ask each API type's price once, store it with `price_book.py` in `.api-guardrail/registry.json`, never ask again before every run, never search for a price, and on `unknown` recommend that I ask the project manager/owner. Finally run `npx --allow-git=all -y github:Y-Chase/api-call-guardrail check` and, if a newer version exists, show me the installed and remote versions, ask whether to upgrade now, and only run `update` after I approve. Report the installed version, install mode, setup/scan status, both channel results, price status, and update status.
 ```
 
 ## One-line update
@@ -83,16 +86,18 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.17.0
+## What the skill does — v2.18.0
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. After download and before any setup it asks one question: full
-project initialization, or policy-only (write the normative guardrail block into an existing
-agent markdown file). Full mode installs a project-local scan toolchain, classifies the project
-(api-only / agent-tool-only / both / neither), cross-checks call candidates with Python AST +
-regex, TypeScript/JavaScript AST + regex, and Semgrep, re-runs an incremental scan before every
-execution, estimates calls from the actual invocation parameters, enforces a fixed 100-call hard
-stop in every instrumented run, and requires an explicit call-count confirmation. It also scans
+project initialization, or policy-only (copy the project standard from
+`references/api-call-and-tool-calling-policy.md` into an existing agent markdown file). Full
+mode installs a project-local scan toolchain and always runs both monitoring channels —
+billable API calls and AI-agent tool calling — cross-checking call candidates with Python AST +
+regex, TypeScript/JavaScript AST + regex, and Semgrep, re-running an incremental scan before
+every execution, estimating calls from the actual invocation parameters, enforcing a fixed
+100-call hard stop in every instrumented run, and requiring an explicit call-count
+confirmation. It also scans
 AI-agent tool/function-calling code (OpenAI Chat
 Completions and Responses, Anthropic, LangChain/LangGraph, LlamaIndex, CrewAI, AutoGen,
 Semantic Kernel, Pydantic AI, smolagents, OpenAI Agents SDK, Google GenAI, Genkit, Vercel AI
@@ -204,9 +209,9 @@ candidates are never discarded just because one channel missed them.
 
 1. **Ask the install mode** through the question tool after download and before any setup:
    **A. Full initialization** or **B. Policy-only**. Never choose for the user. Record
-   `install_mode` in the marked project memory block. Policy-only writes only that block into
-   an existing agent markdown file and creates no `.api-guardrail/`, scans, ledgers, dashboard,
-   or runtime counters.
+   `install_mode` in the marked project memory block. Policy-only copies the project standard
+   from `references/api-call-and-tool-calling-policy.md` into an existing agent markdown file
+   and creates no `.api-guardrail/`, scans, ledgers, dashboard, or runtime counters.
 2. **Persist the process** only in the current project's agent memory document before
    discovery, and refresh that entry after the run. The target is an existing `AGENTS.md`,
    then the host agent's existing project instruction file, otherwise a newly created
@@ -215,11 +220,12 @@ candidates are never discarded just because one channel missed them.
 3. **Install and run the mandatory scan toolchain**: Semgrep and the TypeScript parser in
    `.api-guardrail/tools/`. A missing engine or partial scan is a hard
    stop, never a reason to claim full coverage.
-4. **Classify the project and choose channels**: `api-only`, `agent-tool-only`, `both`, or
-   `neither`. Run the orchestrator (all channels), read the evidence, and manually explore
+4. **Scan both channels, always**: the API-call channel and the agent tool-calling channel run
+   on every scan — there is no project classification step and no channel is skipped. Run the
+   orchestrator (all channels), report both results including empty ones, and manually explore
    entrypoints, agent construction, tool registry/dispatch, model client, SDK wrappers, LSP
    references, and one end-to-end model → tool → model trace when a scanner is uncertain,
-   unsupported, or empty. Record `project_classification` and `found_by: ["manual"]` evidence.
+   unsupported, or empty. Record the scan results and `found_by: ["manual"]` evidence.
 5. **Discover** API key names, API call types, and the core call logic in Python and
    TypeScript/JavaScript code using a full scan (Python AST + regex,
    TypeScript/JavaScript AST + regex, Semgrep AST-pattern matches, and the agent tool-loop
@@ -290,6 +296,12 @@ tests/new_features.e2e.py      dedicated install-mode + agent tool-loop E2E (`np
 
 skills/api-call-guardrail/
   SKILL.md                       the complete instructions for the coding agent
+  references/
+    api-call-and-tool-calling-policy.md
+                                 the project standard copied into an existing agent markdown
+                                 file for policy-only installs: ceilings, bounds, retries,
+                                 pagination, tool-loop limits, waste, tests, secrets, prices,
+                                 counting, review checklist, prohibited patterns
   scripts/
     README.md                    usage examples and the ledger contract
     setup_scan_tools.py          mandatory engines + compatible Python/Node runtime installer
@@ -330,7 +342,7 @@ No secret values go into these files.
 ## Tests
 
 ```bash
-npm test                    # offline updater (22) + skill contract/scanner/counter (235)
+npm test                    # offline updater (22) + skill contract/scanner/counter (326)
 npm run test:features       # dedicated install-mode + tool-loop E2E (may install the toolchain)
 ```
 
@@ -479,10 +491,11 @@ local-only binding, browser force-open gate, and registry fields must remain.
 - The install mode (full initialization or policy-only) is chosen through the question tool
   after download and before any setup; policy-only creates no `.api-guardrail/`, scans,
   ledgers, dashboard, or runtime counters.
-- The project is classified as `api-only`, `agent-tool-only`, `both`, or `neither`; all scan
-  channels run; when a scanner is ambiguous, unsupported, or empty, the agent manually explores
-  the codebase and records `found_by: ["manual"]` evidence. A scanner miss is not proof of
-  absence.
+- The API-call channel and the agent tool-calling channel both run on every scan; there is no
+  project classification step and no channel is skipped or disabled. Both results are
+  reported, including an empty channel. When a scanner is ambiguous, unsupported, or empty,
+  the agent manually explores the codebase and records `found_by: ["manual"]` evidence. A
+  scanner miss is not proof of absence.
 - Prices are asked once per API type at onboarding and stored in the local registry price
   book; the agent never asks again before every run, never searches or browses for a price,
   updates only from user-supplied information, and recommends the project manager/owner on the

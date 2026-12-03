@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dedicated E2E for the v2.16.0 and v2.17.0 features.
+"""Dedicated E2E for the v2.16.0, v2.17.0, and v2.18.0 features.
 
 Run from the repository root (it may use the network on a fresh checkout to
 install the pinned scan toolchain):
@@ -214,7 +214,14 @@ def check_policy_only() -> None:
         require("install_mode: policy-only" in text, "policy-only records install_mode")
         require("Keep this line." in text, "policy-only preserves unrelated content")
         require("Policy-only mode (advisory)" in text, "policy-only block is marked advisory")
-        require("tool_call_counter.py" in text, "policy-only block keeps the tool-loop rule")
+        require(
+            "At most 100 tool calls per execution" in text,
+            "policy-only block keeps the tool-loop limit rule",
+        )
+        require(
+            "scan_api_calls.py" not in text,
+            "policy-only block contains no skill script instructions",
+        )
         require(not (root / ".api-guardrail").exists(), "policy-only creates no .api-guardrail")
         second = run([PY, str(SCRIPTS / "install_mode.py"), "apply", "--root", str(root),
                       "--mode", "policy-only", "--json"], root)
@@ -518,7 +525,7 @@ def check_bounded_fixture() -> None:
 
 
 def main() -> int:
-    print("api-call-guardrail new-feature e2e (v2.17.0)")
+    print("api-call-guardrail new-feature e2e (v2.18.0)")
     check_policy_only()
     fixture = check_full_initialization()
     try:

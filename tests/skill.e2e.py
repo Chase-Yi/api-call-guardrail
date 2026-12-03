@@ -33,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_DIR = ROOT / "skills" / "api-call-guardrail"
 SKILL_MD = SKILL_DIR / "SKILL.md"
+POLICY_MD = SKILL_DIR / "references" / "api-call-and-tool-calling-policy.md"
 SCANNER = SKILL_DIR / "scripts" / "api_call_scanner.py"
 ENV_NAMES = SKILL_DIR / "scripts" / "env_names.py"
 SETUP = SKILL_DIR / "scripts" / "setup_scan_tools.py"
@@ -251,8 +252,8 @@ def check_skill_contract() -> None:
         ("Agent tool-calling loop scan and monitor", "tool-loop section"),
         ("request_limit", "Pydantic AI request limit is named"),
         ("PRICE LIFECYCLE GATE — ASK ONCE, STORE LOCALLY, UPDATE FROM THE USER", "top price-lifecycle gate"),
-        ("PROJECT CLASSIFICATION & TOOL SELECTION — DECIDE, SCAN, THEN EXPLORE", "top classification gate"),
-        ("Project classification and scan-channel selection", "classification section"),
+        ("DUAL-CHANNEL MANDATE — ALWAYS SCAN API CALLS AND AGENT TOOL CALLING TOGETHER", "top dual-channel gate"),
+        ("Scan channels — always API calls and agent tool calling", "dual-channel section"),
         ("Price lifecycle — ask once, store locally, update from the user", "price lifecycle section"),
         ("price_book.py", "price book helper is named"),
         ("Never search, browse, or infer a price", "no price search rule"),
@@ -286,13 +287,55 @@ def check_skill_contract() -> None:
     require("install_mode: full" in memory_block, "project memory block: install mode is recorded")
     require("Agent tool-loop limit" in memory_block, "project memory block: tool-loop limit rule")
     require("tool_call_counter.py" in memory_block, "project memory block: tool-call monitor rule")
-    require("Classify and choose channels" in memory_block, "project memory block: classification rule")
+    require("Scan both channels, always" in memory_block, "project memory block: dual-channel rule")
     require("Price lifecycle" in memory_block, "project memory block: price lifecycle rule")
     require("price_book.py" in memory_block, "project memory block: price book helper")
 
 
 # ---------------------------------------------------------------------------
 # 3. Installer provenance and version mirrors
+# ---------------------------------------------------------------------------
+def check_policy_reference() -> None:
+    """The policy-only source must be a standalone project standard."""
+    require(POLICY_MD.is_file(), "policy reference file exists")
+    text = read(POLICY_MD)
+    begin = "<!-- api-call-guardrail:begin -->"
+    end = "<!-- api-call-guardrail:end -->"
+    require(text.count(begin) == 1 and text.count(end) == 1, "policy reference has one marker pair")
+    block = text[text.index(begin):text.index(end)]
+    for needle, label in (
+        ("# Billable API calls and LLM tool calling — project standard", "policy title"),
+        ("At most 100 API attempts per execution", "API attempt ceiling"),
+        ("At most 100 tool calls per execution", "tool-call ceiling"),
+        ("exit code **101**", "API ceiling exit code"),
+        ("exit code **102**", "tool ceiling exit code"),
+        ("Before any execution", "pre-run estimate and approval rules"),
+        ("Bounds and loop discipline", "bound rules"),
+        ("LLM tool calling", "tool-calling section"),
+        ("Waste prevention", "waste rules"),
+        ("Testing and development traffic", "test traffic rules"),
+        ("Secrets", "secret rules"),
+        ("Price and cost", "price rules"),
+        ("Counting and reporting", "counting rules"),
+        ("Review checklist", "review checklist"),
+        ("Prohibited patterns", "prohibited patterns"),
+    ):
+        require(needle in block, f"policy reference: {label}")
+    for forbidden, label in (
+        ("scan_api_calls.py", "orchestrator script"),
+        ("setup_scan_tools.py", "setup script"),
+        ("tool_call_counter", "tool counter"),
+        ("price_book.py", "price book script"),
+        ("dashboard_template.py", "dashboard script"),
+        (".api-guardrail", "guardrail directory"),
+        ("install_mode", "install-mode helper"),
+        ("/api/state", "dashboard endpoint"),
+    ):
+        require(forbidden not in block, f"policy reference has no {label}")
+
+
+# ---------------------------------------------------------------------------
+# 4. Installer provenance and version mirrors
 # ---------------------------------------------------------------------------
 def check_installer_and_versions() -> None:
     setup = read(SETUP)
@@ -395,10 +438,9 @@ def check_registry_example() -> None:
         "agent_tool_call_scan_required",
         "require_bounded_tool_loops_for_paid_tools",
         "tool_budget_cannot_be_raised",
-        "classify_project_before_scanning",
-        "select_scan_channels_by_project_type",
+        "scan_api_calls_always",
+        "scan_agent_tool_calling_always",
         "manual_exploration_when_scanner_ambiguous",
-        "record_project_classification_in_registry",
         "never_trust_scanner_alone",
         "price_intake_once_at_onboarding",
         "never_ask_price_before_every_run",
@@ -426,12 +468,12 @@ def check_registry_example() -> None:
         "registry example records zero paid tools without a limit",
     )
     require(
-        isinstance(registry.get("project_classification"), dict),
-        "registry example records the project classification",
+        policy.get("classify_project_before_scanning") is False,
+        "registry policy disables project classification",
     )
     require(
-        registry["project_classification"].get("classification") == "both",
-        "registry example classifies the project as both",
+        "project_classification" not in registry,
+        "registry example has no project classification block",
     )
     require(
         isinstance(registry["api_calls"][0].get("price_history"), list)
@@ -822,8 +864,17 @@ def check_install_mode() -> None:
             "policy-only block explains that enforcement is not installed",
         )
         require(
-            "tool_call_counter.py" in text,
-            "policy-only block still states the tool-call limit rule",
+            "# Billable API calls and LLM tool calling — project standard" in text,
+            "policy-only block is the standalone project standard",
+        )
+        require(
+            "At most 100 API attempts per execution" in text
+            and "At most 100 tool calls per execution" in text,
+            "policy-only block states both hard ceilings",
+        )
+        require(
+            "scan_api_calls.py" not in text and "tool_call_counter" not in text,
+            "policy-only block contains no skill or script instructions",
         )
 
         code, payload = run_json([
@@ -1294,6 +1345,7 @@ def main() -> int:
     check_env_isolation()
     check_env_name_reader()
     check_skill_contract()
+    check_policy_reference()
     check_installer_and_versions()
     check_registry_example()
     check_mock_fixture_helper()

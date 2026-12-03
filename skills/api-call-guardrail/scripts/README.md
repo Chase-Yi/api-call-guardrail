@@ -11,11 +11,13 @@ Ask the developer through the host question tool before any setup:
 
 - **A. Full initialization** — the scan toolchain, onboarding scan, registry,
   ledgers, dashboard, and runtime gates below.
-- **B. Policy-only** — write only the marked policy block into an existing agent
-  markdown file:
+- **B. Policy-only** — copy the project standard from
+  `references/api-call-and-tool-calling-policy.md` into an existing agent markdown
+  file:
 
   ```bash
   python scripts/install_mode.py apply --root . --mode policy-only --json
+  python scripts/install_mode.py show --mode policy-only
   python scripts/install_mode.py status --root . --json
   ```
 
@@ -113,15 +115,26 @@ Python AST and Node AST scanners as explicit runtime subprocess calls
 using those compatible binaries; it never falls back to regex-only scanning. PATH tools are
 rejected unless `--allow-global-tools` is explicitly provided.
 
-## Project classification and manual exploration
+## Both channels, every scan
 
-Before scanning, classify the project as `api-only`, `agent-tool-only`, `both`, or `neither`.
-Always run the orchestrator (`scan_api_calls.py`) so every channel runs; read its report and
-then choose what needs monitoring. If a scanner is uncertain, unsupported, or returns no
-findings, explore the codebase manually (entrypoints, agent construction, tool registry and
-dispatcher, model client, SDK wrappers, LSP references, lockfiles, one end-to-end model → tool
-→ model trace). Record manual evidence with `found_by: ["manual"]` and a confidence in the
-registry's `project_classification` block. A scanner miss is not proof of absence.
+There is no project classification step. Every scan covers the **API-call channel** (Python
+AST/regex, TypeScript/JavaScript AST/regex, Semgrep — cross-validated) and the **agent
+tool-calling channel** (agent loops, tool definitions, paid handlers, loop limits). Always run
+the orchestrator (`scan_api_calls.py`) so every channel runs, and report both results including
+empty ones. If a scanner is uncertain, unsupported, or returns no findings, explore the codebase
+manually (entrypoints, agent construction, tool registry and dispatcher, model client, SDK
+wrappers, LSP references, lockfiles, one end-to-end model → tool → model trace). Record manual
+evidence with `found_by: ["manual"]` and a confidence: agent loops go into the registry's
+`agent_tool_calls` array, other paid loops into the API type's risk fields. A scanner miss is not
+proof of absence.
+
+## Policy-only install
+
+`install_mode.py apply --mode policy-only` copies the marked block from
+`references/api-call-and-tool-calling-policy.md` — the project's development and testing
+standard for billable API calls and LLM tool calling — into one existing agent markdown file.
+`install_mode.py show --mode policy-only` prints the exact text. That reference contains no
+skill, script, scan, ledger, or dashboard instructions on purpose.
 
 ## Price book — user-supplied, asked once
 

@@ -4,15 +4,18 @@
 
 The skill is instructions for a coding agent plus local code templates in `scripts/`, currently
 for Python and TypeScript/JavaScript projects. It reads the project's source and configuration
-to identify API key **names**, call types, core call locations, AI-agent tool/function-calling
-loops, and the project classification. Project data is written only inside `.api-guardrail/`.
+to identify API key **names**, call types, core call locations, and AI-agent tool/function-calling
+loops. It always scans both channels (billable API calls and agent tool calling); there is no
+project classification step. Project data is written only inside `.api-guardrail/`.
 Prices are user-supplied facts stored in the project registry; the agent never searches,
 browses, or infers a price, and never asks for the same price again before every run. The agent also writes the standing
 procedure to the **current project's** agent memory document, as required by the skill; it never
 writes user-global memory. Before any setup, the agent asks whether to fully initialize the
-project or to run **policy-only**; policy-only writes only the marked policy block into one
-existing agent markdown file and creates no `.api-guardrail/`, toolchain, scans, ledgers,
-dashboard, or runtime counters.
+project or to run **policy-only**; policy-only copies the project standard from
+`references/api-call-and-tool-calling-policy.md` into one existing agent markdown file and
+creates no `.api-guardrail/`, toolchain, scans, ledgers, dashboard, or runtime counters. That
+standard contains development and testing rules only — no skill, script, scan, or dashboard
+instructions.
 
 ## What it never does
 
@@ -136,7 +139,7 @@ performs the same download and comparison without writing anything.
 
 | File | Contents |
 |---|---|
-| `.api-guardrail/registry.json` | API types, key names, test/production classification, production decision and verification/fixture state, risk, the user-supplied price book (`price`, `price_discovery`, `price_history`), project classification, agent tool loops (including loops the agent found by hand after manual code review), and standing policy. |
+| `.api-guardrail/registry.json` | API types, key names, test/production classification, production decision and verification/fixture state, risk, the user-supplied price book (`price`, `price_discovery`, `price_history`), agent tool loops (including loops the agent found by hand after manual code review), and standing policy. |
 | `.api-guardrail/.gitignore` | Generated rules keeping `tools/`, `scan/`, `temp/`, `daily/`, and `mocks/` out of the project's Git history; `registry.json` stays reviewable. |
 | `.api-guardrail/daily/YYYY-MM-DD.jsonl` | Actual outbound attempts: timestamp, API type, and count, plus optional `start`/`finish` events that attach response-side token usage without recounting. A guarded execution writes at most 100 attempt start rows. No payloads or secrets. |
 | `.api-guardrail/daily/YYYY-MM-DD.tools.jsonl` | Agent tool calls: timestamp, tool name, and count. Kept separate from API-call totals; a guarded execution writes at most 100 tool rows. No payloads or secrets. |

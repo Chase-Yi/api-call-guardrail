@@ -7,21 +7,25 @@ agent's question tool **before** any initialization:
 * ``full`` — full project initialization: project agent memory, scan-tool
   setup, onboarding scan, ``.api-guardrail/registry.json``, ledgers, and the
   dashboard.
-* ``policy-only`` — write only the normative guardrail process into an
-  **existing** project agent markdown file (``AGENTS.md``,
-  ``.github/copilot-instructions.md``, ``CLAUDE.md``, ``GEMINI.md``, or a
-  ``.cursor/rules/*.mdc`` file). No ``.api-guardrail/`` directory, no scan
-  toolchain, no scans, no ledgers, and no dashboard are created. The policy is
-  advisory in this mode.
+* ``policy-only`` — copy the normative development and testing standard from
+  ``references/api-call-and-tool-calling-policy.md`` into an **existing** project
+  agent markdown file (``AGENTS.md``, ``.github/copilot-instructions.md``,
+  ``CLAUDE.md``, ``GEMINI.md``, or a ``.cursor/rules/*.mdc`` file). That policy
+  document contains only the rules the project must follow; it deliberately
+  contains no instructions about this skill, its scripts, or its scans. No
+  ``.api-guardrail/`` directory, no scan toolchain, no scans, no ledgers, and no
+  dashboard are created. The policy is advisory in this mode.
 
-The marked block is extracted from the installed ``SKILL.md`` so the policy
-text cannot drift between the instruction file and the project memory copy.
+The full-mode block is extracted from the installed ``SKILL.md``; the
+policy-only block is extracted from the policy reference. Each block is copied
+verbatim so the text cannot drift between releases and the project copy.
 Only the block is replaced; every other line of the target file is preserved.
 
 Usage:
     python scripts/install_mode.py status --root . --json
     python scripts/install_mode.py apply --root . --mode policy-only --json
     python scripts/install_mode.py apply --root . --mode policy-only --target AGENTS.md --json
+    python scripts/install_mode.py show --mode policy-only --json
 
 Exit codes: 0 success, 2 error, 3 no existing agent markdown file found.
 """
@@ -39,6 +43,7 @@ from typing import Any, Dict, List, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_MD = SCRIPT_DIR.parent / "SKILL.md"
+POLICY_MD = SCRIPT_DIR.parent / "references" / "api-call-and-tool-calling-policy.md"
 
 BEGIN_MARKER = "<!-- api-call-guardrail:begin -->"
 END_MARKER = "<!-- api-call-guardrail:end -->"
@@ -58,10 +63,10 @@ CURSOR_RULES_GLOB = ".cursor/rules/*.mdc"
 ALLOWED_SUFFIXES = {".md", ".mdc", ".markdown"}
 
 POLICY_ONLY_NOTE = (
-    "**Policy-only mode (advisory).** This project did not install the "
-    "guardrail toolchain, scan, registry, ledger, dashboard, or runtime "
-    "counters. The rules above are standing project instructions only. To "
-    "activate enforcement, choose full initialization and re-run the skill."
+    "**Policy-only mode (advisory).** No guardrail toolchain, scan, registry, "
+    "ledger, dashboard, or runtime counter is installed in this project. The "
+    "rules above are this project's standing instructions; enforcement is "
+    "activated separately when the guardrail tooling is installed."
 )
 
 
@@ -73,22 +78,23 @@ def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig")
 
 
-def _skill_block(skill_md: Path = SKILL_MD) -> str:
-    """Return the marked policy block from SKILL.md, including its markers."""
+def _block_from(source: Path, label: str) -> str:
+    """Return the marked block from one markdown source, including its markers."""
     try:
-        text = _read_text(skill_md)
+        text = _read_text(source)
     except OSError as exc:
-        raise InstallModeError(f"cannot read {skill_md}: {exc}") from exc
+        raise InstallModeError(f"cannot read {source}: {exc}") from exc
     if text.count(BEGIN_MARKER) != 1 or text.count(END_MARKER) != 1:
         raise InstallModeError(
-            "SKILL.md must contain exactly one api-call-guardrail begin/end "
+            f"{label} must contain exactly one api-call-guardrail begin/end "
             "marker pair"
         )
     start = text.index(BEGIN_MARKER)
     end = text.index(END_MARKER) + len(END_MARKER)
     block = text[start:end]
-    # SKILL.md presents the block inside a blockquote; project memory files
-    # must receive plain markdown, not a quote.
+    # SKILL.md presents its block inside a blockquote; project memory files
+    # must receive plain markdown, not a quote. The policy reference is already
+    # plain markdown, so this is a no-op there.
     lines = []
     for line in block.splitlines():
         if line.startswith("> "):
@@ -100,11 +106,28 @@ def _skill_block(skill_md: Path = SKILL_MD) -> str:
     return "\n".join(lines)
 
 
+def _skill_block(skill_md: Path = SKILL_MD) -> str:
+    """Return the marked full-initialization block from SKILL.md."""
+    return _block_from(skill_md, "SKILL.md")
+
+
+def _policy_block(policy_md: Path = POLICY_MD) -> str:
+    """Return the marked project standard from the policy reference."""
+    return _block_from(policy_md, "references/api-call-and-tool-calling-policy.md")
+
+
+def source_path(mode: str) -> Path:
+    """The markdown file a mode copies its block from."""
+    if mode not in MODES:
+        raise InstallModeError(f"mode must be one of {', '.join(MODES)}")
+    return POLICY_MD if mode == "policy-only" else SKILL_MD
+
+
 def render_block(mode: str) -> str:
     """Render the project-memory block for one install mode."""
     if mode not in MODES:
         raise InstallModeError(f"mode must be one of {', '.join(MODES)}")
-    block = _skill_block()
+    block = _policy_block() if mode == "policy-only" else _skill_block()
     # Drop any old mode line so repeated applies are idempotent.
     block = MODE_RE.sub("", block).replace("\n\n\n", "\n\n")
     block = block.replace(BEGIN_MARKER, f"{BEGIN_MARKER}\ninstall_mode: {mode}", 1)
@@ -180,6 +203,7 @@ def inspect(root: Path) -> Dict[str, Any]:
         "block_present": bool(selected),
         "candidates": candidates,
         "skill_md": str(SKILL_MD),
+        "policy_md": str(POLICY_MD),
     }
 
 
@@ -274,6 +298,15 @@ def apply_block(root: Path, mode: str, target: Optional[str] = None) -> Dict[str
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    # The policy text is UTF-8 (em dashes, arrows). A Windows console defaults
+    # to a legacy code page, so force UTF-8 on the streams we write to.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser(description="api-call-guardrail install-mode helper")
     sub = parser.add_subparsers(dest="command", required=True)
     status_parser = sub.add_parser("status", help="report the installed mode and target")
@@ -284,7 +317,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     apply_parser.add_argument("--mode", choices=list(MODES), required=True)
     apply_parser.add_argument("--target", default=None, help="explicit project-relative markdown file")
     apply_parser.add_argument("--json", action="store_true")
+    show_parser = sub.add_parser("show", help="print the exact block a mode would write")
+    show_parser.add_argument("--mode", choices=list(MODES), default="policy-only")
+    show_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.command == "show":
+        try:
+            block = render_block(args.mode)
+        except InstallModeError as exc:
+            print(f"install_mode: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({
+                "status": "ok",
+                "mode": args.mode,
+                "source": str(source_path(args.mode)),
+                "block": block,
+            }, indent=2))
+        else:
+            print(block)
+        return 0
 
     root = Path(args.root).resolve()
     if not root.is_dir():

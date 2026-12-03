@@ -4,12 +4,15 @@ description: >
   API call cost and call-count discipline for Python and TypeScript/JavaScript coding projects.
   Use this skill whenever a task will run, test, debug, or retry code that can make billable
   outbound API calls, or when an AI agent (tool/function calling) can loop. Ask the install
-  mode (full initialization vs policy-only) through the question tool before any setup. In
+  mode (full initialization vs policy-only) through the question tool before any setup;
+  policy-only copies the standalone project standard in
+  `references/api-call-and-tool-calling-policy.md` into an existing agent markdown file. In
   full mode, install and run mandatory Python AST + regex, TypeScript/JavaScript AST + regex,
   Semgrep, and AI-agent tool-loop scans; cross-validate call evidence; find API keys, call
-  types, core logic, duplicate/wasteful calls, and risk; classify the project (API-only,
-  agent-tool-only, both, neither), choose the scan channels, and manually explore the codebase
-  when a scanner is uncertain or unsupported; find agent tool handlers that make paid API calls
+  types, core logic, duplicate/wasteful calls, and risk; always scan API calls and AI-agent
+  tool calling together (both channels on every scan, no project classification step) and
+  manually explore the codebase when a scanner is uncertain or unsupported; find agent tool
+  handlers that make paid API calls
   and require an explicit loop/tool-call limit for each; ask every API-type price once at
   onboarding, store it in the project registry, never ask again before every run, update it
   only from user-supplied information (never search for prices), and recommend asking the
@@ -20,7 +23,7 @@ description: >
   and explicit confirmation before every execution; force-open the local daily dashboard in a
   browser after every execution; and report actual daily call and tool-call totals.
 license: MIT
-version: 2.17.0
+version: 2.18.0
 ---
 
 # API Call Guardrail
@@ -35,17 +38,22 @@ version: 2.17.0
 > | Choice | What happens |
 > |---|---|
 > | **A. Full initialization** | Full project setup: write the standing procedure into project agent memory, install the pinned scan toolchain, run the onboarding scan, create `.api-guardrail/registry.json`, and enforce every run gate in this skill. |
-> | **B. Policy-only** | Write only the normative guardrail process into an **existing** project agent markdown file (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules/*.mdc`). Do **not** create `.api-guardrail/`, install the scan toolchain, run scans, create ledgers, start the dashboard, or instrument runs. The policy is advisory. |
+> | **B. Policy-only** | Copy the project standard from `references/api-call-and-tool-calling-policy.md` into an **existing** project agent markdown file (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules/*.mdc`). That standard contains only the development and testing rules for billable API calls and LLM tool calling; it contains no instructions about this skill, its scripts, or its scans. Do **not** create `.api-guardrail/`, install the scan toolchain, run scans, create ledgers, start the dashboard, or instrument runs. The policy is advisory. |
 >
 > - Never initialize, install, scan, or edit project files before the user chooses. Never
 >   choose for the user, never default to A or B, and never treat silence as a choice. If the
 >   host has no question tool, ask in the reply and stop.
 > - For choice B, run
 >   `python <skill-dir>/scripts/install_mode.py apply --root . --mode policy-only --json`.
->   It extracts the marked block from this SKILL.md, writes it into exactly one existing agent
->   markdown file, preserves every other line, and records `install_mode: policy-only`. If no
->   existing agent markdown file is found, do not create one silently: offer choice A or ask
->   for an explicit `--target <path>`.
+>   It copies the marked block from `references/api-call-and-tool-calling-policy.md` verbatim
+>   (`show --mode policy-only` prints the exact text) into exactly one existing agent
+>   markdown file, preserves every other line, and records `install_mode: policy-only`. You may
+>   also read that file and paste its rules into the target yourself; do not add skill,
+>   script, scan, or dashboard instructions to it. If several existing agent markdown files
+>   are found, list them from `install_mode.py status --root . --json` and ask the user which
+>   document to update, then pass it as `--target <path>`. If no existing agent markdown file
+>   is found, do not create one silently: offer choice A or ask for an explicit
+>   `--target <path>`.
 > - Record the answer in the marked project memory block (`install_mode: full` or
 >   `install_mode: policy-only`). Do not ask again in the same project unless the user asks
 >   to switch modes. Switching policy-only → full requires the full initialization steps.
@@ -187,36 +195,36 @@ version: 2.17.0
 > 5. In policy-only mode, state the finding and recommended bound; do not install or run
 >    the monitor.
 >
-> **PROJECT CLASSIFICATION & TOOL SELECTION — DECIDE, SCAN, THEN EXPLORE.**
+> **DUAL-CHANNEL MANDATE — ALWAYS SCAN API CALLS AND AGENT TOOL CALLING TOGETHER.**
 >
-> In full initialization, before scanning, classify what the project needs:
+> There is no project classification step. This skill always monitors **both** channels, in
+> every project, on every scan:
 >
-> | Classification | Meaning | Channels |
-> |---|---|---|
-> | `api-only` | Paid outbound API calls, no agent tool loop. | API AST/regex + Semgrep; the tool scanner should report 0 loops. |
-> | `agent-tool-only` | Agent tool loops whose tools do not call paid APIs; the model call itself may still be paid. | Tool scanner + API scanners for the model client. |
-> | `both` | Agent tool loops plus paid API calls in tools or elsewhere. | All channels; combine API and tool-loop risk. |
-> | `neither` | No paid call or agent tool loop found. | All channels report none; say so with evidence and do not instrument. |
+> 1. **API-call channel** — every billable outbound call: direct HTTP, SDK clients,
+>    GraphQL/gRPC, WebSocket/SSE, shell/CLI wrappers, and the model request itself when it is
+>    paid.
+> 2. **Agent tool-calling channel** — every agent tool/function-calling loop, its tool
+>    definitions and handlers, which handlers make paid API calls, and whether each paid tool
+>    has an explicit loop/tool-call limit.
+>
+> Rules:
 >
 > 1. Always run the orchestrator `scan_api_calls.py`; it runs the Python AST/regex,
->    TypeScript/JavaScript AST/regex, Semgrep, and agent tool-loop channels. Never run only
->    one channel because you assume the others are irrelevant.
-> 2. Choose which findings need monitoring. An agent loop always needs the tool-loop check;
->    every outbound paid call, including the model request inside the loop, needs the
->    API-call check.
+>    TypeScript/JavaScript AST/regex, Semgrep, and agent tool-loop channels. Never run only one
+>    channel, and never skip a channel because the project "looks like" it only needs one.
+> 2. Report both channels in every scan summary, including the empty ones. A channel that found
+>    nothing is reported as empty together with the evidence that it ran.
 > 3. If a scanner is uncertain, unsupported, finds nothing, or the framework/dispatcher is
->    generated or hidden, **explore the codebase yourself**: entrypoints, agent
->    construction, tool registry/dispatch, model client, SDK wrappers, language-server
->    definitions/references, lockfiles, and one end-to-end model → tool → model trace.
->    Record manual findings with `found_by: ["manual"]`, the evidence, and a confidence.
->    A scanner miss is not proof of absence, and a regex hit is not proof of a call.
-> 4. Record the decision in `.api-guardrail/registry.json` under
->    `project_classification` (classification, needs_api_call_monitoring,
->    needs_agent_tool_call_monitoring, reason, channels_used, manual_exploration,
->    decided_at).
-> 5. Do not instrument or run when the classification is `neither`; report the evidence. Do
->    not claim coverage for a channel you did not run. In policy-only mode, give the
->    classification advice only; do not install or run tools.
+>    generated or hidden, **explore the codebase yourself**: entrypoints, agent construction,
+>    tool registry/dispatch, model client, SDK wrappers, language-server
+>    definitions/references, lockfiles, and one end-to-end model → tool → model trace. Record
+>    manual findings with `found_by: ["manual"]`, the evidence, and a confidence. A scanner
+>    miss is not proof of absence, and a regex hit is not proof of a call.
+> 4. Never conclude that a project does not need the tool-call channel. When there is no agent
+>    loop, the tool scanner reports zero sites and the API channel still runs; when there are
+>    no paid API calls, the API channel reports zero candidates and the tool channel still runs.
+> 5. In policy-only mode, state both channels as project rules only; do not install or run
+>    tools.
 >
 > **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
@@ -331,10 +339,12 @@ version: 2.17.0
 > 16. **Install mode.** Record `install_mode: full` or `install_mode: policy-only` here.
 >     Policy-only writes only this block into an existing project agent markdown file and
 >     never installs scans, ledgers, the dashboard, or runtime counters.
-> 17. **Classify and choose channels.** Classify the project as `api-only`,
->     `agent-tool-only`, `both`, or `neither`; run the orchestrator; if a scanner is
->     uncertain, unsupported, or finds nothing, explore the codebase manually and record
->     `found_by: ["manual"]` + evidence in the registry's `project_classification`.
+> 17. **Scan both channels, always.** Every scan covers billable API calls **and** AI-agent
+>     tool calling; there is no project classification step and no channel is ever skipped.
+>     Run the orchestrator, report each channel's result even when it is empty, and when a
+>     scanner is uncertain, unsupported, or finds nothing, explore the codebase manually and
+>     record `found_by: ["manual"]` + evidence in the registry (`agent_tool_calls` for agent
+>     loops, the API type's risk fields for other paid loops).
 > 18. **Price lifecycle.** Ask once per API type at onboarding and store the user-supplied
 >     price in `.api-guardrail/registry.json` (`price_book.py`). Never ask again before
 >     every run; update from user conversation. On the first `unknown`, record it and
@@ -462,17 +472,28 @@ initialization** (see the top gate). It is recorded in the project memory block 
 5. Enforce every scan, estimate, confirmation, ledger, dashboard, and tool-loop gate in
    this skill for all later tasks.
 
-**B. Policy-only** — advisory project instructions only:
+**B. Policy-only** — the project standard only, no enforcement:
 
 - Run `python <skill-dir>/scripts/install_mode.py apply --root . --mode policy-only --json`.
-  The helper extracts the marked block from this SKILL.md, writes it into exactly one
-  **existing** agent markdown file in this order: `AGENTS.md`,
-  `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/*.mdc`.
-  It preserves every unrelated line, is idempotent, and records
-  `install_mode: policy-only`.
+  The helper copies the marked block from
+  `references/api-call-and-tool-calling-policy.md` — the project's development and testing
+  standard for billable API calls and LLM tool calling — into exactly one **existing** agent
+  markdown file in this order: `AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`,
+  `GEMINI.md`, `.cursor/rules/*.mdc`. It preserves every unrelated line, is idempotent, and
+  records `install_mode: policy-only`.
+- That reference file is written for developers and reviewers: it states the rules and
+  constraints only (hard ceilings, bounds, retries, pagination, tool-loop limits, waste
+  prevention, test and fixture rules, secrets, prices, counting, a review checklist, and
+  prohibited patterns). It deliberately contains **no** skill, script, scan, ledger, or
+  dashboard instructions, so it reads as the project's own standard.
+- You may instead read the reference file and paste its rules into the target yourself; use
+  `install_mode.py show --mode policy-only` when you need the exact text.
 - Do **not** create `.api-guardrail/`, install the scan toolchain, run scans, create
   ledgers, start the dashboard, or instrument runs. No runtime enforcement exists in this
   mode; the block is a standing project rule.
+- If several existing agent markdown files are found, list them with
+  `install_mode.py status --root . --json` and ask the user which document to update before
+  writing; pass the choice as `--target <path>`.
 - If no existing agent markdown file is found, the helper exits `3` with
   `status: no-target`. Do not silently create `AGENTS.md`: offer full initialization or ask
   the user for an explicit `--target <path>`.
@@ -639,27 +660,28 @@ Rules:
   `api_call_scanner.mjs`, and `semgrep_api_rules.yml` before approving setup if you need a
   supply-chain review.
 
-### Project classification and scan-channel selection
+### Scan channels — always API calls and agent tool calling
 
-The agent must decide **what this project actually needs monitored** before it starts a
-scan, choose the right scripts, and explore the code when the scanners cannot decide alone.
+Every scan runs **both** monitoring channels. There is no classification step and no way to
+opt out of one channel, even when a project looks like it only needs one:
 
-| Classification | Signals | Channels to use | Monitoring decision |
-|---|---|---|---|
-| `api-only` | HTTP/SDK calls, no model tool list, no tool dispatch loop | Python/TS AST + regex, Semgrep | API-call counting; the tool scanner should report 0 loops |
-| `agent-tool-only` | Model calls with `tools`/`bind_tools`/`ToolNode` and tool executions, no paid HTTP in handlers; the model itself may still be a paid API | Agent tool-loop scanner + API scanners for the model client | Tool-loop limits; count the model request as an API call when it is paid |
-| `both` | Agent tool loops plus paid calls in tools or elsewhere | All channels, including Semgrep and the agent tool scanner | Both API counting and tool-loop limits |
-| `neither` | No paid API call and no agent tool loop found after all channels and manual exploration | All channels | Do not instrument; say so with evidence |
+- **API-call channel** — every billable outbound call, including the model request when it is
+  paid. Python AST/regex and TypeScript/JavaScript AST/regex scanners plus Semgrep rules,
+  cross-validated against each other.
+- **Agent tool-calling channel** — agent loops, tool definitions, paid handlers, and
+  loop/tool-call limits, from the agent tool-loop scanner.
 
 Workflow:
 
 1. Read manifests, lockfiles, framework config, and the import graph; identify the model
    client (OpenAI/Anthropic/Google/local), agent framework, tool registry, and dispatcher.
 2. Run the orchestrator `scan_api_calls.py`; it runs every channel. Do not run only the
-   API scanner or only the tool scanner because you assume the other is irrelevant.
+   API scanner or only the tool scanner.
 3. Read `call_candidates`, `agent_tool_calls`, `summary`, and `errors`. If the scan is
-   `partial`, fix the parse/engine problem before classifying.
-4. Classify the project and write `project_classification` to the registry (see Phase 3).
+   `partial`, fix the parse/engine problem before reading the results.
+4. Report both channels in the scan summary — candidate/confirmed counts for API calls and
+   sites/unbounded/paid-without-limit counts for tool loops — including zeros, so an empty
+   channel is visibly empty rather than missing.
 5. If a scanner is uncertain, unsupported, finds nothing, or the framework/dispatcher is
    generated or hidden, **explore the codebase yourself**:
    - entrypoints: CLI, HTTP routes, workers, cron, queue consumers, notebooks, tests;
@@ -683,8 +705,8 @@ Workflow:
    pagination loop that calls a paid API is an **API-call** risk, not an agent tool loop:
    record it in that API type's `risk` / `risk_reason` / `risk_evidence`, not in
    `agent_tool_calls`.
-8. If the project is `neither`, do not instrument or run; report the evidence. If a
-   channel was not run, do not claim coverage for it.
+8. When both channels find nothing, say so with the evidence that every channel ran. Do not
+   claim the project is clean, and do not claim coverage for a channel you did not run.
 
 ### Agent tool-calling loop scan and monitor
 
@@ -947,14 +969,13 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     `.api-guardrail/temp/` copy (respecting the paid-API edit gate), wrap the copy's central
     tool dispatcher with `tool_call_counter.py` / `.mjs` (100 tool calls, exit `102`), and
     report the original `file:line` risk plus the recommended real fix after the run.
-23. **Classify the project and choose the scan channels.** Before scanning, classify the
-    project as `api-only`, `agent-tool-only`, `both`, or `neither`. Run the orchestrator (all
-    channels), read the evidence, and record `project_classification` in the registry. If a
-    scanner is uncertain, unsupported, or finds nothing, manually explore entrypoints, agent
-    construction, tool registry/dispatch, model client, SDK wrappers, language-server
-    definitions/references, lockfiles, and one end-to-end model → tool → model trace; record
-    `found_by: ["manual"]`. A scanner miss is not proof of absence; do not instrument a
-    `neither` project.
+23. **Scan both channels, always.** Every scan covers billable API calls **and** AI-agent tool
+    calling; there is no project classification step and no channel is optional. Run the
+    orchestrator (all channels), read the evidence, and report both channels including empty
+    ones. If a scanner is uncertain, unsupported, or finds nothing, manually explore
+    entrypoints, agent construction, tool registry/dispatch, model client, SDK wrappers,
+    language-server definitions/references, lockfiles, and one end-to-end model → tool → model
+    trace; record `found_by: ["manual"]`. A scanner miss is not proof of absence.
 24. **The price book is the source of truth after onboarding.** Read
     `.api-guardrail/registry.json` before every run; do not ask again. Merge user updates
     immediately (`price_history`, `last_updated_at`, `source: "user"`), refresh the
@@ -1008,21 +1029,20 @@ Do this for **Python, TypeScript, and JavaScript** projects only. Read files; do
 API call during discovery. If the project is another language, stop and say this skill does not
 cover it yet; do not pretend that a partial regex pass is a full inventory.
 
-### 3.0 Classify the project and choose channels
+### 3.0 Run every scan channel
 
-Before scanning, classify what this project actually needs monitored (see the top
-"Project classification & tool selection" gate):
+There is no project classification step. Every onboarding scan runs the API-call channel and
+the agent tool-calling channel (see the top "Dual-channel mandate"):
 
-- `api-only` — paid outbound calls, no agent tool loop;
-- `agent-tool-only` — agent tool loops whose tools do not call paid APIs (the model may still
-  be a paid API);
-- `both` — agent tool loops plus paid API calls;
-- `neither` — no paid call or agent tool loop after all channels and manual exploration.
+- API-call channel — Python AST/regex, TypeScript/JavaScript AST/regex, and Semgrep, cross-
+  validated for every billable outbound call;
+- agent tool-calling channel — agent loops, tool definitions, paid handlers, and loop /
+  tool-call limits.
 
 Read manifests, lockfiles, framework config, and the import graph first. Then run the full
-orchestrator; never run only one channel because you assume the others are irrelevant. If a
-scanner is uncertain, unsupported, or finds nothing, follow §3.6 and record manual evidence.
-Write the classification and channels to the registry in Phase 3.
+orchestrator; never run only one channel. Report both channels including zeros. If a scanner
+is uncertain, unsupported, or finds nothing, follow §3.6 and record manual evidence. Write the
+scan results and the manual evidence to the registry in Phase 3.
 
 ### 3.1 Find key names (never values)
 
@@ -1600,26 +1620,6 @@ existing record; do not erase previously approved entries.
       "recommendation": "Keep the bound and wrap the central tool dispatcher with tool_call_counter."
     }
   ],
-  "project_classification": {
-    "classification": "both",
-    "needs_api_call_monitoring": true,
-    "needs_agent_tool_call_monitoring": true,
-    "reason": "OpenAI agent tool loop with a paid order tool plus direct API calls",
-    "channels_used": [
-      "python-ast",
-      "python-regex",
-      "typescript-ast",
-      "typescript-regex",
-      "semgrep",
-      "agent-tool-scanner",
-      "manual"
-    ],
-    "manual_exploration": [
-      "read src/agent.py dispatcher and caller chain",
-      "confirmed the fetch_orders handler reaches the vendor HTTP call"
-    ],
-    "decided_at": "2026-11-29T10:00:00Z"
-  },
   "scan": {
     "last_scan_at": "2026-11-29T10:00:00Z",
     "last_full_scan_at": "2026-11-29T10:00:00Z",
@@ -1656,8 +1656,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.17.0",
-    "remote_version": "2.17.0",
+    "installed_version": "2.18.0",
+    "remote_version": "2.18.0",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1695,10 +1695,10 @@ existing record; do not erase previously approved entries.
     "max_tool_calls_per_execution": 100,
     "tool_budget_exit_code": 102,
     "tool_budget_cannot_be_raised": true,
-    "classify_project_before_scanning": true,
-    "select_scan_channels_by_project_type": true,
+    "classify_project_before_scanning": false,
+    "scan_api_calls_always": true,
+    "scan_agent_tool_calling_always": true,
     "manual_exploration_when_scanner_ambiguous": true,
-    "record_project_classification_in_registry": true,
     "never_trust_scanner_alone": true,
     "price_intake_once_at_onboarding": true,
     "never_ask_price_before_every_run": true,
@@ -1752,7 +1752,7 @@ existing record; do not erase previously approved entries.
       "Ask the install mode through the question tool after download and before initialization: full project setup or policy-only (write only the marked policy block into an existing agent markdown file; no .api-guardrail, scans, ledgers, dashboard, or runtime counters).",
       "Scan AI agent tool/function-calling loops and require an explicit max steps/turns or tool-call limit for every paid tool; retries, timeouts, and framework defaults are not sufficient.",
       "Wrap the instrumented copy's central tool dispatcher with tool_call_counter.py/.mjs: 100 tool calls per process, exit 102, separate daily tool ledger; the cap cannot be raised.",
-      "Classify the project before scanning (api-only, agent-tool-only, both, neither), run all scan channels, and manually explore the codebase when a scanner is ambiguous, unsupported, or empty; record found_by manual evidence.",
+      "Scan API calls and AI-agent tool calling together on every scan (no project classification step, no channel skipped), report both channels including empty ones, and manually explore the codebase when a scanner is ambiguous, unsupported, or empty; record found_by manual evidence.",
       "Ask each API type's price once at onboarding, store it in .api-guardrail/registry.json, and never ask again before every run; read the stored price, update it only from user-supplied information.",
       "On the first unknown price, record unknown and recommend that the user ask the project manager/owner; never search, browse, or invent a price."
     ]
@@ -2430,7 +2430,7 @@ response body in project memory.
 | API type or core logic not found | Stop, name what is missing, ask the user. |
 | Scan toolchain missing or setup fails | Stop; report the exact missing engine and the installer error. Do not run, and do not replace the scan with a regex-only guess. |
 | Scan report is `partial` | Stop; inspect `.api-guardrail/scan/latest.json` errors, fix the engine/parse issue, and rerun the scan before estimating. |
-| Project has both API calls and agent tool loops | Classify it `both`, show API and tool-loop risk together, and apply both hard caps. |
+| Project has both API calls and agent tool loops | Show API and tool-loop risk together, and apply both hard caps. Both channels run for every project, so there is nothing to classify or enable. |
 | Real invocation parameters are unknown | Do not guess and do not run; ask for the argument, config, or row count needed to compute calls. |
 | 100-call hard stop fires (exit 101) | Report the run as truncated at the ceiling; do not retry the remainder in the same approval, and never remove the guard. |
 | User insists on more than 100 calls | Explain the fixed ceiling; split into separately reviewed executions or reduce the parameters. The cap is never raised. |
@@ -2458,7 +2458,7 @@ response body in project memory.
 
 - [ ] The install mode (full initialization or policy-only) was chosen through the question tool after download and before any setup, and recorded as `install_mode` in the marked project memory block.
 - [ ] In policy-only mode, only the marked block was written to an existing agent markdown file; no `.api-guardrail/`, scan toolchain, scans, ledgers, dashboard, or runtime counters were created.
-- [ ] The project was classified (`api-only`, `agent-tool-only`, `both`, or `neither`), all scan channels ran, `project_classification` is in the registry, and manual exploration with `found_by: ["manual"]` was recorded when a scanner was ambiguous, unsupported, or empty.
+- [ ] The API-call channel and the agent tool-calling channel both ran in every scan (no project classification step, no channel skipped), both were reported including zeros, and manual exploration with `found_by: ["manual"]` was recorded when a scanner was ambiguous, unsupported, or empty.
 - [ ] The agent tool-loop scan ran with the orchestrator; `agent_tool_calls.status` is `ok` and `summary.paid_call_without_limit_count` is 0, or the run was stopped and the copy was bounded.
 - [ ] Every paid tool has an explicit max steps/turns/iterations or tool-call limit; retries, timeouts, and framework defaults were not accepted as the limit.
 - [ ] The instrumented copy's central tool dispatcher calls `record_tool_call` / `recordToolCall`; the 101st tool call exits with code `102`; the separate `.api-guardrail/daily/<day>.tools.jsonl` ledger is written.
@@ -2524,8 +2524,9 @@ The close-out must also re-assert the six strengthened standing rules:
 - **Install mode is chosen, not assumed.** The block records `install_mode: full` or
   `install_mode: policy-only`. Policy-only has no `.api-guardrail/`, scan toolchain, ledger,
   dashboard, or runtime counters; it is a written project policy only.
-- **Project classification is recorded, not guessed.** The project is `api-only`,
-  `agent-tool-only`, `both`, or `neither`; all channels ran; manual exploration with
+- **Both channels always run.** Every scan covers billable API calls **and** AI-agent tool
+  calling; there is no project classification step and no channel is skipped or disabled.
+  Both results are reported, including an empty channel. Manual exploration with
   `found_by: ["manual"]` evidence is recorded when a scanner was ambiguous, unsupported, or
   empty. A scanner miss is never proof of absence.
 - **Agent tool loops are bounded.** Every paid tool has an explicit max steps/turns or
