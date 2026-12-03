@@ -144,6 +144,13 @@ TOOL_EXECUTION_HINTS = {
     "executeTool", "callTool", "runTool", "invokeTool", "dispatchTool",
     "handleToolCall", "handleToolCalls", "executeToolCall",
 }
+# Tokens that mark a loop as a tool-calling loop even when the model call and
+# the tool handler are wrapped in local functions instead of framework symbols.
+AGENT_SIGNAL_TOKENS = (
+    "tool_calls", "toolCalls", "tool_use", "toolUse", "function_call",
+    "functionCall", "tool_call_id", "toolCallId", "'role': 'tool'",
+    '"role": "tool"', "role=\"tool\"",
+)
 TOOL_CONSTRUCTORS = {
     "Tool", "FunctionTool", "StructuredTool", "QueryEngineTool", "DynamicTool",
     "Tool.from_function", "FunctionTool.from_defaults", "tool", "createTool",
@@ -328,9 +335,20 @@ def _looks_like_paid_call(name: str) -> bool:
 class ToolScanVisitor(ast.NodeVisitor):
     """Collect tool definitions, agent calls, loops, and limit evidence."""
 
-    def __init__(self, path: Path, text: str) -> None:
+    def __init__(
+        self,
+        path: Path,
+        text: str,
+        paid_helpers: Optional[Dict[str, List[str]]] = None,
+        model_helpers: Optional[Dict[str, List[str]]] = None,
+    ) -> None:
         self.path = path
         self.text = text
+        # Function names defined in this module whose body reaches a paid HTTP
+        # call or a model endpoint. A hand-written agent often wraps both in
+        # local helpers, so the loop body contains no framework symbol.
+        self.paid_helpers = paid_helpers or {}
+        self.model_helpers = model_helpers or {}
         self.scope: List[str] = []
         self.function_limits: List[List[Dict[str, Any]]] = [[]]
         self.module_limits: List[Dict[str, Any]] = []
@@ -682,6 +700,24 @@ class ToolScanVisitor(ast.NodeVisitor):
     def _record_loop(self, node: ast.AST, body: List[ast.AST], kind: str, test: ast.AST) -> None:
         agent_count, execution_count, choice, paid_evidence = _loop_contents(body)
         bound = _loop_bound(node, test, self, kind)
+        signals: List[str] = []
+        paid_helper_calls: List[str] = []
+        model_helper_calls: List[str] = []
+        for statement in body:
+            snippet = ast.get_source_segment(self.text, statement) or ""
+            for token in AGENT_SIGNAL_TOKENS:
+                if token in snippet and token not in signals:
+                    signals.append(token)
+            for child in ast.walk(statement):
+                if not isinstance(child, ast.Call):
+                    continue
+                name = _call_name(child) or ""
+                root = name.split(".")[0] if name else ""
+                line_text = f"{name} at {getattr(child, 'lineno', '?')}"
+                if root in self.paid_helpers and line_text not in paid_helper_calls:
+                    paid_helper_calls.append(line_text)
+                if root in self.model_helpers and line_text not in model_helper_calls:
+                    model_helper_calls.append(line_text)
         self.loops.append({
             "file": str(self.path),
             "line": getattr(node, "lineno", 0),
@@ -693,6 +729,9 @@ class ToolScanVisitor(ast.NodeVisitor):
             "tool_execution": execution_count > 0,
             "agent_calls": agent_count,
             "tool_choice_required": choice,
+            "agent_signals": signals[:8],
+            "paid_helper_calls": paid_helper_calls[:8],
+            "model_helper_calls": model_helper_calls[:8],
             "paid_evidence": paid_evidence,
             "limits": _dedupe_limits(self.function_limits[-1] if self.scope else self.module_limits),
             "confidence": "ast",
@@ -840,6 +879,41 @@ def _tool_definition_from_items(
     return records
 
 
+def _local_helper_kinds(tree: ast.AST) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """Map local function names to the paid/model calls inside their bodies.
+
+    A hand-written agent usually wraps the model request and the paid tool in
+    plain helpers, so the loop body calls ``ask_llm()`` and ``fetch_order()``
+    instead of a framework symbol. The loop is still an agent tool loop, and the
+    scanner must see the paid path without inventing framework detections.
+    """
+    paid: Dict[str, List[str]] = {}
+    model: Dict[str, List[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        paid_hits: List[str] = []
+        model_hits: List[str] = []
+        for child in ast.walk(node):
+            if not isinstance(child, ast.Call):
+                continue
+            name = _call_name(child) or ""
+            if not name:
+                continue
+            evidence = f"{name} at {getattr(child, 'lineno', '?')}"
+            if _looks_like_paid_call(name):
+                if evidence not in paid_hits:
+                    paid_hits.append(evidence)
+            elif _framework_for_name(name):
+                if evidence not in model_hits:
+                    model_hits.append(evidence)
+        if paid_hits:
+            paid.setdefault(node.name, paid_hits[:5])
+        if model_hits:
+            model.setdefault(node.name, model_hits[:5])
+    return paid, model
+
+
 def scan_python_file(path: Path, text: str) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "tool_defs": [], "agent_calls": [], "loops": [], "limits": [],
@@ -851,7 +925,8 @@ def scan_python_file(path: Path, text: str) -> Dict[str, Any]:
     except SyntaxError as exc:
         result["parse_error"] = f"{path}: syntax error at line {exc.lineno}"
         return result
-    visitor = ToolScanVisitor(path, text)
+    paid_helpers, model_helpers = _local_helper_kinds(tree)
+    visitor = ToolScanVisitor(path, text, paid_helpers, model_helpers)
     visitor.visit(tree)
     result.update({
         "tool_defs": visitor.tool_defs,
@@ -1043,10 +1118,21 @@ def scan_js_text(path: Path, text: str) -> Dict[str, Any]:
             continue
         block_end = _js_block_end(lines, index)
         body = "\n".join(lines[index:block_end])
+        signals = sorted({
+            match.group(0)
+            for match in re.finditer(
+                r"tool_calls|toolCalls|tool_use|toolUse|function_call|functionCall|"
+                r"tool_call_id|toolCallId|role\s*:\s*['\"]tool['\"]",
+                body,
+            )
+        })
+        loop_paid = paid_evidence(index, block_end)
+        handwritten = bool(signals) and bool(loop_paid)
         if not (
             JS_AGENT_CALL_RE.search(body)
             or re.search(r"\b(?:executeTool|callTool|runTool|dispatchTool|handleToolCall)\b", body)
             or re.search(r"\btool\.(?:execute|run|call)\b", body)
+            or handwritten
         ):
             continue
         forward_calls = [
@@ -1064,7 +1150,10 @@ def scan_js_text(path: Path, text: str) -> Dict[str, Any]:
             "tool_execution": bool(re.search(r"\b(?:executeTool|callTool|runTool|dispatchTool|handleToolCall|tool\.(?:execute|run|call))\b", body)),
             "agent_calls": len(forward_calls),
             "tool_choice_required": bool(re.search(r"tool_choice\s*:\s*['\"](?:required|any)['\"]", body)),
-            "paid_evidence": paid_evidence(index, block_end),
+            "agent_signals": signals[:8],
+            "paid_helper_calls": [],
+            "model_helper_calls": [],
+            "paid_evidence": loop_paid,
             "limits": nearby_limits(index + 1),
             "confidence": "regex",
         })
@@ -1335,18 +1424,36 @@ def _build_sites(
                 call for call in agent_calls
                 if start <= int(call.get("line") or 0) <= end
             ]
+            # A hand-written agent loop calls local wrappers instead of a
+            # framework symbol: tool-call signals plus a paid path (direct,
+            # through a local helper, or through a resolved paid tool) is an
+            # agent tool loop even without a framework match.
+            handwritten = bool(
+                not inside
+                and not loop.get("tool_execution")
+                and not loop.get("tool_choice_required")
+                and not int(loop.get("agent_calls") or 0)
+                and loop.get("agent_signals")
+                and (
+                    loop.get("paid_evidence")
+                    or loop.get("paid_helper_calls")
+                    or loop.get("model_helper_calls")
+                )
+            )
             if (
                 not inside
                 and not loop.get("tool_execution")
                 and not loop.get("tool_choice_required")
                 and not int(loop.get("agent_calls") or 0)
+                and not handwritten
             ):
                 continue
             site = dict(loop)
             site["file"] = file
             site["agent_calls_detail"] = inside
             site["tools"] = _unique_items([tool for call in inside for tool in call.get("tools") or []])
-            site["framework"] = (inside[0].get("framework") if inside else "unknown")
+            site["framework"] = (inside[0].get("framework") if inside else ("hand-written-tool-loop" if handwritten else "unknown"))
+            site["handwritten"] = handwritten
             site["paid_tools"] = _find_tools_for_site(site, tool_defs)
             if not any(tool.get("paid_api") is True for tool in site["paid_tools"]) and site.get("paid_evidence"):
                 site["paid_tools"] = [
@@ -1379,7 +1486,45 @@ def _build_sites(
             site["tools"] = call.get("tools") or []
             site["paid_tools"] = _find_tools_for_site(site, tool_defs)
             sites.append(site)
-    return sites
+    return _drop_nested_handwritten_loops(sites)
+
+
+LOOP_SITE_KINDS = {
+    "while-true", "while-condition", "while-loop", "while-condition-js",
+    "for-loop", "for-loop-js",
+}
+
+
+def _drop_nested_handwritten_loops(sites: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep the outer hand-written loop; drop its inner per-tool sub-loops.
+
+    A hand-written dispatcher is often ``while True:`` containing
+    ``for call in calls:``. Both match the same agent signals, so reporting
+    both would double the finding for one agent loop.
+    """
+    result: List[Dict[str, Any]] = []
+    for site in sites:
+        if site.get("kind") not in LOOP_SITE_KINDS or not site.get("handwritten"):
+            result.append(site)
+            continue
+        start = int(site.get("line") or 0)
+        end = int(site.get("end_line") or start)
+        nested = any(
+            other is not site
+            and other.get("file") == site.get("file")
+            and other.get("handwritten")
+            and other.get("kind") in LOOP_SITE_KINDS
+            and int(other.get("line") or 0) <= start
+            and int(other.get("end_line") or 0) >= end
+            and (
+                int(other.get("end_line") or 0) - int(other.get("line") or 0)
+                > end - start
+            )
+            for other in sites
+        )
+        if not nested:
+            result.append(site)
+    return result
 
 
 def _manages_loop(symbol: str) -> bool:
@@ -1480,7 +1625,12 @@ def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
     unique_defs: List[Dict[str, Any]] = []
     seen_defs = set()
     for item in tool_defs:
-        key = (item.get("file"), item.get("line"), item.get("name"), item.get("handler"))
+        key = (
+            item.get("file"),
+            item.get("name"),
+            item.get("handler"),
+            item.get("handler_line"),
+        )
         if key in seen_defs:
             continue
         seen_defs.add(key)

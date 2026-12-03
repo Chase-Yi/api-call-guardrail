@@ -188,7 +188,13 @@ The orchestrator runs and merges four local channels:
    (`api_call_scanner.mjs`).
 3. Semgrep AST-pattern matching (`semgrep_api_rules.yml`).
 4. Agent tool/function-calling loops (`agent_tool_scanner.py`): frameworks, tool
-   definitions, paid handlers, and explicit loop/tool-call limits.
+   definitions, paid handlers, and explicit loop/tool-call limits. A loop that
+   calls local wrappers (`ask_model()`, `fetch_order()`) instead of framework
+   symbols is still detected when the body carries tool-call signals
+   (`tool_calls`, `tool_call_id`, `role: "tool"`) and reaches a paid call; one
+   level of local helper resolution is used and the site is labelled
+   `hand-written-tool-loop`. A paginated paid batch loop without tool-call
+   signals is not reported as an agent loop.
 
 It writes `.api-guardrail/scan/latest.json` with `found_by`, `verification`,
 redacted snippets, enclosing functions, runtime paths and

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dedicated E2E for the v2.16.0, v2.17.0, and v2.18.0 features.
+"""Dedicated E2E for the v2.16.0, v2.17.0, and v2.18.x features.
 
 Run from the repository root (it may use the network on a fresh checkout to
 install the pinned scan toolchain):
@@ -525,7 +525,7 @@ def check_bounded_fixture() -> None:
 
 
 def main() -> int:
-    print("api-call-guardrail new-feature e2e (v2.18.0)")
+    print("api-call-guardrail new-feature e2e (v2.18.1)")
     check_policy_only()
     fixture = check_full_initialization()
     try:

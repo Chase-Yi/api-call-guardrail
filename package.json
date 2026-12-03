@@ -1,6 +1,6 @@
 {
   "name": "api-call-guardrail",
-  "version": "2.18.0",
+  "version": "2.18.1",
   "description": "In-place updater for the api-call-guardrail coding-agent skill: checks GitHub for the newest skill content and overwrites older installed copies, keeping a backup and refreshing skills-lock.json.",
   "type": "module",
   "bin": {

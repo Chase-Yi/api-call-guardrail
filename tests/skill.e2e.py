@@ -1004,6 +1004,54 @@ def check_agent_tool_scanner() -> None:
             "}\n",
             encoding="utf-8",
         )
+        # A hand-written agent that wraps the paid HTTP client and the model in
+        # local helpers: no framework symbol and no dispatch-hint name appears in
+        # the loop body. The loop is still an agent tool loop.
+        (source / "wrapped_agent.py").write_text(
+            "import json\n"
+            "import os\n\n"
+            "import requests\n\n"
+            "def fetch_order_detail(order_id):\n"
+            "    return requests.get(f'https://api.vendor.test/orders/{order_id}',\n"
+            "                        headers={'Authorization': os.getenv('K')})\n\n"
+            "def ask_model(messages, tools):\n"
+            "    return requests.post('https://llm.vendor.test/v1/chat/completions',\n"
+            "                         json={'messages': messages, 'tools': tools})\n\n"
+            "TOOLS = [{'type': 'function', 'function': {'name': 'fetch_order_detail'}}]\n\n"
+            "def run_agent(prompt):\n"
+            "    messages = [{'role': 'user', 'content': prompt}]\n"
+            "    while True:\n"
+            "        payload = ask_model(messages, TOOLS)\n"
+            "        message = payload['choices'][0]['message']\n"
+            "        calls = message.get('tool_calls') or []\n"
+            "        if not calls:\n"
+            "            return message.get('content', '')\n"
+            "        messages.append(message)\n"
+            "        for call in calls:\n"
+            "            args = json.loads(call['function']['arguments'])\n"
+            "            result = fetch_order_detail(args['order_id'])\n"
+            "            messages.append({'role': 'tool', 'tool_call_id': call['id'],\n"
+            "                             'content': json.dumps(result)})\n",
+            encoding="utf-8",
+        )
+        # A paginated paid batch job: no tool-calling signal, so it must NOT be
+        # reported as an agent tool loop.
+        (source / "batch_export.py").write_text(
+            "import requests\n\n"
+            "def export_all():\n"
+            "    page = 1\n"
+            "    rows = []\n"
+            "    while True:\n"
+            "        response = requests.get('https://api.vendor.test/orders',\n"
+            "                                params={'page': page})\n"
+            "        items = response.json().get('items', [])\n"
+            "        if not items:\n"
+            "            break\n"
+            "        rows.extend(items)\n"
+            "        page += 1\n"
+            "    return rows\n",
+            encoding="utf-8",
+        )
         result = subprocess.run(
             [sys.executable, str(AGENT_TOOL_SCANNER), "--root", str(project), "--json"],
             text=True, capture_output=True, check=False,
@@ -1055,6 +1103,47 @@ def check_agent_tool_scanner() -> None:
                 for site in report["sites"]
             ),
             "range(MAX_STEPS) is a bounded-by-loop limit",
+        )
+        wrapped = [
+            site for site in report["sites"]
+            if site.get("file_display", "").endswith("wrapped_agent.py")
+        ]
+        require(len(wrapped) == 1, "hand-written wrapper loop is one site", str(len(wrapped)))
+        require(
+            wrapped[0].get("handwritten") is True
+            and wrapped[0].get("framework") == "hand-written-tool-loop",
+            "hand-written wrapper loop is labelled as such",
+            str(wrapped[0].get("framework")),
+        )
+        require(
+            wrapped[0]["limit"]["status"] == "unbounded"
+            and wrapped[0]["risk"] == "CRITICAL",
+            "hand-written wrapper loop is unbounded and CRITICAL",
+            str(wrapped[0].get("limit")),
+        )
+        require(
+            any(
+                tool.get("name") == "fetch_order_detail"
+                for tool in wrapped[0].get("paid_tools_only") or []
+            ),
+            "hand-written wrapper loop keeps its paid tool",
+        )
+        require(
+            not any(
+                site.get("file_display", "").endswith("batch_export.py")
+                for site in report["sites"]
+            ),
+            "a paginated paid batch loop is not an agent tool loop",
+        )
+        duplicates = [
+            (tool.get("name"), tool.get("file_display"))
+            for tool in report["tool_definitions"]
+            if tool.get("file_display", "").endswith("wrapped_agent.py")
+        ]
+        require(
+            len(duplicates) == len(set(duplicates)),
+            "tool definitions are de-duplicated",
+            str(duplicates),
         )
         isolation = report.get("secret_isolation") or {}
         require(isolation.get("env_values_emitted") is False, "tool scanner emits no env values")

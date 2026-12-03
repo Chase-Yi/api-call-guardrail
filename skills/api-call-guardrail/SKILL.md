@@ -23,7 +23,7 @@ description: >
   and explicit confirmation before every execution; force-open the local daily dashboard in a
   browser after every execution; and report actual daily call and tool-call totals.
 license: MIT
-version: 2.18.0
+version: 2.18.1
 ---
 
 # API Call Guardrail
@@ -730,6 +730,7 @@ Mainstream shapes the scanner recognizes:
 | Vercel AI SDK | `generateText` / `streamText` / `ToolLoopAgent`, `tool({ execute })` | `maxSteps`, `stopWhen: stepCountIs(N)` / `isStepCount(N)`, `maxRetries` |
 | LangChain.js / LangGraph.js / Mastra / OpenAI Agents JS | `bindTools`, `AgentExecutor`, `ToolNode`, `new Agent`, `run(agent, ..., { maxTurns })` | `maxIterations`, `recursionLimit`, `maxSteps`, `maxTurns` |
 | Hand-written dispatcher | `while True:` + model call + `execute_tool` / `tools[name]()` | a counter compared to a constant, `for _ in range(N)`, or a `break` with a bound |
+| Hand-written dispatcher with local wrappers | a loop that calls a local `ask_model()` / `ask_llm()` and a local tool handler directly, plus `tool_calls` / `tool_call_id` / `role: "tool"` results | the same loop/tool-call bounds; the scanner resolves one level into local helpers, labels the site `hand-written-tool-loop`, and reports the paid tool it reaches |
 | MCP / tool registries | `@mcp.tool`, `server.tool(...)`, `registerTool(...)`, `tools=[...]` | the agent loop that invokes the registry, not the registration itself |
 
 Limit statuses in the report:
@@ -1656,8 +1657,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.18.0",
-    "remote_version": "2.18.0",
+    "installed_version": "2.18.1",
+    "remote_version": "2.18.1",
     "status": "up_to_date",
     "deferred_version": null
   },
