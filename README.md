@@ -86,7 +86,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.19.2
+## What the skill does — v2.19.3
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. After download and before any setup it asks one question: full
@@ -122,7 +122,8 @@ API inside an agent loop with no explicit max steps/turns/tool-calls bound). Inn
 loops belong to the same risk point and are never listed separately. For **every tool in every
 tool loop** the agent asks whether the API behind the tool is paid (paid / free / unknown) and,
 when paid or unknown, asks the once-per-type price question; every answer is recorded in
-`registry.tool_billing_checks`, and a tool with no recorded answer blocks the run (a recorded
+`registry.tool_billing_checks` with `scripts/tool_billing.py` (`record` / `list` / `gaps`), and a
+tool with no recorded answer blocks the run (`tool_billing.py gaps` exits 1; a recorded
 `unknown` is treated as paid and does not block). The agent records
 `registry.run_focus` before every run, so the file the user asked to run is highlighted and
 listed first while every other source follows; a whole-project run clears the focus and shows
@@ -557,8 +558,9 @@ fields must remain.
 - Actual reporting is daily, never per-run.
 - Every tool in every LLM tool-call loop has a recorded billing answer (`paid` / `free` /
   `unknown`) in `registry.tool_billing_checks`; paid/unknown tools map to an API type with a
-  recorded price answer. A tool with no answer blocks the run; an answered `unknown` is treated
-  as paid and does not block. The dashboard shows the answer per tool and the gap count.
+  recorded price answer. `scripts/tool_billing.py gaps` exits 1 while any tool is unanswered or
+  a paid tool lacks an API type/price answer, so the run is blocked; an answered `unknown` is
+  treated as paid and does not block. The dashboard shows the answer per tool and the gap count.
 - After every instrumented program exits, the agent runs the dashboard with `--reuse` and
   ensures its page is open and refreshing (reopening it only if the user closed it). `--no-open`
   is reserved for automated tests, and a URL in text is not a substitute for the panel.

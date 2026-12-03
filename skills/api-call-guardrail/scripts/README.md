@@ -218,6 +218,16 @@ The orchestrator runs and merges four local channels:
    API type and get the once-per-type price question. An unanswered tool blocks
    the run; a recorded `unknown` is treated as paid but does not block. The
    dashboard shows the answer per tool and warns with `tool_billing_gaps`.
+   `tool_billing.py` automates the checklist:
+
+   ```bash
+   python scripts/tool_billing.py list --root . --json
+   python scripts/tool_billing.py record --root . \
+       --loop llm_tool_calling.py:107 --tool get_paid_weather \
+       --handler llm_tool_calling.py:25 --billing paid \
+       --api-type vendor::paid_weather
+   python scripts/tool_billing.py gaps --root . --json   # exit 1 = do not run
+   ```
 
 It writes `.api-guardrail/scan/latest.json` with `found_by`, `verification`,
 redacted snippets, enclosing functions, runtime paths and

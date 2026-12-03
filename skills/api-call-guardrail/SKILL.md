@@ -23,7 +23,7 @@ description: >
   and explicit confirmation before every execution; force-open the local daily dashboard in a
   browser after every execution; and report actual daily call and tool-call totals.
 license: MIT
-version: 2.19.2
+version: 2.19.3
 ---
 
 # API Call Guardrail
@@ -265,7 +265,8 @@ version: 2.19.2
 >    `api_calls`, and ask the existing once-per-type price question (provide price / Unknown).
 >    If the type already has a stored price answer, confirm the mapping instead of re-asking
 >    the price.
-> 4. Record every answer in `registry.tool_billing_checks[]`:
+> 4. Record every answer in `registry.tool_billing_checks[]`
+>    (`scripts/tool_billing.py record ...`) or merge the same fields:
 >    `{loop, tool, handler, billing: paid|free|unknown, api_type, asked_at, source}`.
 > 5. **Do not run while any tool in a tool-call risk point has no recorded answer.** This hard
 >    stop is separate from price: an answered `unknown` is recorded, treated as paid, and the
@@ -665,7 +666,19 @@ when the project already has some API types registered.
    never ask again before every run. If the type exists with a price answer, say what is stored
    and only confirm the mapping.
 4. **Free → no price.** For **B**, record `billing: "free"` and do not ask a price.
-5. **Record the answer.** Append to `registry.tool_billing_checks`:
+5. **Record the answer.** Use the helper (it validates the API type, updates the registry
+   atomically, and re-reads the price state):
+
+   ```bash
+   python <skill-dir>/scripts/tool_billing.py record --root . \
+       --loop llm_tool_calling.py:107 --tool get_paid_weather \
+       --handler llm_tool_calling.py:25 --billing paid \
+       --api-type vendor::paid_weather
+   python <skill-dir>/scripts/tool_billing.py list --root . --json
+   python <skill-dir>/scripts/tool_billing.py gaps --root . --json   # exit 1 = do not run
+   ```
+
+   Or append the same fields to `registry.tool_billing_checks`:
 
    ```json
    {"loop": "llm_tool_calling.py:107", "tool": "get_paid_weather",
@@ -1008,6 +1021,7 @@ agent must be able to explain each one when reporting scan coverage.
 | **`setup_scan_tools.py`** | Installs and verifies the pinned toolchain in `.api-guardrail/tools/`, and writes `.api-guardrail/.gitignore`; `--yes` installs, `--check` is read-only JSON. | Makes setup reproducible and exposes install errors before a scan. |
 | **`scan_api_calls.py`** | Runs the Python and TS/JS AST+regex scanners, Semgrep, and `agent_tool_scanner.py`; merges evidence, cross-validates, writes the scan report, updates registry timestamps. | The single onboarding/pre-run scan gate, including agent tool loops. |
 | **`agent_tool_scanner.py`** | Python AST + TypeScript/JavaScript regex detector for agent tool loops, tool definitions, paid handlers, and loop/tool-call limits. | Blocks a run when a paid tool is reachable from an unbounded/unknown loop. |
+| **`tool_billing.py`** | `list` / `record` / `gaps` for the per-tool billing question: every tool gets a recorded paid/free/unknown answer, paid/unknown tools map to an API type with a price answer; `gaps` exits 1 while anything is unanswered. | Blocks a run until every tool's backing API billing and price question is recorded. |
 | **`semgrep_api_rules.yml`** | Local Semgrep rules for Python/TS/JS call and env-read shapes. | Keeps Semgrep deterministic, local, and account-free. |
 
 `confirmed` means at least two evidence sources agree on the same file/line/symbol;
@@ -1961,8 +1975,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.19.2",
-    "remote_version": "2.19.2",
+    "installed_version": "2.19.3",
+    "remote_version": "2.19.3",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -2186,10 +2200,12 @@ Before showing the estimate, reconcile the latest scan with the registry:
 1. For every tool-call risk point, list every tool reachable from the model request (scan
    `tools`; if empty, the manual `agent_tool_calls` names from your code reading).
 2. Require one `tool_billing_checks` row per `(loop, tool)`. Match on the exact loop
-   `file:line` and tool name; a moved loop or renamed tool needs a fresh check.
+   `file:line` and tool name; a moved loop or renamed tool needs a fresh check. Run
+   `python <skill-dir>/scripts/tool_billing.py gaps --root . --json` — exit `1` lists the
+   unanswered tools and price gaps; exit `0` means the gate is satisfied.
 3. Any tool without a row → show the unanswered tool list, ask §4.4 now, record the answers,
-   and do not estimate or run until the list is empty. The dashboard's `tool_billing_gaps`
-   must be 0 before a compliant run.
+   and do not estimate or run until `tool_billing.py gaps` exits 0. The dashboard's
+   `tool_billing_gaps` must also be 0 before a compliant run.
 4. Paid or unknown → the mapped API type must exist in `api_calls` and must have a
    `price_discovery` answer (`provided` or `unknown`). A missing type or missing price answer
    is asked now, never assumed.
@@ -2827,7 +2843,7 @@ response body in project memory.
 - [ ] Every paid tool has an explicit max steps/turns/iterations or tool-call limit; retries, timeouts, and framework defaults were not accepted as the limit.
 - [ ] The instrumented copy's central tool dispatcher calls `record_tool_call` / `recordToolCall`; the 101st tool call exits with code `102`; the separate `.api-guardrail/daily/<day>.tools.jsonl` ledger is written.
 - [ ] The dashboard shows two separate views: API calls as one table row per source at every zoom level, and LLM tool calls as one card per risk point with no API counts nested underneath.
-- [ ] Every tool in every LLM tool-call risk point has a recorded billing answer (`paid` / `free` / `unknown`) in `registry.tool_billing_checks`; paid/unknown tools map to an API type with a `price_discovery` answer; the dashboard shows `tool_billing_gaps: 0` and the report shows the per-tool billing table.
+- [ ] Every tool in every LLM tool-call risk point has a recorded billing answer (`paid` / `free` / `unknown`) in `registry.tool_billing_checks`; paid/unknown tools map to an API type with a `price_discovery` answer; `tool_billing.py gaps` exits 0, the dashboard shows `tool_billing_gaps: 0`, and the report shows the per-tool billing table.
 - [ ] A tool loop found by manual code review was written to the registry's `agent_tool_calls`, so the tool view opens and carries its risk; the report says the finding is manual.
 - [ ] The post-run report names the original unbounded loop/tool risk and the recommended real fix; the tool hard stop (exit `102`) is reported if it fired.
 - [ ] The standing guardrail procedure was written to the current project's agent memory document (`AGENTS.md` or the existing host project instruction file) before discovery; no user-global memory was written.

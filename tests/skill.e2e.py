@@ -44,6 +44,7 @@ MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 DASHBOARD = SKILL_DIR / "scripts" / "dashboard_template.py"
 INSTALL_MODE = SKILL_DIR / "scripts" / "install_mode.py"
 AGENT_TOOL_SCANNER = SKILL_DIR / "scripts" / "agent_tool_scanner.py"
+TOOL_BILLING = SKILL_DIR / "scripts" / "tool_billing.py"
 TOOL_COUNTER_PY = SKILL_DIR / "scripts" / "tool_call_counter.py"
 TOOL_COUNTER_MJS = SKILL_DIR / "scripts" / "tool_call_counter.mjs"
 NODE = shutil.which("node")
@@ -259,6 +260,8 @@ def check_skill_contract() -> None:
         ("Tool billing — ask for every tool in every LLM tool loop", "tool-billing section"),
         ("Tool billing questions — mandatory for every tool in every tool loop", "tool-billing question gate"),
         ("tool_billing_checks", "per-tool billing answers are recorded"),
+        ("tool_billing.py", "per-tool billing helper is named"),
+        ("gaps --root . --json", "tool_billing gaps command is shown"),
         ("tool_billing_gaps", "dashboard exposes unanswered tool billing"),
         ("block_run_when_tool_billing_unanswered", "unanswered tool billing blocks the run"),
         ("Risk-point definition — count the place, once.", "tool-call risk-point definition"),
@@ -1790,6 +1793,115 @@ def check_tool_billing_enforcement() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# 16. tool_billing.py: list / record / gaps
+# ---------------------------------------------------------------------------
+def check_tool_billing_helper() -> None:
+    with tempfile.TemporaryDirectory(prefix="acg-tool-billing-cli-") as temp_dir:
+        root = Path(temp_dir)
+        (root / ".api-guardrail").mkdir(parents=True)
+        registry = {
+            "version": 1,
+            "api_calls": [
+                {
+                    "type": "vendor::weather",
+                    "pricing_mode": "per_call",
+                    "price": {"amount": 0.05, "unit": "USD", "per": "call"},
+                    "price_discovery": {
+                        "asked_at": "2026-12-03T00:00:00Z",
+                        "response": "provided",
+                        "price_known": True,
+                    },
+                }
+            ],
+            "agent_tool_calls": [
+                {
+                    "loop": "agent.py:10",
+                    "framework": "openai-chat-completions",
+                    "paid_tools": ["get_weather"],
+                    "risk": "MEDIUM",
+                }
+            ],
+            "scan": {"status": "ok", "agent_tool_status": "ok"},
+        }
+        registry_file = root / ".api-guardrail" / "registry.json"
+        registry_file.write_text(json.dumps(registry), encoding="utf-8")
+        (root / "agent.py").write_text("while True:\n    pass\n", encoding="utf-8")
+
+        gaps = subprocess.run(
+            [sys.executable, str(TOOL_BILLING), "--root", str(root), "gaps", "--json"],
+            text=True, capture_output=True, check=False,
+        )
+        require(gaps.returncode == 1, "tool billing gaps exits 1 when unanswered")
+        payload = json.loads(gaps.stdout)
+        require(payload["gap_count"] == 1, "tool billing gaps lists the unanswered tool")
+
+        broad = subprocess.run(
+            [sys.executable, str(TOOL_BILLING), "--root", str(root), "record",
+             "--loop", "agent.py:10", "--tool", "get_weather", "--handler", "agent.py:4",
+             "--billing", "paid", "--api-type", "vendor::weather"],
+            text=True, capture_output=True, check=False,
+        )
+        require(broad.returncode == 0, "tool billing record exits 0", broad.stderr[-800:])
+        stored = json.loads(registry_file.read_text(encoding="utf-8"))
+        require(len(stored["tool_billing_checks"]) == 1, "tool billing record stores one check")
+        require(
+            stored["tool_billing_checks"][0]["billing"] == "paid"
+            and stored["tool_billing_checks"][0]["api_type"] == "vendor::weather",
+            "tool billing record stores the answer and API type",
+        )
+
+        clean = subprocess.run(
+            [sys.executable, str(TOOL_BILLING), "--root", str(root), "gaps", "--json"],
+            text=True, capture_output=True, check=False,
+        )
+        require(clean.returncode == 0, "tool billing gaps exits 0 when every tool is answered")
+        require(json.loads(clean.stdout)["ok"] is True, "tool billing gaps reports ok")
+
+        missing_type = subprocess.run(
+            [sys.executable, str(TOOL_BILLING), "--root", str(root), "record",
+             "--loop", "agent.py:10", "--tool", "get_weather",
+             "--billing", "paid", "--api-type", "missing::type"],
+            text=True, capture_output=True, check=False,
+        )
+        require(missing_type.returncode == 2, "tool billing rejects an unregistered API type")
+
+        free = subprocess.run(
+            [sys.executable, str(TOOL_BILLING), "--root", str(root), "record",
+             "--loop", "agent.py:10", "--tool", "get_weather", "--billing", "free"],
+            text=True, capture_output=True, check=False,
+        )
+        require(free.returncode == 0, "tool billing records a free tool", free.stderr[-800:])
+        listed = subprocess.run(
+            [sys.executable, str(TOOL_BILLING), "--root", str(root), "list", "--json"],
+            text=True, capture_output=True, check=False,
+        )
+        rows = json.loads(listed.stdout)["rows"]
+        require(
+            rows and rows[0]["billing"] == "free" and rows[0]["status"] == "answered",
+            "tool billing list shows the free answer",
+        )
+
+        stored["api_calls"][0].pop("price_discovery", None)
+        stored["api_calls"][0].pop("price", None)
+        registry_file.write_text(json.dumps(stored), encoding="utf-8")
+        subprocess.run(
+            [sys.executable, str(TOOL_BILLING), "--root", str(root), "record",
+             "--loop", "agent.py:10", "--tool", "get_weather",
+             "--billing", "paid", "--api-type", "vendor::weather"],
+            text=True, capture_output=True, check=False,
+        )
+        price_gap = subprocess.run(
+            [sys.executable, str(TOOL_BILLING), "--root", str(root), "gaps", "--json"],
+            text=True, capture_output=True, check=False,
+        )
+        require(price_gap.returncode == 1, "tool billing gaps exits 1 on a price question gap")
+        require(
+            json.loads(price_gap.stdout)["price_gap_count"] == 1,
+            "tool billing gaps lists the price gap",
+        )
+
+
 def main() -> int:
     print("api-call-guardrail skill e2e")
     check_env_isolation()
@@ -1810,6 +1922,7 @@ def main() -> int:
     check_counter_source_attribution()
     check_api_source_rows_and_focus()
     check_tool_billing_enforcement()
+    check_tool_billing_helper()
     print(f"\nSKILL_E2E_PASS ({checks} checks)")
     return 0
 
