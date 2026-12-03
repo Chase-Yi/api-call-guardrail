@@ -8,7 +8,8 @@ aggregation and the registry fields.
 
 Data read:
   .api-guardrail/registry.json  (API types + every call site, tool-loop findings,
-                                  and run_focus: which target the user asked to run)
+                                  per-tool billing answers in tool_billing_checks, and
+                                  run_focus: which target the user asked to run)
   .api-guardrail/daily/YYYY-MM-DD.jsonl  (optional per-row ``source`` = file:line)
   .api-guardrail/daily/YYYY-MM-DD.tools.jsonl
   .api-guardrail/scan/latest.json  (confirmed call candidates + agent tool loops)
@@ -328,6 +329,9 @@ def load_registry(root: Path) -> Dict[str, Any]:
                 "key": str(item.get("key") or ""),
                 "pricing_mode": pricing_mode,
                 "price": price,
+                "price_discovery": (
+                    item.get("price_discovery") if isinstance(item.get("price_discovery"), dict) else {}
+                ),
             }
     policy = raw.get("policy")
     if not isinstance(policy, dict):
@@ -336,12 +340,35 @@ def load_registry(root: Path) -> Dict[str, Any]:
     scan = scan_raw if isinstance(scan_raw, dict) else {}
     agent_tool_raw = raw.get("agent_tool_calls")
     run_focus = _parse_run_focus(raw.get("run_focus"))
+    billing_checks: List[Dict[str, Any]] = []
+    raw_checks = raw.get("tool_billing_checks")
+    if isinstance(raw_checks, list):
+        for item in raw_checks:
+            if not isinstance(item, dict):
+                continue
+            loop = _norm_location(item.get("loop"))
+            tool = str(item.get("tool") or "").strip()
+            if not loop or not tool:
+                continue
+            billing = str(item.get("billing") or "").strip().lower()
+            if billing not in {"paid", "free", "unknown"}:
+                billing = ""
+            billing_checks.append({
+                "loop": loop,
+                "tool": tool[:200],
+                "handler": _norm_location(item.get("handler"))[:300],
+                "billing": billing,
+                "api_type": str(item.get("api_type") or "").strip()[:200],
+                "asked_at": str(item.get("asked_at") or "")[:60],
+                "source": str(item.get("source") or "user")[:40],
+            })
     return {
         "present": registry_path(root).is_file(),
         "keys": key_map,
         "api_calls": api_map,
         "agent_tool_calls": agent_tool_raw if isinstance(agent_tool_raw, list) else [],
         "run_focus": run_focus,
+        "tool_billing_checks": billing_checks,
         "policy": policy,
         "scan": {
             "last_scan_at": str(scan.get("last_scan_at") or ""),
@@ -825,6 +852,130 @@ def read_agent_tool_scan(
     return result
 
 
+def _billing_price_state(api_calls: Dict[str, Dict[str, Any]], api_type: str) -> str:
+    """Describe whether the paid tool's API type has a recorded price answer."""
+    if not api_type:
+        return "api type missing"
+    api = api_calls.get(api_type)
+    if not api:
+        return "api type not registered"
+    discovery = api.get("price_discovery") if isinstance(api.get("price_discovery"), dict) else {}
+    response = str(discovery.get("response") or "").strip().lower()
+    if response == "provided" or discovery.get("price_known") is True:
+        return "price provided (asked)"
+    if response == "unknown" or (
+        discovery.get("price_known") is False and discovery.get("asked_at")
+    ):
+        return "price unknown (asked)"
+    if discovery.get("asked_at"):
+        return "price answer recorded"
+    if isinstance(api.get("price"), dict):
+        return "price recorded (no discovery record)"
+    return "price question missing"
+
+
+def _find_billing_check(
+    checks: List[Dict[str, Any]],
+    loop_file: str,
+    loop_line: Optional[int],
+    tool: str,
+) -> Optional[Dict[str, Any]]:
+    """Match one recorded answer to a tool at a loop: exact line first, then file."""
+    tool = tool.strip()
+    if not tool:
+        return None
+    for check in checks:
+        if check.get("tool") != tool:
+            continue
+        check_file, check_line = _split_file_line(check.get("loop"))
+        if not _same_file(check_file, loop_file):
+            continue
+        if loop_line is None or check_line is None or check_line == loop_line:
+            return check
+    for check in checks:
+        if check.get("tool") != tool:
+            continue
+        check_file, _ = _split_file_line(check.get("loop"))
+        if _same_file(check_file, loop_file):
+            return check
+    return None
+
+
+def enrich_tool_billing(
+    agent_tool_scan: Dict[str, Any],
+    registry: Dict[str, Any],
+    api_calls: Dict[str, Dict[str, Any]],
+) -> None:
+    """Attach the recorded paid/free answer to every tool of every risk point.
+
+    A tool without a ``tool_billing_checks`` row is a **gap**: the agent must ask
+    whether the tool's backing API is paid (and its price when paid) before a
+    run. A recorded ``unknown`` is not a gap — it is treated as paid.
+    """
+    checks = registry.get("tool_billing_checks") or []
+    total_gaps = 0
+    total_price_gaps = 0
+    for finding in agent_tool_scan.get("findings") or []:
+        loop_file = _norm_location(finding.get("file"))
+        loop_line = finding.get("line") if isinstance(finding.get("line"), int) else None
+        tools = [str(name) for name in (finding.get("tools") or []) if isinstance(name, str)]
+        if not tools:
+            tools = list(dict.fromkeys([
+                *[str(name) for name in (finding.get("paid_tools") or []) if isinstance(name, str)],
+                *[str(name) for name in (finding.get("unknown_tools") or []) if isinstance(name, str)],
+            ]))
+        rows: List[Dict[str, Any]] = []
+        gaps = 0
+        price_gaps = 0
+        for tool in tools:
+            check = _find_billing_check(checks, loop_file, loop_line, tool)
+            if check is None:
+                rows.append({
+                    "tool": tool,
+                    "billing": "not asked",
+                    "api_type": "",
+                    "handler": "",
+                    "asked_at": "",
+                    "price_state": "",
+                })
+                gaps += 1
+                continue
+            billing = str(check.get("billing") or "")
+            api_type = str(check.get("api_type") or "")
+            price_state = ""
+            if billing in {"paid", "unknown"}:
+                price_state = _billing_price_state(api_calls, api_type)
+                if price_state in {
+                    "api type missing", "api type not registered", "price question missing",
+                }:
+                    price_gaps += 1
+            rows.append({
+                "tool": tool,
+                "billing": billing or "not asked",
+                "api_type": api_type,
+                "handler": str(check.get("handler") or ""),
+                "asked_at": str(check.get("asked_at") or ""),
+                "price_state": price_state,
+            })
+        if not tools:
+            rows.append({
+                "tool": "(no tool name resolved)",
+                "billing": "not asked",
+                "api_type": "",
+                "handler": "",
+                "asked_at": "",
+                "price_state": "",
+            })
+            gaps = 1
+        finding["tool_billing"] = rows
+        finding["billing_gaps"] = gaps
+        finding["billing_price_gaps"] = price_gaps
+        total_gaps += gaps
+        total_price_gaps += price_gaps
+    agent_tool_scan["tool_billing_gaps"] = total_gaps
+    agent_tool_scan["tool_billing_price_gaps"] = total_price_gaps
+
+
 def read_scan_candidates(root: Path, scan: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Read confirmed call candidates from the latest scan report.
 
@@ -1259,6 +1410,7 @@ def build_state(
     scan_candidates = read_scan_candidates(root, scan_state)
     api_sites = build_api_sites(root, api_calls, keys, usage, scan_candidates, focus_files)
     agent_tool_scan = read_agent_tool_scan(root, scan_state, registry, focus_files)
+    enrich_tool_billing(agent_tool_scan, registry, api_calls)
     tool_tab_required = bool(agent_tool_scan.get("findings")) or int(tool_usage.get("total") or 0) > 0
     focus_active = bool(focus_files)
     focus_label = (
@@ -1287,6 +1439,8 @@ def build_state(
         "tool_ledger_present": bool(tool_usage.get("ledger_present")),
         "agent_tool_scan": agent_tool_scan,
         "tool_risk_points": int(agent_tool_scan.get("risk_points") or 0),
+        "tool_billing_gaps": int(agent_tool_scan.get("tool_billing_gaps") or 0),
+        "tool_billing_price_gaps": int(agent_tool_scan.get("tool_billing_price_gaps") or 0),
         "tool_tab_required": tool_tab_required,
     }
 
@@ -1487,6 +1641,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
                      overflow-wrap:anywhere;margin-top:4px;max-height:110px;overflow:auto}
   .chip.paid{background:rgba(255,77,109,.12);border-color:rgba(255,77,109,.35);color:#ff9aaa}
   .chip.unknown{background:rgba(255,176,32,.12);border-color:rgba(255,176,32,.32);color:#f5d58a}
+  .chip.gap{background:rgba(255,77,109,.2);border-color:rgba(255,77,109,.55);color:#ffc2cd}
   .env{color:var(--fg2);font-size:11px}.env.production{color:#ff9aaa}.env.test{color:var(--accent3)}
   .risk-reason{max-width:420px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
     overflow:hidden;overflow-wrap:anywhere;line-height:1.35}
@@ -1664,6 +1819,17 @@ function toolCard(f){
   const chips = names.length
     ? names.map((name) => `<span class="chip ${paid.has(name)?"paid":(unknown.has(name)?"unknown":"")}" title="${paid.has(name)?"paid API handler":(unknown.has(name)?"handler not resolved; treated as paid":"no paid evidence")}">${esc(name)}</span>`).join(" ")
     : '<span class="env">no tool list resolved</span>';
+  const billingRows = Array.isArray(f.tool_billing) ? f.tool_billing : [];
+  const billingHtml = billingRows.length
+    ? billingRows.map((row) => {
+        const gap = row.billing === "not asked";
+        const cls = gap ? "gap" : (row.billing === "paid" ? "paid" : (row.billing === "unknown" ? "unknown" : ""));
+        const label = gap ? "billing not asked" : row.billing;
+        const extra = [row.api_type, row.price_state].filter(Boolean).join(" · ");
+        return `<div class="v"><span class="chip ${cls}">${esc(row.tool)}: ${esc(label)}</span>${extra?` <span class="env">${esc(extra)}</span>`:""}${row.asked_at?` <span class="env">asked ${esc(row.asked_at)}</span>`:""}</div>`;
+      }).join("")
+    : '<span class="env">no tool name resolved — inspect the dispatcher and record a billing answer</span>';
+  const rowGaps = Number(f.billing_gaps || 0);
   const low = ["bounded","bounded-by-loop"].includes(f.limit_status);
   const span = f.end_line && f.end_line!==f.line ? `:${f.line}–${f.end_line}` : `:${f.line}`;
   const evidence = f.source==="manual" && f.evidence ? `<div class="snippet">${esc(f.evidence)}</div>` : "";
@@ -1683,6 +1849,10 @@ function toolCard(f){
       <div>
         <div class="k">Tools passed to the model</div>
         <div class="v">${chips}</div>
+      </div>
+      <div>
+        <div class="k">Backing API billing ${rowGaps?'<span class="chip gap">'+rowGaps+' not asked</span>':""}</div>
+        ${billingHtml}
       </div>
       <div>
         <div class="k">Loop limit</div>
@@ -1730,10 +1900,12 @@ function render(d){
   const findings = Array.isArray(agentTool.findings) ? agentTool.findings : [];
   const toolTabRequired = Boolean(d.tool_tab_required);
   const riskPoints = Number(d.tool_risk_points || 0);
+  const billingGaps = Number(d.tool_billing_gaps || 0);
+  const billingPriceGaps = Number(d.tool_billing_price_gaps || 0);
   tabTools.hidden = !toolTabRequired;
   document.getElementById("toolRiskPoints").textContent = num(riskPoints);
   document.getElementById("toolRiskPointsNote").textContent = toolTabRequired
-    ? `${num(findings.length)} finding(s) · inside the LLM tool calls tab`
+    ? `${num(findings.length)} finding(s) · ${num(billingGaps)} billing answer gap(s)`
     : "no LLM tool-call risk recorded";
   document.getElementById("toolCalls").textContent = num(toolCalls.total || 0);
   document.getElementById("toolCallsNote").textContent = toolTabRequired
@@ -1747,10 +1919,13 @@ function render(d){
   const highestToolRisk = String(agentTool.highest_risk || "").toUpperCase();
   const manualCount = Number(agentTool.manual_findings || 0);
   const manualNote = manualCount > 0 ? ` ${manualCount} finding(s) came from manual code review.` : "";
+  const billingNote = billingGaps > 0
+    ? ` ${billingGaps} tool(s) have no recorded paid/free answer — ask the user before running.`
+    : (billingPriceGaps > 0 ? ` ${billingPriceGaps} paid tool(s) still need an API type or price answer.` : "");
   if (riskPoints > 0) {
-    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "high")}">${esc(highestToolRisk || "HIGH")}</span> ${num(riskPoints)} LLM tool-call risk point(s): a model call passes tools that can reach a paid API, and the agent loop has no explicit max steps/turns/tool-call limit.${esc(manualNote)} Each place counts once — inner dispatch loops are part of the same risk point.`;
+    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "high")}">${esc(highestToolRisk || "HIGH")}</span> ${num(riskPoints)} LLM tool-call risk point(s): a model call passes tools that can reach a paid API, and the agent loop has no explicit max steps/turns/tool-call limit.${esc(manualNote)}${esc(billingNote)} Each place counts once — inner dispatch loops are part of the same risk point.`;
   } else if (findings.length) {
-    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "low")}">${esc(highestToolRisk || "LOW")}</span> ${num(findings.length)} tool-calling place(s) found; every paid tool must keep an explicit limit.${esc(manualNote)} The instrumented copy still stops at 100 tool calls (exit 102).`;
+    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "low")}">${esc(highestToolRisk || "LOW")}</span> ${num(findings.length)} tool-calling place(s) found; every paid tool must keep an explicit limit.${esc(manualNote)}${esc(billingNote)} The instrumented copy still stops at 100 tool calls (exit 102).`;
   } else {
     document.getElementById("toolRiskNote").textContent = toolNames.length
       ? `Tool calls recorded (${num(toolCalls.total || 0)}), but the latest scan found no agent loop. Inspect the scan report before running.`
@@ -1770,6 +1945,8 @@ function render(d){
   if(scan.stale) banners.push(`Code scan is stale: ${scan.stale_reason || "run the pre-run scan"}.`);
   if(agentTool.status && !["ok", "missing", "manual"].includes(agentTool.status)) banners.push(`Agent tool-loop scan is ${agentTool.status}; inspect the scan report before running.`);
   if(riskPoints > 0) banners.push(`${riskPoints} LLM tool-call risk point(s): paid tools without an explicit limit. Add max steps/turns/tool calls before running; the instrumented copy still enforces 100 tool calls (exit 102). See the LLM tool calls tab.`);
+  if(billingGaps > 0) banners.push(`${billingGaps} tool(s) in LLM tool loops have no recorded paid/free answer. Ask whether each tool's backing API is paid (and its price when paid) before running; the dashboard shows every answer on the LLM tool calls tab.`);
+  if(billingPriceGaps > 0) banners.push(`${billingPriceGaps} paid tool(s) have no recorded API type or price answer. Ask the once-per-type price question and record it in the registry.`);
   const stale = d.rows.filter((r) => r.risk_stale).map((r) => r.type);
   if(stale.length) banners.push(`Risk review is stale for: ${stale.join(", ")}. Re-read the current code and update registry before running.`);
   document.getElementById("banner").innerHTML = banners.length ? `<div class="banner">${banners.map(esc).join("<br>")}</div>` : "";
@@ -1835,7 +2012,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.19.1"
+    server_version = "api-call-guardrail/2.19.2"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

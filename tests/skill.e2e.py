@@ -255,6 +255,12 @@ def check_skill_contract() -> None:
         ("PRICE LIFECYCLE GATE — ASK ONCE, STORE LOCALLY, UPDATE FROM THE USER", "top price-lifecycle gate"),
         ("DUAL-CHANNEL MANDATE — ALWAYS SCAN API CALLS AND AGENT TOOL CALLING TOGETHER", "top dual-channel gate"),
         ("DASHBOARD SOURCE MODEL GATE — SEPARATE API CALLS FROM LLM TOOL CALLS, FOCUS FIRST", "top dashboard source gate"),
+        ("TOOL → API BILLING GATE — ASK FOR EVERY TOOL'S BACKING API, THEN ITS PRICE", "top tool-billing gate"),
+        ("Tool billing — ask for every tool in every LLM tool loop", "tool-billing section"),
+        ("Tool billing questions — mandatory for every tool in every tool loop", "tool-billing question gate"),
+        ("tool_billing_checks", "per-tool billing answers are recorded"),
+        ("tool_billing_gaps", "dashboard exposes unanswered tool billing"),
+        ("block_run_when_tool_billing_unanswered", "unanswered tool billing blocks the run"),
         ("Risk-point definition — count the place, once.", "tool-call risk-point definition"),
         ("Dashboard views, sources and run focus", "dashboard source/focus section"),
         ("Adapting the scanners and dashboard to a project", "scanner/template adaptation section"),
@@ -1443,6 +1449,9 @@ def check_new_channel_wiring() -> None:
     require("run_focus" in dashboard, "dashboard reads the recorded run focus")
     require("focus_active" in dashboard, "dashboard exposes the run-focus state")
     require("tool_risk_points" in dashboard, "dashboard exposes the LLM tool-call risk points")
+    require("tool_billing_checks" in dashboard, "dashboard reads per-tool billing answers")
+    require("tool_billing_gaps" in dashboard, "dashboard exposes unanswered tool billing")
+    require("Backing API billing" in dashboard, "tool card shows the backing API billing")
     require("Agent tool-call loop scan" not in dashboard, "tool calls are not a separate dashboard panel")
     require("exit 102" in dashboard, "dashboard states the tool-call exit code")
     require(
@@ -1664,6 +1673,123 @@ def check_api_source_rows_and_focus() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# 15. Tool billing gate: every tool needs a recorded paid/free answer
+# ---------------------------------------------------------------------------
+def check_tool_billing_enforcement() -> None:
+    import importlib.util
+
+    with tempfile.TemporaryDirectory(prefix="acg-tool-billing-") as temp_dir:
+        root = Path(temp_dir)
+        (root / ".api-guardrail").mkdir(parents=True)
+        (root / "agent.py").write_text("while True:\n    pass\n", encoding="utf-8")
+        registry = {
+            "version": 1,
+            "project": "billing-fixture",
+            "api_calls": [
+                {
+                    "type": "vendor::weather",
+                    "pricing_mode": "per_call",
+                    "core_logic": "agent.py:1",
+                    "risk": "HIGH",
+                    "risk_reason": "tool handler calls a paid API",
+                    "risk_reviewed_at": "2026-12-03T00:00:00Z",
+                    "risk_evidence": {"files": ["agent.py"]},
+                    "key": None,
+                    "price": {"amount": 0.05, "unit": "USD", "per": "call"},
+                    "price_discovery": {
+                        "asked_at": "2026-12-03T00:00:00Z",
+                        "response": "provided",
+                        "price_known": True,
+                        "source": "user",
+                    },
+                }
+            ],
+            "agent_tool_calls": [
+                {
+                    "loop": "agent.py:1",
+                    "framework": "openai-chat-completions",
+                    "enclosing": "<module>",
+                    "limit": {"status": "bounded-by-loop", "name": "MAX_STEPS", "value": 5},
+                    "paid_tools": ["get_weather"],
+                    "risk": "MEDIUM",
+                }
+            ],
+            "scan": {"status": "ok", "agent_tool_status": "ok", "agent_tool_sites": 1},
+        }
+        registry_file = root / ".api-guardrail" / "registry.json"
+        registry_file.write_text(json.dumps(registry), encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("acg_dashboard_billing", DASHBOARD)
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(module)
+
+        state = module.build_state(root, "", False, [])
+        require(
+            state["tool_billing_gaps"] == 1,
+            "a tool without a billing answer is a gap",
+            str(state["tool_billing_gaps"]),
+        )
+        finding = state["agent_tool_scan"]["findings"][0]
+        require(
+            finding["tool_billing"][0]["billing"] == "not asked",
+            "the unanswered tool is shown as not asked",
+        )
+        require(state["tool_tab_required"] is True, "a billing gap keeps the tool view visible")
+
+        registry["tool_billing_checks"] = [
+            {
+                "loop": "agent.py:1",
+                "tool": "get_weather",
+                "handler": "agent.py:4",
+                "billing": "paid",
+                "api_type": "vendor::weather",
+                "asked_at": "2026-12-03T00:01:00Z",
+                "source": "user",
+            }
+        ]
+        registry_file.write_text(json.dumps(registry), encoding="utf-8")
+        state = module.build_state(root, "", False, [])
+        require(state["tool_billing_gaps"] == 0, "a recorded billing answer closes the gap")
+        require(state["tool_billing_price_gaps"] == 0, "the paid tool has a price answer")
+        finding = state["agent_tool_scan"]["findings"][0]
+        require(
+            finding["tool_billing"][0]["price_state"] == "price provided (asked)",
+            "the card shows the recorded price answer",
+        )
+
+        # A paid tool without an API type or price answer is a second gate.
+        registry["api_calls"] = []
+        registry_file.write_text(json.dumps(registry), encoding="utf-8")
+        state = module.build_state(root, "", False, [])
+        require(
+            state["tool_billing_price_gaps"] == 1,
+            "a paid tool without a price answer is flagged",
+        )
+        require(state["tool_billing_gaps"] == 0, "the answered tool is not a billing gap")
+
+        # A free tool needs no price answer.
+        registry["tool_billing_checks"] = [
+            {
+                "loop": "agent.py:1",
+                "tool": "get_weather",
+                "handler": "agent.py:4",
+                "billing": "free",
+                "api_type": None,
+                "asked_at": "2026-12-03T00:02:00Z",
+                "source": "user",
+            }
+        ]
+        registry_file.write_text(json.dumps(registry), encoding="utf-8")
+        state = module.build_state(root, "", False, [])
+        finding = state["agent_tool_scan"]["findings"][0]
+        require(
+            finding["tool_billing"][0]["billing"] == "free"
+            and not finding["tool_billing"][0]["price_state"],
+            "a free tool needs no price answer",
+        )
+
+
 def main() -> int:
     print("api-call-guardrail skill e2e")
     check_env_isolation()
@@ -1683,6 +1809,7 @@ def main() -> int:
     check_manual_tool_finding_reaches_dashboard()
     check_counter_source_attribution()
     check_api_source_rows_and_focus()
+    check_tool_billing_enforcement()
     print(f"\nSKILL_E2E_PASS ({checks} checks)")
     return 0
 

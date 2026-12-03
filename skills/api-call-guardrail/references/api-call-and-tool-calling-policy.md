@@ -105,6 +105,12 @@ too); an unresolved handler that looks API-like is treated as billable until ins
 7. **Bounded tool output.** Tool results returned to the model are size-capped and sanitized.
 8. **Parallel tool calls** are capped and counted individually.
 9. **Streaming and partial responses** are still one attempt and are counted as such.
+10. **Billing answer per tool.** Every tool reachable from the model's tool list must have a
+    recorded answer to “is the API behind this tool paid?” — `paid`, `free` (pure local
+    computation), or `unknown` (treated as paid). For `paid`/`unknown`, record the API type
+    and whether its price is known. The first execution is blocked until no tool is
+    unanswered; a recorded `unknown` does not block, but a missing answer does. Do not infer
+    billing from a handler name.
 
 ## 6. Waste prevention
 
@@ -182,7 +188,8 @@ Every pull request that touches a billable call or an agent loop must satisfy al
 - [ ] Retries are capped, counted, and use backoff; a timeout is not treated as the bound.
 - [ ] Concurrency is capped and counted as `items × attempts per item`.
 - [ ] Agent loops have an explicit max steps/turns and a max tool-call count.
-- [ ] LLM tool-call risk points are counted once per place that passes a tool list (inner\ndispatch loops are not separate).
+- [ ] LLM tool-call risk points are counted once per place that passes a tool list (inner dispatch loops are not separate).
+- [ ] Every tool in every tool loop has a recorded billing answer (paid/free/unknown); paid or unknown tools name their API type and whether the price is known; no tool is unanswered.
 - [ ] The tool dispatcher enforces an allow-list, argument validation, and clamped list sizes.
 - [ ] Prompt context growth is bounded; tool results appended to the prompt are size-capped.
 - [ ] Identical calls are deduplicated or cached within an execution.

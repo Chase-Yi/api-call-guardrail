@@ -183,6 +183,17 @@ def write_fixture(root: Path, *, bounded: bool = False) -> None:
             "command": "python -m src.agent",
             "requested_at": now,
         },
+        "tool_billing_checks": [
+            {
+                "loop": "src/agent.py:9",
+                "tool": "fetch_orders",
+                "handler": "src/tools.py:4",
+                "billing": "paid",
+                "api_type": "vendor::orders",
+                "asked_at": now,
+                "source": "user",
+            }
+        ],
         "policy": {"require_scan_before_every_run": True},
     }
     (root / ".api-guardrail" / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
@@ -451,6 +462,19 @@ def check_dashboard(root: Path) -> None:
             "dashboard reads the user-supplied price book",
         )
         require(state["tool_risk_points"] >= 1, "dashboard counts the LLM tool-call risk points")
+        require(
+            state["tool_billing_gaps"] == 0,
+            "a recorded per-tool billing answer closes the billing gap",
+            str(state["tool_billing_gaps"]),
+        )
+        require(
+            any(
+                row.get("billing") == "paid"
+                for finding in state["agent_tool_scan"]["findings"]
+                for row in finding.get("tool_billing") or []
+            ),
+            "the dashboard shows the paid tool's billing answer",
+        )
         require(state["agent_tool_scan"]["status"] == "ok", "dashboard shows the tool-loop status")
         require(
             state["agent_tool_scan"]["paid_without_limit"] >= 1,
@@ -508,9 +532,11 @@ def check_dashboard(root: Path) -> None:
             any(finding.get("source") == "manual" for finding in manual_state["agent_tool_scan"]["findings"]),
             "dashboard lists the manual tool loop",
         )
+
         require(
-            manual_state["tool_risk_points"] >= 1,
-            "manual tool loop is counted as a risk point",
+            manual_state["tool_billing_gaps"] >= 1,
+            "a manual loop's unanswered tool is a billing gap",
+            str(manual_state["tool_billing_gaps"]),
         )
         require(
             all("tool_calls_applicable" not in site for site in manual_state["api_sites"]),

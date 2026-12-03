@@ -211,6 +211,14 @@ The orchestrator runs and merges four local channels:
    HTTP/SDK call **or** tracks billing/charges/cost/price identifiers, so a
    local mock vendor still counts as a paid API tool.
 
+   **Ask for every tool's backing API billing.** A loop finding is not complete
+   until every tool reachable from the model has a recorded answer in
+   `registry.tool_billing_checks` (`loop`, `tool`, `handler`, `billing` =
+   paid/free/unknown, `api_type`, `asked_at`). Paid or unknown tools map to an
+   API type and get the once-per-type price question. An unanswered tool blocks
+   the run; a recorded `unknown` is treated as paid but does not block. The
+   dashboard shows the answer per tool and warns with `tool_billing_gaps`.
+
 It writes `.api-guardrail/scan/latest.json` with `found_by`, `verification`,
 redacted snippets, enclosing functions, runtime paths and
 versions, and errors. The `agent_tool_calls` block reports each loop's
@@ -262,8 +270,9 @@ The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the
 API and tool ledgers, and keeps the EPAM dark/cyan liquid-glass presentation. It has two
 **separate** views: **API calls** (one row per source `file:line`, with calls/tokens/cost when
 attributed) and **LLM tool calls** (one card per risk point: the model call that passes
-`tools`, the tool names with paid/unknown marks, the loop limit, risk and recommendation; no
-API counts). A tool loop is never nested under an API row. `registry.run_focus` highlights and
+`tools`, the tool names with paid/unknown marks, each tool's recorded billing answer and
+price state, the loop limit, risk and recommendation; no API counts). A tool loop is never
+nested under an API row. `registry.run_focus` highlights and
 lists the target the user asked to run first, and other files follow; a `scope: "project"`
 run shows every source in risk order. Ledger rows carrying `source` attribute exactly; rows
 without it are marked `focus-inferred` or `type total (not source-attributed)`. The tool view

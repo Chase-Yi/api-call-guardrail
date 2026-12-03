@@ -23,7 +23,7 @@ description: >
   and explicit confirmation before every execution; force-open the local daily dashboard in a
   browser after every execution; and report actual daily call and tool-call totals.
 license: MIT
-version: 2.19.1
+version: 2.19.2
 ---
 
 # API Call Guardrail
@@ -249,6 +249,30 @@ version: 2.19.1
 >    contract (separate views, run-focus ordering, daily ledgers, recorded-day filter,
 >    force-open dashboard, 100-call/100-tool-call ceilings).
 >
+> **TOOL → API BILLING GATE — ASK FOR EVERY TOOL'S BACKING API, THEN ITS PRICE.**
+>
+> Finding a tool loop is not the end of discovery. Every tool the model can call is a possible
+> standalone paid API, so every tool needs a recorded user answer **before any run**:
+>
+> 1. List every tool name reachable from the model request at each LLM tool-call risk point
+>    (the scan's `tools` list plus your own reading of the dispatcher). Do not skip a tool
+>    because its handler looks free — the model can call any of them.
+> 2. For each tool, ask **one question per tool** through the host's question tool: “Is the API
+>    behind tool `<name>` (handler `<file:line>`) paid/billable?” Options: **Paid API** /
+>    **Not paid (local or free)** / **Unknown** / **Covered by an existing API type**. Never
+>    infer the answer from a handler name or from silence.
+> 3. If paid or unknown: name the API type (`provider::operation`), register it in
+>    `api_calls`, and ask the existing once-per-type price question (provide price / Unknown).
+>    If the type already has a stored price answer, confirm the mapping instead of re-asking
+>    the price.
+> 4. Record every answer in `registry.tool_billing_checks[]`:
+>    `{loop, tool, handler, billing: paid|free|unknown, api_type, asked_at, source}`.
+> 5. **Do not run while any tool in a tool-call risk point has no recorded answer.** This hard
+>    stop is separate from price: an answered `unknown` is recorded, treated as paid, and the
+>    run may continue with an Unknown cost — but a missing answer blocks the run until the
+>    question is asked. A bounded loop still needs the answer; a bound does not make a paid
+>    call free.
+>
 > **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
 > Before you inspect, estimate, test, debug, or run a Python or TypeScript/JavaScript program
@@ -379,6 +403,11 @@ version: 2.19.1
 >     never API counts. Before every run, record `registry.run_focus` (file/files/project) so
 >     the source the user asked to run is highlighted and listed first; other files follow.
 >     Pass `source="file:line"` to the API/tool counters; mark unattributed counts honestly.
+> 20. **Tool billing gate.** For every tool in every LLM tool-call loop, ask whether the API
+>     behind the tool is paid (`paid` / `free` / `unknown`); paid or unknown → map it to an
+>     API type and ask the once-per-type price question; record every answer in
+>     `registry.tool_billing_checks`. An unanswered tool blocks the run; `unknown` is treated
+>     as paid and recorded. Never infer billing from a handler name.
 > <!-- api-call-guardrail:end -->
 > ```
 >
@@ -608,6 +637,51 @@ Rules:
 - **Never search, browse, or infer a price.** Do not query vendor pricing pages, an invoice,
   a colleague's project, or a search engine. If the user does not know, force `unknown`.
 - A missing price never blocks a run; show `Unknown`, never `$0` or "free".
+
+### Tool billing — ask for every tool in every LLM tool loop
+
+A tool loop often hides one or more outbound APIs inside tool handlers. The scan can prove
+which handlers make HTTP/SDK calls, but only the user can confirm who bills them. This gate is
+mandatory even when the scan already found the loop, even when the loop is bounded, and even
+when the project already has some API types registered.
+
+1. **List the tools.** For every LLM tool-call risk point (scanner site or manual finding),
+   collect every tool name the model can call. If the tool list cannot be resolved, read the
+   dispatcher yourself and write the names into the registry's `agent_tool_calls`; do not
+   continue with an empty list.
+2. **Ask billing per tool.** Through the host's question tool, one question per tool:
+
+   ```text
+   Tool `get_paid_weather` (handler llm_tool_calling.py:25) — is the API behind this tool billable?
+   A. Paid API  B. Not paid (local or free)  C. Unknown  D. Covered by an existing API type
+   ```
+
+   Use the existing type for **D**; use **B** only for a handler that cannot produce a bill
+   (pure local computation, in-memory cache, test fixture). A handler that calls a vendor,
+   model, database, or any remote service is **A/C**, never **B**.
+3. **Paid → API type → price.** For **A/C**, map the tool to a stable `provider::operation`
+   type, add it to `api_calls` if new, then run the price lifecycle for that type (§ "Price
+   lifecycle"): ask once whether the user knows the price, store `provided` or `unknown`, and
+   never ask again before every run. If the type exists with a price answer, say what is stored
+   and only confirm the mapping.
+4. **Free → no price.** For **B**, record `billing: "free"` and do not ask a price.
+5. **Record the answer.** Append to `registry.tool_billing_checks`:
+
+   ```json
+   {"loop": "llm_tool_calling.py:107", "tool": "get_paid_weather",
+    "handler": "llm_tool_calling.py:25", "billing": "paid",
+    "api_type": "vendor::paid_weather", "asked_at": "2026-12-03T10:00:00Z",
+    "source": "user"}
+   ```
+
+   A different loop, a renamed tool, or a new tool is a new check; never reuse an answer for a
+   tool you did not ask about.
+6. **Unknown is recorded, not skipped.** If the user cannot answer, record
+   `billing: "unknown"` with the mapped API type, treat it as paid, recommend asking the
+   project manager/owner, and continue with an Unknown price after the answer is recorded.
+7. **No record, no run.** Before every execution, compare the latest scan's tools with
+   `tool_billing_checks`. Any tool without a record → ask now and stop until it is recorded.
+   The dashboard shows the gaps (`tool_billing_gaps`) and the per-tool answer on each risk card.
 
 ### Environment secret isolation
 
@@ -1136,6 +1210,12 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     list. The inner `for call in ...tool_calls` dispatch loop and the bare `run_tool(...)`
     call are part of the same place and must never be reported as extra loops. A bare
     dispatcher call with no `tools` registration is not a tool-call risk point.
+27. **Ask for every tool's backing-API billing before a run.** For every tool in every LLM
+    tool-call risk point, ask through the host's question tool whether the API behind the
+    tool is paid (`paid` / `free` / `unknown`); paid or unknown → map it to an API type and
+    ask the once-per-type price question; record every answer in
+    `registry.tool_billing_checks`. A tool without a recorded answer blocks the run; a
+    recorded `unknown` is treated as paid but does not block execution.
 
 ## 2. Phase 0 — Read the project record and project agent memory
 
@@ -1556,6 +1636,16 @@ For agent projects, show the tool-loop table as well, before the key questions:
 | `src/agent.py:13` | OpenAI Chat Completions | `unbounded` | `fetch_orders` | CRITICAL | `while True` dispatcher; no max steps/tool-call bound |
 | `src/planner.ts:40` | Vercel AI SDK | `bounded` (`stepCountIs=5`) | `lookup` | MEDIUM | explicit step limit; keep the tool-call monitor |
 
+For **every tool in every loop**, show the billing table before asking the billing questions:
+
+| Tool loop | Tool | Handler | Backing API paid? | API type | Price known? |
+|---|---|---|---|---|---|
+| `src/agent.py:13` | `fetch_orders` | `src/tools.py:4` | paid (asked) | `vendor::order_detail` | unknown (asked) |
+| `src/agent.py:13` | `lookup_cache` | `src/cache.py:9` | free (asked) | — | not applicable |
+
+Every row needs an answer recorded in `registry.tool_billing_checks`; `not asked` is a run
+blocker, `unknown` is a recorded answer treated as paid.
+
 One row per place that passes a `tools` list. Do not add a row for the inner
 `for call in ...tool_calls` dispatch loop or for a bare dispatcher call: they belong to the
 outer risk point and would inflate the count.
@@ -1670,6 +1760,33 @@ project manager/owner for the real unit price; record `recommended_ask_project_o
 and `price_known: false`. Never search, browse, or infer a price; if the user does not know,
 force `unknown`. If a later scan discovers a new API type, ask that type once before estimating
 its first run.
+
+### 4.4 Tool billing questions — mandatory for every tool in every tool loop
+
+The price question covers API types; it does **not** establish which tool handlers are billable.
+Run this gate after §4.3 and before the first execution, and again whenever a scan finds a new
+tool, loop, or renamed tool:
+
+1. Take every tool loop from the latest scan's `agent_tool_calls` plus the registry's manual
+   `agent_tool_calls`, and list every tool name reachable from the model request (including
+   tools that look local).
+2. Ask **one question per tool** through the host's question tool:
+   "Is the API behind tool `<tool>` (handler `<file:line>`) paid/billable?" with options
+   **Paid API** / **Not paid (local or free)** / **Unknown** / **Covered by an existing API
+   type**. Do not bundle several tools into one decision; do not accept "yes" as an answer for
+   a different tool.
+3. Paid or unknown → ensure the tool maps to an API type in `api_calls`; if the type is new,
+   register it and run §4.3 for it now. If the type already has `price_discovery`, state the
+   stored answer (`provided` or `unknown`) and confirm the mapping only — never re-ask the
+   price.
+4. Free → record `billing: "free"`; no price question.
+5. Record the answer in `registry.tool_billing_checks` with `loop`, `tool`, `handler`,
+   `billing`, `api_type`, `asked_at`, `source: "user"`.
+6. If the user cannot answer, record `billing: "unknown"`, map it to an API type, treat it as
+   paid, recommend the project manager/owner, and record the price as `unknown` if not known.
+7. **No record, no run.** If any tool in any tool-call risk point lacks a
+   `tool_billing_checks` row, show the unanswered list, ask now, and stop until the answers are
+   recorded. A recorded `unknown` does not block the run; an unanswered tool does.
 
 ## 5. Phase 3 — Write the project record
 
@@ -1788,6 +1905,26 @@ existing record; do not erase previously approved entries.
     "requested_at": "2026-11-29T10:05:00Z",
     "note": "user asked to run the main entrypoint"
   },
+  "tool_billing_checks": [
+    {
+      "loop": "src/agent.py:13",
+      "tool": "fetch_orders",
+      "handler": "src/tools.py:4",
+      "billing": "paid",
+      "api_type": "vendor::order_detail",
+      "asked_at": "2026-11-29T10:06:00Z",
+      "source": "user"
+    },
+    {
+      "loop": "src/agent.py:13",
+      "tool": "lookup_local_cache",
+      "handler": "src/cache.py:9",
+      "billing": "free",
+      "api_type": null,
+      "asked_at": "2026-11-29T10:06:30Z",
+      "source": "user"
+    }
+  ],
   "scan": {
     "last_scan_at": "2026-11-29T10:00:00Z",
     "last_full_scan_at": "2026-11-29T10:00:00Z",
@@ -1824,8 +1961,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.19.1",
-    "remote_version": "2.19.1",
+    "installed_version": "2.19.2",
+    "remote_version": "2.19.2",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1866,6 +2003,11 @@ existing record; do not erase previously approved entries.
     "record_run_focus_before_every_run": true,
     "keep_api_and_tool_dashboard_views_separate": true,
     "one_risk_point_per_tools_place": true,
+    "tool_billing_question_required": true,
+    "ask_billing_once_per_tool_per_loop": true,
+    "ask_price_when_tool_is_paid": true,
+    "block_run_when_tool_billing_unanswered": true,
+    "treat_unknown_tool_billing_as_paid": true,
     "classify_project_before_scanning": false,
     "scan_api_calls_always": true,
     "scan_agent_tool_calling_always": true,
@@ -1925,6 +2067,7 @@ existing record; do not erase previously approved entries.
       "Count one LLM tool-call risk point per place where a model call receives a tool list; inner dispatch loops and bare dispatcher calls belong to the same place and are never separate findings.",
       "Keep the dashboard views separate: API calls are one row per source file:line, LLM tool calls carry only the tool-call risk points and never API counts.",
       "Record registry.run_focus (file/files or project) before every execution so the dashboard lists the source the user asked to run first.",
+      "For every tool in every LLM tool-call risk point, ask through the question tool whether the tool's backing API is paid (paid/free/unknown); when paid or unknown, register the API type and ask the once-per-type price question; record each answer in registry.tool_billing_checks. A missing answer blocks the run.",
       "Wrap the instrumented copy's central tool dispatcher with tool_call_counter.py/.mjs: 100 tool calls per process, exit 102, separate daily tool ledger; the cap cannot be raised.",
       "Scan API calls and AI-agent tool calling together on every scan (no project classification step, no channel skipped), report both channels including empty ones, and manually explore the codebase when a scanner is ambiguous, unsupported, or empty; record found_by manual evidence.",
       "Ask each API type's price once at onboarding, store it in .api-guardrail/registry.json, and never ask again before every run; read the stored price, update it only from user-supplied information.",
@@ -2035,6 +2178,26 @@ showing the estimate or starting a run, re-read the current core logic for every
 
 Never report "HIGH from onboarding" as if it were current. If code changed but the risk level
 is still the same, update the reason, evidence, and review time anyway.
+
+### 6.1a Tool billing gate — mandatory before every run
+
+Before showing the estimate, reconcile the latest scan with the registry:
+
+1. For every tool-call risk point, list every tool reachable from the model request (scan
+   `tools`; if empty, the manual `agent_tool_calls` names from your code reading).
+2. Require one `tool_billing_checks` row per `(loop, tool)`. Match on the exact loop
+   `file:line` and tool name; a moved loop or renamed tool needs a fresh check.
+3. Any tool without a row → show the unanswered tool list, ask §4.4 now, record the answers,
+   and do not estimate or run until the list is empty. The dashboard's `tool_billing_gaps`
+   must be 0 before a compliant run.
+4. Paid or unknown → the mapped API type must exist in `api_calls` and must have a
+   `price_discovery` answer (`provided` or `unknown`). A missing type or missing price answer
+   is asked now, never assumed.
+5. Include the billing table in the pre-run message: loop → tool → paid/free/unknown → API
+   type → price status. State that the billing question was asked and recorded, not inferred.
+
+A bounded loop, a test key, or a low risk level does not waive this gate: the question is
+about who bills the tool, not about how many calls the loop can make.
 
 ### 6.2 Estimate the call count from the actual invocation parameters
 
@@ -2511,6 +2674,17 @@ For an agent run, also report the day's tool calls from the dashboard's separate
 |---|---:|
 | `fetch_orders` | 42 |
 
+For every tool loop, also report the recorded billing answer. This is the evidence that the
+question was actually asked:
+
+| Tool loop | Tool | Backing API | Billing answer | API type | Price status |
+|---|---|---|---|---|---|
+| `src/agent.py:13` | `fetch_orders` | `src/tools.py:4` | paid (asked) | `vendor::order_detail` | unknown (asked) |
+| `src/agent.py:13` | `lookup_cache` | `src/cache.py:9` | free (asked) | — | not applicable |
+
+If the dashboard shows `tool_billing_gaps > 0`, the run is not compliant: name the unanswered
+tool(s), say the billing question was not recorded, and do not describe the run as clean.
+
 State that tool calls are **not** added to the API-call totals, that the tool hard stop is 100
 calls per process (exit `102`), and whether it fired. If it fired
 (`API-GUARDRAIL TOOL HARD STOP`), report the run as **truncated at the tool-call ceiling**, name
@@ -2542,8 +2716,9 @@ document** with the last enforced date, the project path, the parameter-derived 
 the fixed 100-call ceiling, the exit code if the hard stop fired, the API types involved, the
 production recommendation decision (accepted or explicitly declined), the post-run dashboard
 browser gate result, the agent tool-loop scan result (bounded loops, unbounded count,
-paid-without-limit count), the tool-call totals and whether exit `102` fired, and the daily
-total you just reported. Use the target-selection order from
+paid-without-limit count), the tool-call totals and whether exit `102` fired, the tool-billing
+answers (`tool_billing_checks`: every tool, paid/free/unknown, mapped API type, price status,
+and whether any gap remains), and the daily total you just reported. Use the target-selection order from
 the top of this skill:
 existing `AGENTS.md`, then the host agent's existing project instruction file, otherwise
 create `AGENTS.md`. Keep the standing procedure in the block; do not replace unrelated project
@@ -2651,8 +2826,9 @@ response body in project memory.
 - [ ] The agent tool-loop scan ran with the orchestrator; `agent_tool_calls.status` is `ok` and `summary.paid_call_without_limit_count` is 0, or the run was stopped and the copy was bounded.
 - [ ] Every paid tool has an explicit max steps/turns/iterations or tool-call limit; retries, timeouts, and framework defaults were not accepted as the limit.
 - [ ] The instrumented copy's central tool dispatcher calls `record_tool_call` / `recordToolCall`; the 101st tool call exits with code `102`; the separate `.api-guardrail/daily/<day>.tools.jsonl` ledger is written.
-- [ ] The dashboard keeps tool-call information inside the same "Daily API call totals" panel; an LLM API row with tool calls links to the "LLM tool calls" risk sub-tab, and the sub-tab shows the loop limit, risk, paid tools, and tool-call totals.
-- [ ] A tool loop found by manual code review was written to the registry's `agent_tool_calls`, so the same sub-tab opens and carries its risk; the report says the finding is manual.
+- [ ] The dashboard shows two separate views: API calls as one table row per source at every zoom level, and LLM tool calls as one card per risk point with no API counts nested underneath.
+- [ ] Every tool in every LLM tool-call risk point has a recorded billing answer (`paid` / `free` / `unknown`) in `registry.tool_billing_checks`; paid/unknown tools map to an API type with a `price_discovery` answer; the dashboard shows `tool_billing_gaps: 0` and the report shows the per-tool billing table.
+- [ ] A tool loop found by manual code review was written to the registry's `agent_tool_calls`, so the tool view opens and carries its risk; the report says the finding is manual.
 - [ ] The post-run report names the original unbounded loop/tool risk and the recommended real fix; the tool hard stop (exit `102`) is reported if it fired.
 - [ ] The standing guardrail procedure was written to the current project's agent memory document (`AGENTS.md` or the existing host project instruction file) before discovery; no user-global memory was written.
 - [ ] The coding agent explicitly ran `setup_scan_tools.py --yes` and `--check` itself; it did not merely tell the user or rely on auto-install.
