@@ -7,8 +7,15 @@ change the HTML or add columns for a project, but should keep the daily
 aggregation and the registry fields.
 
 Data read:
-  .api-guardrail/registry.json
-  .api-guardrail/daily/YYYY-MM-DD.jsonl
+  .api-guardrail/registry.json  (API types + every call site, tool-loop findings,
+                                  and run_focus: which target the user asked to run)
+  .api-guardrail/daily/YYYY-MM-DD.jsonl  (optional per-row ``source`` = file:line)
+  .api-guardrail/daily/YYYY-MM-DD.tools.jsonl
+  .api-guardrail/scan/latest.json  (confirmed call candidates + agent tool loops)
+
+Views: **API calls** is one row per source (file:line) and never contains tool-loop
+text; **LLM tool calls** is one card per risk point and never contains API counts.
+Rows in the run-focus target are listed first; other files follow.
 
 Run after every guarded program:
   python scripts/dashboard_template.py --root . --reuse
@@ -151,6 +158,86 @@ def registry_path(root: Path) -> Path:
     return root / ".api-guardrail" / "registry.json"
 
 
+def _norm_location(value: Any) -> str:
+    """Normalize a file / ``file:line`` label for display and matching."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def _split_file_line(value: Any) -> Tuple[str, Optional[int]]:
+    """Split ``src/llm_chat.py:26`` or ``src/llm_chat.py:107-132``."""
+    text = _norm_location(value)
+    match = re.match(r"^(.*?):(\d+)(?:-\d+)?$", text)
+    if not match:
+        return text, None
+    return match.group(1), int(match.group(2))
+
+
+def _parse_run_focus(value: Any) -> Dict[str, Any]:
+    """Read ``registry.run_focus``: which target the user asked to run.
+
+    ``scope`` is ``file`` (one entrypoint), ``files`` (several named targets),
+    or ``project`` (the whole program/test suite). The dashboard only uses it
+    for ordering and for labelling sources; it never changes counts.
+    """
+    if not isinstance(value, dict):
+        return {}
+    scope = str(value.get("scope") or "").strip().lower()
+    if scope not in {"file", "files", "project"}:
+        scope = ""
+    raw_files = value.get("files")
+    files = [
+        _norm_location(item)
+        for item in raw_files if isinstance(item, str) and item.strip()
+    ] if isinstance(raw_files, list) else []
+    entrypoint = _norm_location(value.get("entrypoint"))
+    if entrypoint and entrypoint not in files:
+        files.insert(0, entrypoint)
+    if scope == "project":
+        files = []
+    return {
+        "scope": scope,
+        "entrypoint": entrypoint,
+        "files": files,
+        "command": str(value.get("command") or "")[:300],
+        "requested_at": str(value.get("requested_at") or ""),
+        "note": str(value.get("note") or "")[:300],
+    }
+
+
+def _same_file(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    return (
+        left == right
+        or left.endswith("/" + right)
+        or right.endswith("/" + left)
+    )
+
+
+def _focus_hit(file_display: Any, focus_files: List[str], line: Optional[int] = None) -> bool:
+    """True when a site belongs to the file(s) the user asked to run."""
+    target, target_line = _split_file_line(file_display)
+    if not target or not focus_files:
+        return False
+    for item in focus_files:
+        focus_file, focus_line = _split_file_line(item)
+        if not focus_file:
+            continue
+        if target != focus_file and not target.endswith("/" + focus_file) and not focus_file.endswith("/" + target):
+            continue
+        if focus_line is not None and line is not None and focus_line != line:
+            # A focus of ``file:line`` only matches that exact site; a focus of
+            # a plain file matches every site in the file.
+            continue
+        return True
+    return False
+
+
 def ledger_path(root: Path, day: str, self_test: bool = False) -> Path:
     base = root / ".api-guardrail"
     if self_test:
@@ -227,9 +314,13 @@ def load_registry(root: Path) -> Dict[str, Any]:
             if risk not in RISK_ORDER:
                 risk = "UNKNOWN"
             evidence = item.get("risk_evidence")
+            additional = item.get("additional_call_sites")
             api_map[api_type] = {
                 "type": api_type,
                 "core_logic": str(item.get("core_logic") or ""),
+                "additional_call_sites": [
+                    str(site) for site in additional if isinstance(site, str) and site.strip()
+                ] if isinstance(additional, list) else [],
                 "risk": risk,
                 "risk_reason": str(item.get("risk_reason") or ""),
                 "risk_reviewed_at": str(item.get("risk_reviewed_at") or ""),
@@ -244,11 +335,13 @@ def load_registry(root: Path) -> Dict[str, Any]:
     scan_raw = raw.get("scan")
     scan = scan_raw if isinstance(scan_raw, dict) else {}
     agent_tool_raw = raw.get("agent_tool_calls")
+    run_focus = _parse_run_focus(raw.get("run_focus"))
     return {
         "present": registry_path(root).is_file(),
         "keys": key_map,
         "api_calls": api_map,
         "agent_tool_calls": agent_tool_raw if isinstance(agent_tool_raw, list) else [],
+        "run_focus": run_focus,
         "policy": policy,
         "scan": {
             "last_scan_at": str(scan.get("last_scan_at") or ""),
@@ -292,7 +385,18 @@ def _new_usage_item() -> Dict[str, Any]:
         "token_source": "",
         "has_actual": False,
         "has_estimated": False,
+        "by_source": {},
     }
+
+
+def _valid_source(value: Any) -> str:
+    """Ledger ``source`` label (``llm_chat.py:26``), or an empty string."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().replace("\\", "/")
+    if not text or "\n" in text or "\r" in text or len(text) > 200:
+        return ""
+    return text
 
 
 def _add_usage_tokens(item: Dict[str, Any], row: Dict[str, Any], count: int) -> None:
@@ -343,6 +447,9 @@ def read_usage(root: Path, day: str, self_test: bool = False) -> Dict[str, Dict[
                         continue
                     item = usage.setdefault(started["type"], _new_usage_item())
                     _add_usage_tokens(item, row, int(started["n"]))
+                    source_item = item["by_source"].get(started["source"]) if started["source"] else None
+                    if source_item is not None:
+                        _add_usage_tokens(source_item, row, int(started["n"]))
                     continue
                 api_type = row.get("type", row.get("api_type"))
                 if not isinstance(api_type, str) or not api_type.strip():
@@ -361,13 +468,17 @@ def read_usage(root: Path, day: str, self_test: bool = False) -> Dict[str, Dict[
                 item = usage.setdefault(api_type, _new_usage_item())
                 count = int(amount)
                 item["calls"] += count
+                source = _valid_source(row.get("source"))
+                source_item = item["by_source"].setdefault(source, _new_usage_item())
+                source_item["calls"] += count
                 if row.get("event") == "start":
                     attempt_id = row.get("attempt_id")
                     if isinstance(attempt_id, str) and ATTEMPT_ID_RE.fullmatch(attempt_id):
-                        attempts[attempt_id] = {"type": api_type, "n": count}
+                        attempts[attempt_id] = {"type": api_type, "n": count, "source": source}
                     continue
                 # Legacy one-shot row: count and token usage have the same shape.
                 _add_usage_tokens(item, row, count)
+                _add_usage_tokens(source_item, row, count)
     except OSError:
         return usage
     return usage
@@ -527,14 +638,23 @@ def read_agent_tool_scan(
     root: Path,
     scan: Dict[str, Any],
     registry: Optional[Dict[str, Any]] = None,
+    focus_files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Summarize the latest agent tool-loop scan for the dashboard.
+
+    One finding = one LLM tool-call risk point: a place where a model call
+    receives a ``tools`` list and the enclosing agent loop has no explicit
+    max steps/turns/tool-calls bound. Inner dispatch loops belong to the same
+    risk point and must not appear as extra findings.
 
     Findings come from the scan report and from the registry. The registry copy
     matters because the agent may have to explore the code by hand when the
     scanner cannot resolve a hand-written dispatcher; those manual findings are
     stored in ``registry.agent_tool_calls`` and must still reach the dashboard.
+    A manual entry that falls inside a scanner-found loop range is folded into
+    that finding instead of being reported twice.
     """
+    focus_files = focus_files or []
     result: Dict[str, Any] = {
         "status": str(scan.get("agent_tool_status") or "missing"),
         "sites": int(scan.get("agent_tool_sites") or 0),
@@ -546,9 +666,11 @@ def read_agent_tool_scan(
         "has_findings": False,
         "highest_risk": "",
         "manual_findings": 0,
+        "risk_points": 0,
     }
     findings: List[Dict[str, Any]] = []
     seen: set = set()
+    scan_ranges: List[Tuple[str, int, int]] = []
     report_value = str(scan.get("report") or "")
     payload: Any = None
     if report_value:
@@ -563,24 +685,53 @@ def read_agent_tool_scan(
                 continue
             limit = site.get("limit") if isinstance(site.get("limit"), dict) else {}
             paid = site.get("paid_tools_only") if isinstance(site.get("paid_tools_only"), list) else []
-            file_display = str(site.get("file_display") or "")
+            unknown = site.get("unknown_tools_only") if isinstance(site.get("unknown_tools_only"), list) else []
+            file_display = _norm_location(site.get("file_display") or site.get("file") or "")
+            line_value = site.get("line")
+            detail = site.get("agent_calls_detail") if isinstance(site.get("agent_calls_detail"), list) else []
+            model_call = ""
+            snippet = ""
+            if detail and isinstance(detail[0], dict):
+                first = detail[0]
+                symbol = str(first.get("symbol") or "")
+                if symbol:
+                    model_call = f"{symbol} at {first.get('line')}"
+                snippet = str(first.get("snippet") or "")[:300]
+            tools = site.get("tools") if isinstance(site.get("tools"), list) else []
             findings.append({
                 "file": file_display,
-                "line": site.get("line"),
+                "line": line_value,
+                "end_line": site.get("end_line"),
                 "framework": str(site.get("framework") or "unknown"),
                 "enclosing": str(site.get("enclosing") or ""),
                 "limit_status": str(limit.get("status") or "unknown"),
                 "limit_name": str(limit.get("name") or ""),
                 "limit_value": limit.get("value"),
+                "limit_evidence": str(limit.get("evidence") or "")[:300],
                 "risk": str(site.get("risk") or "UNKNOWN").upper(),
+                "tools": [
+                    str(tool.get("name") or "")
+                    for tool in tools if isinstance(tool, dict) and tool.get("name")
+                ][:12],
                 "paid_tools": [
                     str(tool.get("name") or "")
                     for tool in paid if isinstance(tool, dict)
                 ][:8],
+                "unknown_tools": [
+                    str(tool.get("name") or "")
+                    for tool in unknown if isinstance(tool, dict)
+                ][:8],
+                "paid_calls_without_limit": [],
+                "recommendation": str(site.get("recommendation") or "")[:500],
+                "model_call": model_call,
+                "snippet": snippet,
                 "source": "scan",
                 "evidence": "",
             })
-            seen.add(f"{file_display}:{site.get('line')}")
+            seen.add(f"{file_display}:{line_value}")
+            if isinstance(line_value, int):
+                end_value = site.get("end_line") if isinstance(site.get("end_line"), int) else line_value
+                scan_ranges.append((file_display, line_value, end_value))
     registry_findings = (registry or {}).get("agent_tool_calls")
     manual = 0
     if isinstance(registry_findings, list):
@@ -592,31 +743,55 @@ def read_agent_tool_scan(
             if key and key in seen:
                 continue
             limit = item.get("limit") if isinstance(item.get("limit"), dict) else {}
-            paid_names = item.get("paid_tools") if isinstance(item.get("paid_tools"), list) else []
-            file_display = loop.rsplit(":", 1)[0] if ":" in loop else loop
-            try:
-                line_value: Any = int(loop.rsplit(":", 1)[1]) if ":" in loop else None
-            except (IndexError, ValueError):
-                line_value = None
+            paid_names = [
+                str(name) for name in (item.get("paid_tools") or []) if isinstance(name, str)
+            ]
+            file_display, line_value = _split_file_line(key)
+            # Fold a stale/manual entry into the scanner finding that already
+            # covers the same loop range: one risk point per agent loop.
+            if isinstance(line_value, int) and any(
+                _same_file(file_display, scan_file) and start <= line_value <= end
+                for scan_file, start, end in scan_ranges
+            ):
+                continue
             findings.append({
                 "file": file_display,
                 "line": line_value,
+                "end_line": None,
                 "framework": str(item.get("framework") or "unknown"),
                 "enclosing": str(item.get("enclosing") or ""),
                 "limit_status": str(limit.get("status") or "unknown"),
                 "limit_name": str(limit.get("name") or ""),
                 "limit_value": limit.get("value"),
+                "limit_evidence": "",
                 "risk": str(item.get("risk") or "UNKNOWN").upper(),
+                "tools": paid_names[:12],
                 "paid_tools": paid_names[:8],
+                "unknown_tools": [],
                 "paid_calls_without_limit": [
                     str(name) for name in (item.get("paid_calls_without_limit") or [])[:8]
                 ],
+                "recommendation": str(item.get("recommendation") or "")[:500],
+                "model_call": "",
+                "snippet": "",
                 "source": "manual",
                 "evidence": str(item.get("evidence") or "")[:400],
             })
             if key:
                 seen.add(key)
             manual += 1
+    for finding in findings:
+        finding["focus"] = _focus_hit(
+            finding.get("file"),
+            focus_files,
+            finding.get("line") if isinstance(finding.get("line"), int) else None,
+        )
+    findings.sort(key=lambda item: (
+        0 if item.get("focus") else 1,
+        RISK_ORDER.get(str(item.get("risk") or "UNKNOWN"), RISK_ORDER["UNKNOWN"]),
+        str(item.get("file") or ""),
+        int(item.get("line") or 0),
+    ))
     result["findings"] = findings
     result["has_findings"] = bool(findings)
     result["manual_findings"] = manual
@@ -628,16 +803,358 @@ def read_agent_tool_scan(
         )
         result["paid_without_limit"] = max(
             result["paid_without_limit"],
-            sum(1 for f in findings if f.get("paid_calls_without_limit")),
+            sum(
+                1 for f in findings
+                if f.get("limit_status") in {"unbounded", "unknown", "retry-only", "time-bounded"}
+                and (f.get("paid_tools") or f.get("unknown_tools") or f.get("paid_calls_without_limit"))
+            ),
         )
         if result["status"] in {"missing", "ok"} and manual:
             result["status"] = "manual"
+    # Count real risk points (paid/unknown tools without an explicit limit).
+    result["risk_points"] = sum(
+        1 for f in findings
+        if f.get("limit_status") in {"unbounded", "unknown", "retry-only", "time-bounded", "default-bounded"}
+        and (f.get("paid_tools") or f.get("unknown_tools") or f.get("paid_calls_without_limit"))
+    )
     risks = [str(item.get("risk") or "UNKNOWN").upper() for item in findings]
     result["highest_risk"] = (
         min(risks, key=lambda risk: RISK_ORDER.get(risk, RISK_ORDER["UNKNOWN"]))
         if risks else ""
     )
     return result
+
+
+def read_scan_candidates(root: Path, scan: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Read confirmed call candidates from the latest scan report.
+
+    These rows keep the dashboard useful before a project record is complete:
+    a confirmed site the agent has not grouped yet still appears as its own
+    source instead of vanishing from the view.
+    """
+    report_value = str(scan.get("report") or "")
+    if not report_value:
+        return []
+    try:
+        payload = json.loads((root / report_value).read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    block = payload.get("call_candidates") if isinstance(payload, dict) else None
+    if not isinstance(block, list):
+        return []
+    candidates: List[Dict[str, Any]] = []
+    root_resolved = root.resolve()
+    for item in block[:200]:
+        if not isinstance(item, dict):
+            continue
+        file_display = _norm_location(item.get("file_display") or "")
+        if not file_display:
+            raw = item.get("file")
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    file_display = Path(raw).resolve().relative_to(root_resolved).as_posix()
+                except (OSError, ValueError):
+                    file_display = _norm_location(raw)
+        candidates.append({
+            "file": file_display,
+            "line": item.get("line") if isinstance(item.get("line"), int) else None,
+            "symbol": str(item.get("symbol") or ""),
+            "snippet": str(item.get("snippet") or "")[:300],
+            "found_by": [str(value) for value in (item.get("found_by") or [])][:8],
+            "verification": str(item.get("verification") or ""),
+        })
+    return candidates
+
+
+def _price_numbers(api: Dict[str, Any]) -> Tuple[str, Optional[float], Optional[float], Optional[float], bool]:
+    price = api.get("price")
+    pricing_mode = str(api.get("pricing_mode") or "per_call")
+    amount = finite_number(price.get("amount")) if isinstance(price, dict) else None
+    input_price = finite_number(price.get("input_per_million")) if isinstance(price, dict) else None
+    output_price = finite_number(price.get("output_per_million")) if isinstance(price, dict) else None
+    priced = (
+        input_price is not None and output_price is not None
+        if pricing_mode == "llm_tokens"
+        else amount is not None
+    )
+    return pricing_mode, amount, input_price, output_price, priced
+
+
+def _site_cost(
+    pricing_mode: str,
+    amount: Optional[float],
+    input_price: Optional[float],
+    output_price: Optional[float],
+    priced: bool,
+    calls: Optional[int],
+    prompt_tokens: int,
+    completion_tokens: int,
+    has_tokens: bool,
+) -> Optional[float]:
+    if not priced or calls is None:
+        return None
+    if pricing_mode == "llm_tokens":
+        if not has_tokens:
+            return None
+        return llm_cost_from_tokens(
+            prompt_tokens, completion_tokens, input_price, output_price
+        )
+    return per_call_cost(amount, calls)
+
+
+def _location_matches(site_file: str, site_line: Optional[int], source: str) -> bool:
+    source_file, source_line = _split_file_line(source)
+    if not site_file or not source_file:
+        return False
+    same = (
+        site_file == source_file
+        or site_file.endswith("/" + source_file)
+        or source_file.endswith("/" + site_file)
+    )
+    if not same:
+        return False
+    if source_line is None or site_line is None:
+        return True
+    return source_line == site_line
+
+
+def build_api_sites(
+    root: Path,
+    api_calls: Dict[str, Dict[str, Any]],
+    keys: Dict[str, Dict[str, Any]],
+    usage: Dict[str, Dict[str, Any]],
+    scan_candidates: Optional[List[Dict[str, Any]]] = None,
+    focus_files: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Build one row per API call source (file:line), with per-source counts.
+
+    * registry ``core_logic`` and ``additional_call_sites`` define the known
+      sources of every API type;
+    * confirmed scan candidates that are not registered still appear, labelled
+      by their file, so a scan result never disappears from the dashboard;
+    * ledger rows that carry ``source`` attribute their counts to that source;
+    * counts without a source label go to the focus-file site of the type,
+      else to the type's core site, and are marked ``focus-inferred`` or
+      ``type-total`` so the dashboard never pretends a count was attributed.
+    """
+    focus_files = focus_files or []
+    sites: List[Dict[str, Any]] = []
+
+    def add_site(api_type: str, api: Dict[str, Any], location: str, role: str) -> Dict[str, Any]:
+        file_display, line_value = _split_file_line(location)
+        pricing_mode, amount, input_price, output_price, priced = _price_numbers(api)
+        key_name = str(api.get("key") or "")
+        key_info = keys.get(key_name, {})
+        risk_evidence = api.get("risk_evidence") or {}
+        risk_stale, risk_stale_reason = risk_review_status(
+            root, api.get("core_logic"), api.get("risk_reviewed_at"), risk_evidence
+        )
+        site = {
+            "type": api_type,
+            "type_label": api_type,
+            "role": role,
+            "source": f"registry-{role}",
+            "site": _norm_location(location),
+            "file": file_display,
+            "line": line_value,
+            "symbol": "",
+            "snippet": "",
+            "found_by": [],
+            "verification": "",
+            "risk": str(api.get("risk") or "UNKNOWN").upper(),
+            "risk_reason": str(api.get("risk_reason") or ""),
+            "risk_reviewed_at": str(api.get("risk_reviewed_at") or ""),
+            "risk_stale": risk_stale,
+            "risk_stale_reason": risk_stale_reason,
+            "key": key_name,
+            "key_environment": str(key_info.get("environment") or "unknown"),
+            "declared_at": str(key_info.get("declared_at") or ""),
+            "pricing_mode": pricing_mode,
+            "price_amount": amount,
+            "input_price_per_million": input_price,
+            "output_price_per_million": output_price,
+            "price_unit": str(api.get("price").get("unit") or "") if isinstance(api.get("price"), dict) else "",
+            "price_per": str(api.get("price").get("per") or "call") if isinstance(api.get("price"), dict) else "call",
+            "priced": priced,
+            "calls": None,
+            "type_total_calls": 0,
+            "attributed": False,
+            "attribution": "",
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "has_tokens": False,
+            "token_source": "",
+            "cost": None,
+            "focus": _focus_hit(file_display, focus_files, line_value),
+        }
+        sites.append(site)
+        return site
+
+    for api_type in sorted(api_calls):
+        api = api_calls[api_type]
+        core_logic = _norm_location(api.get("core_logic"))
+        if core_logic:
+            add_site(api_type, api, core_logic, "core")
+        for location in api.get("additional_call_sites") or []:
+            if _norm_location(location):
+                add_site(api_type, api, location, "additional")
+
+    # Confirmed scan candidates not present in the registry.
+    known = {(site["file"], site["line"]) for site in sites}
+    for candidate in scan_candidates or []:
+        file_display = _norm_location(candidate.get("file"))
+        line_value = candidate.get("line")
+        if not file_display:
+            continue
+        match = next(
+            (site for site in sites if site["file"] == file_display and site["line"] == line_value),
+            None,
+        )
+        if match is not None:
+            match["symbol"] = match["symbol"] or str(candidate.get("symbol") or "")
+            match["snippet"] = match["snippet"] or str(candidate.get("snippet") or "")
+            match["found_by"] = match["found_by"] or list(candidate.get("found_by") or [])
+            match["verification"] = match["verification"] or str(candidate.get("verification") or "")
+            continue
+        if (file_display, line_value) in known:
+            continue
+        pricing_mode, amount, input_price, output_price, priced = _price_numbers({})
+        sites.append({
+            "type": "",
+            "type_label": "unregistered call candidate",
+            "role": "scan",
+            "source": "scan",
+            "site": f"{file_display}:{line_value}" if line_value is not None else file_display,
+            "file": file_display,
+            "line": line_value,
+            "symbol": str(candidate.get("symbol") or ""),
+            "snippet": str(candidate.get("snippet") or ""),
+            "found_by": list(candidate.get("found_by") or []),
+            "verification": str(candidate.get("verification") or ""),
+            "risk": "UNKNOWN",
+            "risk_reason": "confirmed by the scan but not grouped into an API type yet",
+            "risk_reviewed_at": "",
+            "risk_stale": False,
+            "risk_stale_reason": "",
+            "key": "",
+            "key_environment": "unknown",
+            "declared_at": "",
+            "pricing_mode": pricing_mode,
+            "price_amount": amount,
+            "input_price_per_million": input_price,
+            "output_price_per_million": output_price,
+            "price_unit": "",
+            "price_per": "call",
+            "priced": priced,
+            "calls": None,
+            "type_total_calls": 0,
+            "attributed": False,
+            "attribution": "",
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "has_tokens": False,
+            "token_source": "",
+            "cost": None,
+            "focus": _focus_hit(file_display, focus_files, line_value),
+        })
+        known.add((file_display, line_value))
+
+    # Attach ledger counts to a source.
+    for api_type, usage_item in usage.items():
+        type_sites = [site for site in sites if site["type"] == api_type]
+        if not type_sites:
+            continue
+        by_source = usage_item.get("by_source") or {}
+        matched_calls = 0
+        for source, source_item in by_source.items():
+            if not source:
+                continue
+            target = next(
+                (site for site in type_sites if _location_matches(site["file"], site["line"], source)),
+                None,
+            )
+            if target is None:
+                api = api_calls.get(api_type, {})
+                target = add_site(api_type, api, source, "ledger-source")
+                target["source"] = "ledger-source"
+                type_sites.append(target)
+            target["calls"] = int(target["calls"] or 0) + int(source_item.get("calls") or 0)
+            target["attributed"] = True
+            target["attribution"] = "source"
+            target["prompt_tokens"] += int(source_item.get("prompt_tokens") or 0)
+            target["completion_tokens"] += int(source_item.get("completion_tokens") or 0)
+            target["has_tokens"] = target["has_tokens"] or bool(source_item.get("has_tokens"))
+            if source_item.get("token_source"):
+                target["token_source"] = str(source_item.get("token_source"))
+            matched_calls += int(source_item.get("calls") or 0)
+
+        total_calls = int(usage_item.get("calls") or 0)
+        remainder = total_calls - matched_calls
+        if remainder > 0:
+            target = (
+                next((site for site in type_sites if site["focus"] and site["calls"] is None), None)
+                or next((site for site in type_sites if site["role"] == "core" and site["calls"] is None), None)
+                or next((site for site in type_sites if site["calls"] is None), None)
+                or type_sites[0]
+            )
+            target["calls"] = int(target["calls"] or 0) + remainder
+            target["attributed"] = True
+            target["attribution"] = "focus-inferred" if target["focus"] else "type-total"
+
+        counted = [site for site in type_sites if site["calls"]]
+        if len(counted) == 1 and not counted[0]["has_tokens"] and usage_item.get("has_tokens"):
+            # The ledger has tokens but no per-source split: only attach them
+            # when every call of the type lands in one site.
+            counted[0]["prompt_tokens"] = int(usage_item.get("prompt_tokens") or 0)
+            counted[0]["completion_tokens"] = int(usage_item.get("completion_tokens") or 0)
+            counted[0]["has_tokens"] = True
+            counted[0]["token_source"] = str(usage_item.get("token_source") or "")
+
+        for site in type_sites:
+            site["type_total_calls"] = total_calls
+            site["cost"] = _site_cost(
+                site["pricing_mode"], site["price_amount"],
+                site["input_price_per_million"], site["output_price_per_million"],
+                bool(site["priced"]), site["calls"],
+                site["prompt_tokens"], site["completion_tokens"], bool(site["has_tokens"]),
+            )
+
+    # Types that only exist in the ledger keep a visible source row.
+    for api_type, usage_item in usage.items():
+        if any(site["type"] == api_type for site in sites):
+            continue
+        total_calls = int(usage_item.get("calls") or 0)
+        if total_calls <= 0:
+            continue
+        api = api_calls.get(api_type, {})
+        site = add_site(api_type, api, "", "ledger")
+        site["type_label"] = api_type
+        site["source"] = "ledger"
+        site["site"] = "no registered call site"
+        site["calls"] = total_calls
+        site["type_total_calls"] = total_calls
+        site["attributed"] = True
+        site["attribution"] = "type-total"
+        site["prompt_tokens"] = int(usage_item.get("prompt_tokens") or 0)
+        site["completion_tokens"] = int(usage_item.get("completion_tokens") or 0)
+        site["has_tokens"] = bool(usage_item.get("has_tokens"))
+        site["token_source"] = str(usage_item.get("token_source") or "")
+        site["cost"] = _site_cost(
+            site["pricing_mode"], site["price_amount"],
+            site["input_price_per_million"], site["output_price_per_million"],
+            bool(site["priced"]), site["calls"],
+            site["prompt_tokens"], site["completion_tokens"], bool(site["has_tokens"]),
+        )
+
+    sites.sort(key=lambda item: (
+        0 if item.get("focus") else 1,
+        RISK_ORDER.get(str(item.get("risk") or "UNKNOWN"), RISK_ORDER["UNKNOWN"]),
+        -(int(item.get("calls") or 0)),
+        str(item.get("type_label") or ""),
+        str(item.get("file") or ""),
+        int(item.get("line") or 0),
+    ))
+    return sites
 
 
 def build_state(
@@ -737,32 +1254,16 @@ def build_state(
     scan_state = dict(registry["scan"])
     scan_state["stale"] = scan_stale
     scan_state["stale_reason"] = scan_stale_reason
-    agent_tool_scan = read_agent_tool_scan(root, scan_state, registry)
+    run_focus = registry.get("run_focus") or {}
+    focus_files = list(run_focus.get("files") or []) if run_focus.get("scope") != "project" else []
+    scan_candidates = read_scan_candidates(root, scan_state)
+    api_sites = build_api_sites(root, api_calls, keys, usage, scan_candidates, focus_files)
+    agent_tool_scan = read_agent_tool_scan(root, scan_state, registry, focus_files)
     tool_tab_required = bool(agent_tool_scan.get("findings")) or int(tool_usage.get("total") or 0) > 0
-    for row in rows:
-        api_type_lower = row["type"].lower()
-        llm_like = (
-            row["pricing_mode"] == "llm_tokens"
-            or api_type_lower.startswith(("llm", "openai", "anthropic", "agent", "chat"))
-            or "completion" in api_type_lower
-        )
-        row["tool_calls_applicable"] = bool(llm_like and tool_tab_required)
-        row["agent_tool_risk"] = (
-            str(agent_tool_scan.get("highest_risk") or "") if row["tool_calls_applicable"] else ""
-        )
-        if not row["tool_calls_applicable"]:
-            row["agent_tool_note"] = ""
-        elif any(
-            row["type"] in (finding.get("paid_calls_without_limit") or [])
-            for finding in agent_tool_scan.get("findings", [])
-        ):
-            row["agent_tool_note"] = "tool loop without an explicit limit"
-        elif int(agent_tool_scan.get("paid_without_limit") or 0) > 0:
-            row["agent_tool_note"] = "tool loop without an explicit limit"
-        elif agent_tool_scan.get("findings"):
-            row["agent_tool_note"] = "bounded tool loop"
-        else:
-            row["agent_tool_note"] = "tool calls recorded; no loop finding"
+    focus_active = bool(focus_files)
+    focus_label = (
+        ", ".join(focus_files) if focus_files else ("whole project" if run_focus.get("scope") == "project" else "")
+    )
     return {
         "day": day,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -770,6 +1271,10 @@ def build_state(
         "ledger_present": ledger_path(root, day, self_test).is_file(),
         "available_days": available,
         "rows": rows,
+        "api_sites": api_sites,
+        "run_focus": run_focus,
+        "focus_active": focus_active,
+        "focus_label": focus_label,
         "total_calls": total_calls,
         "total_cost": total_cost,
         "cost_complete": cost_complete,
@@ -781,6 +1286,7 @@ def build_state(
         "tool_calls": tool_usage,
         "tool_ledger_present": bool(tool_usage.get("ledger_present")),
         "agent_tool_scan": agent_tool_scan,
+        "tool_risk_points": int(agent_tool_scan.get("risk_points") or 0),
         "tool_tab_required": tool_tab_required,
     }
 
@@ -960,19 +1466,27 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .tab.active{background:rgba(0,246,255,.12);border-color:var(--line2);color:var(--accent);box-shadow:0 0 16px rgba(0,246,255,.14)}
   .tab-badge{display:inline-block;margin-left:5px;border-radius:999px;padding:0 6px;
              background:rgba(0,246,255,.16);color:var(--accent);font-size:10px}
-  .tool-link{cursor:pointer;border:1px solid rgba(0,246,255,.28);background:rgba(0,246,255,.08);
-             color:var(--accent3);border-radius:7px;padding:2px 7px;font:inherit;font-size:10.5px;
-             margin-top:4px;display:inline-flex;align-items:center;gap:5px}
-  .tool-link:hover{border-color:var(--accent);color:var(--accent)}
-  .mini-dot{width:7px;height:7px;border-radius:50%;background:var(--fg3);display:inline-block}
-  .mini-dot.critical{background:var(--bad)}.mini-dot.high{background:#ffc08a}
-  .mini-dot.medium{background:var(--warn)}.mini-dot.low,.mini-dot.ok{background:var(--accent)}
-  .tool-table{min-width:820px}
-  .tool-table th:nth-child(1){width:26%}
-  .tool-table th:nth-child(2){width:22%}
-  .tool-table th:nth-child(3){width:18%}
-  .tool-table th:nth-child(4){width:14%}
-  .tool-table th:nth-child(5){width:20%}
+  .focusbar{border:1px solid rgba(0,246,255,.22);background:rgba(0,246,255,.055);
+            border-radius:12px;padding:9px 13px;margin:0 0 12px;font-size:12px;color:var(--fg2);
+            overflow-wrap:anywhere}
+  .focusbar b{color:var(--accent);font-family:var(--mono);font-weight:600}
+  .focus-row td{background:rgba(0,246,255,.045)}
+  .focus-row td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+  .toolcards{display:grid;gap:12px;min-width:0}
+  .toolcard{border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:14px 16px;
+            background:rgba(255,255,255,.035);min-width:0;overflow-wrap:anywhere}
+  .toolcard.critical{border-color:rgba(255,77,109,.4);background:rgba(255,77,109,.05)}
+  .toolcard.high{border-color:rgba(255,150,80,.35);background:rgba(255,150,80,.045)}
+  .toolcard-head{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:10px}
+  .toolcard-head .mono{font-size:13px;color:#dff9fb}
+  .toolcard-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px 18px;min-width:0}
+  .toolcard .k{color:var(--accent3);font-size:10.5px;text-transform:uppercase;letter-spacing:.7px;
+               font-weight:700;margin-bottom:4px}
+  .toolcard .v{font-size:12.5px;line-height:1.45;overflow-wrap:anywhere}
+  .toolcard .snippet{font-family:var(--mono);font-size:11px;color:var(--fg2);white-space:pre-wrap;
+                     overflow-wrap:anywhere;margin-top:4px;max-height:110px;overflow:auto}
+  .chip.paid{background:rgba(255,77,109,.12);border-color:rgba(255,77,109,.35);color:#ff9aaa}
+  .chip.unknown{background:rgba(255,176,32,.12);border-color:rgba(255,176,32,.32);color:#f5d58a}
   .env{color:var(--fg2);font-size:11px}.env.production{color:#ff9aaa}.env.test{color:var(--accent3)}
   .risk-reason{max-width:420px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
     overflow:hidden;overflow-wrap:anywhere;line-height:1.35}
@@ -1049,9 +1563,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <div class="grid">
   <div class="card"><div class="k" id="callsLabel">calls · selected day</div><div class="v" id="calls">—</div><div class="m" id="callsNote">actual attempts in the daily ledger</div></div>
   <div class="card" id="costCard"><div class="k" id="costLabel">estimated cost · selected day</div><div class="v" id="cost">—</div><div class="m" id="costNote">Unknown until a price is supplied</div></div>
-  <div class="card"><div class="k">API types in view</div><div class="v" id="types">—</div><div class="m">registered types plus any ledger type</div></div>
+  <div class="card"><div class="k">API sources in view</div><div class="v" id="types">—</div><div class="m">one row per call site (file:line)</div></div>
   <div class="card"><div class="k">execution hard cap</div><div class="v">100</div><div class="m">calls per process · exit 101 · cannot be raised</div></div>
-  <div class="card"><div class="k">tool calls · selected day</div><div class="v" id="toolCalls">—</div><div class="m" id="toolCallsNote">inside the LLM tool calls tab · 100 per process · exit 102</div></div>
+  <div class="card"><div class="k">LLM tool-call risk points</div><div class="v" id="toolRiskPoints">—</div><div class="m" id="toolRiskPointsNote">inside the LLM tool calls tab</div></div>
+  <div class="card"><div class="k">tool calls · selected day</div><div class="v" id="toolCalls">—</div><div class="m" id="toolCallsNote">separate tool ledger · 100 per process · exit 102</div></div>
   <div class="card"><div class="k">last code scan</div><div class="v" id="scanTime">—</div><div class="m" id="scanNote">scan status unavailable</div></div>
   <div class="card"><div class="k">dashboard</div><div class="v" id="clock">—</div><div class="m">127.0.0.1 only · no external requests</div></div>
 </div>
@@ -1059,27 +1574,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="panel-head">
     <h2>Daily API call totals</h2>
     <div class="tabs" role="tablist" aria-label="Call views">
-      <button class="tab active" id="tab-api" type="button" role="tab" aria-selected="true" aria-controls="view-api" tabindex="0">API calls</button>
+      <button class="tab active" id="tab-api" type="button" role="tab" aria-selected="true" aria-controls="view-api" tabindex="0">API calls <span class="tab-badge" id="apiTabBadge">0</span></button>
       <button class="tab" id="tab-tools" type="button" role="tab" aria-selected="false" aria-controls="view-tools" tabindex="-1" hidden>LLM tool calls <span class="tab-badge" id="toolTabBadge">0</span></button>
     </div>
   </div>
+  <div class="focusbar" id="focusbar">No run focus recorded yet.</div>
   <div id="view-api" role="tabpanel" aria-labelledby="tab-api">
-    <div class="panel-note">One row per API type on wide screens; one full-width card per type when the view is narrow or zoomed. An LLM row with agent tool calls carries a <strong>tool calls</strong> link to the dedicated risk sub-tab.</div>
+    <div class="panel-note">One row per API call source (<span class="mono">file:line</span>), never per tool loop. Rows from the run-focus target are listed first; other files follow. The <strong>LLM tool calls</strong> tab carries the tool-loop risk and is kept separate from these API counts.</div>
     <div class="tablewrap">
       <table>
-        <thead><tr><th>API type</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th>unit price</th><th class="num" id="costHead">estimated cost · selected day</th><th>core call logic</th></tr></thead>
+        <thead><tr><th>API type / source</th><th>risk</th><th>key / environment</th><th class="num" id="callsHead">calls · selected day</th><th>unit price</th><th class="num" id="costHead">estimated cost · selected day</th><th>call site</th></tr></thead>
         <tbody id="rows"><tr class="empty-row"><td colspan="7" class="empty">waiting for the first record…</td></tr></tbody>
       </table>
     </div>
   </div>
   <div id="view-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
     <div class="panel-note" id="toolRiskNote">No LLM tool-call data recorded for this project yet.</div>
-    <div class="tablewrap">
-      <table class="tool-table">
-        <thead><tr><th>tool loop</th><th>framework</th><th>limit</th><th>risk</th><th>paid tools reachable</th></tr></thead>
-        <tbody id="toolRows"><tr class="empty-row"><td colspan="5" class="empty">no agent tool-loop scan recorded yet</td></tr></tbody>
-      </table>
-    </div>
+    <div class="toolcards" id="toolCards"></div>
     <div class="panel-note" id="toolCounts">Tool calls by name: —</div>
   </div>
 </div>
@@ -1108,10 +1619,6 @@ function setTab(name){
 }
 tabApi.addEventListener("click", () => setTab("api"));
 tabTools.addEventListener("click", () => setTab("tools"));
-document.getElementById("rows").addEventListener("click", (event) => {
-  const link = event.target.closest ? event.target.closest("[data-tool-tab]") : null;
-  if (link) setTab("tools");
-});
 function localDay(){const d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");}
 function esc(s){return String(s===undefined||s===null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function renderDays(days, selected){
@@ -1144,6 +1651,71 @@ function tokenLabel(r){
 }
 function riskClass(risk){const r=String(risk||"UNKNOWN").toLowerCase();return ["critical","high","medium","low"].includes(r)?r:"unknown";}
 function envClass(env){const e=String(env||"").toLowerCase();return e==="production"?"production":e==="test"?"test":"";}
+function roleLabel(role){
+  return {
+    "core":"core call site",
+    "additional":"additional call site",
+    "scan":"scan candidate (not grouped yet)",
+    "ledger-source":"ledger source",
+    "ledger":"ledger type (no registered site)"
+  }[String(role||"")] || String(role||"source");
+}
+function riskCell(r){
+  const showReason = Boolean(r.risk_reason) && ["core","additional","scan","ledger"].includes(r.role);
+  const reviewed = r.risk_reviewed_at
+    ? `<div class="env">reviewed ${esc(r.risk_reviewed_at)}</div>`
+    : `<div class="env">${r.risk==="UNKNOWN"?"risk not reviewed":"risk review time missing"}</div>`;
+  return `<span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${showReason?`<div class="env risk-reason" title="${esc(r.risk_reason)}">${esc(r.risk_reason)}</div>`:""}${reviewed}${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}`;
+}
+function callsCell(r){
+  if(r.calls===null||r.calls===undefined){
+    const total = r.type_total_calls ? `type total ${num(r.type_total_calls)}` : "";
+    return `<span class="env">no separate source count${total?" · "+total:""}</span>`;
+  }
+  const label = r.attribution==="source" ? "attributed by ledger source"
+    : r.attribution==="focus-inferred" ? "focus-inferred (ledger row had no source)"
+    : r.attribution==="type-total" ? "type total (not source-attributed)" : "";
+  return `${num(r.calls)}${label?`<div class="env">${esc(label)}</div>`:""}${tokenLabel(r)}`;
+}
+function toolCard(f){
+  const paid = new Set(Array.isArray(f.paid_tools)?f.paid_tools:[]);
+  const unknown = new Set(Array.isArray(f.unknown_tools)?f.unknown_tools:[]);
+  const names = Array.isArray(f.tools)&&f.tools.length ? f.tools : Array.from(new Set([...paid,...unknown]));
+  const chips = names.length
+    ? names.map((name) => `<span class="chip ${paid.has(name)?"paid":(unknown.has(name)?"unknown":"")}" title="${paid.has(name)?"paid API handler":(unknown.has(name)?"handler not resolved; treated as paid":"no paid evidence")}">${esc(name)}</span>`).join(" ")
+    : '<span class="env">no tool list resolved</span>';
+  const low = ["bounded","bounded-by-loop"].includes(f.limit_status);
+  const span = f.end_line && f.end_line!==f.line ? `:${f.line}–${f.end_line}` : `:${f.line}`;
+  const evidence = f.source==="manual" && f.evidence ? `<div class="snippet">${esc(f.evidence)}</div>` : "";
+  return `<div class="toolcard ${riskClass(f.risk)}">
+    <div class="toolcard-head">
+      <span class="pill ${riskClass(f.risk)}">${esc(f.risk)}</span>
+      <span class="mono">${esc(f.file)}${esc(span)}</span>
+      ${f.focus?'<span class="chip">run focus</span>':""}
+      <span class="env">${esc(f.enclosing||"module")} · ${esc(f.framework)} · ${f.source==="manual"?"manual code review":"scanner"}</span>
+    </div>
+    <div class="toolcard-grid">
+      <div>
+        <div class="k">Model call with tools</div>
+        <div class="mono">${esc(f.model_call||"—")}</div>
+        ${f.snippet?`<div class="snippet">${esc(f.snippet)}</div>`:evidence||""}
+      </div>
+      <div>
+        <div class="k">Tools passed to the model</div>
+        <div class="v">${chips}</div>
+      </div>
+      <div>
+        <div class="k">Loop limit</div>
+        <div class="v"><span class="pill ${low?"low":"high"}">${esc(f.limit_status)}</span>${f.limit_name?` ${esc(f.limit_name)}${f.limit_value===null||f.limit_value===undefined?"":"="+esc(f.limit_value)}`:""}</div>
+        ${f.limit_evidence?`<div class="env">${esc(f.limit_evidence)}</div>`:""}
+      </div>
+      <div>
+        <div class="k">Recommendation</div>
+        <div class="v">${esc(f.recommendation||"Add an explicit max steps/turns/tool-calls limit for paid tools.")}</div>
+      </div>
+    </div>
+  </div>`;
+}
 function render(d){
   const suffix = d.day === localDay() ? "today" : d.day;
   document.getElementById("callsLabel").textContent = `calls · ${suffix}`;
@@ -1151,10 +1723,21 @@ function render(d){
   document.getElementById("callsHead").textContent = `calls · ${suffix}`;
   document.getElementById("costHead").textContent = `estimated cost · ${suffix}`;
   document.getElementById("calls").textContent = num(d.total_calls);
-  document.getElementById("types").textContent = num(d.rows.length);
+  const apiSites = Array.isArray(d.api_sites) ? d.api_sites : [];
+  document.getElementById("types").textContent = num(apiSites.length);
+  document.getElementById("apiTabBadge").textContent = num(apiSites.length);
   document.getElementById("cost").textContent = d.total_cost===null ? "Unknown" : money(d.total_cost,d.total_unit);
   document.getElementById("costNote").textContent = d.cost_note || "Unknown until a price is supplied";
   document.getElementById("clock").textContent = d.day;
+  const focus = d.run_focus || {};
+  const focusbar = document.getElementById("focusbar");
+  if (d.focus_active) {
+    focusbar.innerHTML = `Run focus: <b>${esc(d.focus_label)}</b> — sources from this target are listed first; every other file follows.${focus.requested_at?` <span class="env">recorded ${esc(focus.requested_at)}</span>`:""}`;
+  } else if (focus.scope === "project") {
+    focusbar.innerHTML = `Run focus: <b>whole project</b> — every source is shown in risk order.${focus.requested_at?` <span class="env">recorded ${esc(focus.requested_at)}</span>`:""}`;
+  } else {
+    focusbar.textContent = "No run focus recorded — sources are shown in risk order. The coding agent records registry.run_focus (a file/target, or whole project) before each run so the requested source is listed first.";
+  }
   const scan = d.scan || {};
   const scanStamp = String(scan.last_scan_at || "");
   const scanTime = document.getElementById("scanTime");
@@ -1164,24 +1747,30 @@ function render(d){
   document.getElementById("scanNote").textContent = scan.stale ? (scanClock + (scan.stale_reason || "scan is stale")) : `${scanClock}status ${scan.status || "missing"} · ${scan.candidate_count ?? 0} candidates`;
   const toolCalls = d.tool_calls || {};
   const agentTool = d.agent_tool_scan || {};
+  const findings = Array.isArray(agentTool.findings) ? agentTool.findings : [];
   const toolTabRequired = Boolean(d.tool_tab_required);
+  const riskPoints = Number(d.tool_risk_points || 0);
   tabTools.hidden = !toolTabRequired;
+  document.getElementById("toolRiskPoints").textContent = num(riskPoints);
+  document.getElementById("toolRiskPointsNote").textContent = toolTabRequired
+    ? `${num(findings.length)} finding(s) · inside the LLM tool calls tab`
+    : "no LLM tool-call risk recorded";
   document.getElementById("toolCalls").textContent = num(toolCalls.total || 0);
   document.getElementById("toolCallsNote").textContent = toolTabRequired
-    ? `${num(agentTool.sites || 0)} loops · ${num(agentTool.unbounded || 0)} unbounded · inside the LLM tool calls tab`
+    ? `${num(findings.length)} risk finding(s) · separate tool ledger · 100 per process · exit 102`
     : "no LLM tool-call data · 100 per process · exit 102";
-  document.getElementById("toolTabBadge").textContent = num(toolCalls.total || agentTool.sites || 0);
+  document.getElementById("toolTabBadge").textContent = num(findings.length);
   const toolNames = Array.isArray(toolCalls.tools) ? toolCalls.tools : [];
   document.getElementById("toolCounts").textContent = toolNames.length
     ? "Tool calls by name: " + toolNames.map((item) => `${item.name} ${num(item.calls)}`).join(" · ")
     : "Tool calls by name: —";
   const highestToolRisk = String(agentTool.highest_risk || "").toUpperCase();
-  const manualCount = num(agentTool.manual_findings || 0);
-  const manualNote = manualCount > 0 ? ` ${manualCount} of them came from manual code review (the scanner could not resolve the dispatcher).` : "";
-  if (agentTool.paid_without_limit > 0) {
-    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "high")}">${esc(highestToolRisk || "HIGH")}</span> ${num(agentTool.paid_without_limit)} paid tool loop(s) have no explicit limit.${esc(manualNote)} Add max steps/turns/tool calls and keep the 100-tool-call monitor (exit 102).`;
-  } else if (agentTool.has_findings) {
-    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "low")}">${esc(highestToolRisk || "LOW")}</span> ${num(agentTool.sites)} agent tool loop(s) found; every paid tool must keep an explicit limit.${esc(manualNote)} The instrumented copy still stops at 100 tool calls (exit 102).`;
+  const manualCount = Number(agentTool.manual_findings || 0);
+  const manualNote = manualCount > 0 ? ` ${manualCount} finding(s) came from manual code review.` : "";
+  if (riskPoints > 0) {
+    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "high")}">${esc(highestToolRisk || "HIGH")}</span> ${num(riskPoints)} LLM tool-call risk point(s): a model call passes tools that can reach a paid API, and the agent loop has no explicit max steps/turns/tool-call limit.${esc(manualNote)} Each place counts once — inner dispatch loops are part of the same risk point.`;
+  } else if (findings.length) {
+    document.getElementById("toolRiskNote").innerHTML = `<span class="pill ${riskClass(highestToolRisk || "low")}">${esc(highestToolRisk || "LOW")}</span> ${num(findings.length)} tool-calling place(s) found; every paid tool must keep an explicit limit.${esc(manualNote)} The instrumented copy still stops at 100 tool calls (exit 102).`;
   } else {
     document.getElementById("toolRiskNote").textContent = toolNames.length
       ? `Tool calls recorded (${num(toolCalls.total || 0)}), but the latest scan found no agent loop. Inspect the scan report before running.`
@@ -1200,34 +1789,30 @@ function render(d){
   if(!d.ledger_present) banners.push("No ledger for this day yet. Instrumented calls will create it.");
   if(scan.stale) banners.push(`Code scan is stale: ${scan.stale_reason || "run the pre-run scan"}.`);
   if(agentTool.status && !["ok", "missing", "manual"].includes(agentTool.status)) banners.push(`Agent tool-loop scan is ${agentTool.status}; inspect the scan report before running.`);
-  if(Number(agentTool.paid_without_limit || 0) > 0) banners.push(`${agentTool.paid_without_limit} paid tool loop(s) have no confirmed limit. Add max steps/turns/tool calls before running; the instrumented copy still enforces 100 tool calls (exit 102).`);
+  if(riskPoints > 0) banners.push(`${riskPoints} LLM tool-call risk point(s): paid tools without an explicit limit. Add max steps/turns/tool calls before running; the instrumented copy still enforces 100 tool calls (exit 102). See the LLM tool calls tab.`);
   const stale = d.rows.filter((r) => r.risk_stale).map((r) => r.type);
   if(stale.length) banners.push(`Risk review is stale for: ${stale.join(", ")}. Re-read the current code and update registry before running.`);
   document.getElementById("banner").innerHTML = banners.length ? `<div class="banner">${banners.map(esc).join("<br>")}</div>` : "";
-  const toolBody = document.getElementById("toolRows");
-  const findings = Array.isArray(agentTool.findings) ? agentTool.findings : [];
-  if(!findings.length){
-    toolBody.innerHTML = '<tr class="empty-row"><td colspan="5" class="empty">no agent tool-loop scan recorded yet</td></tr>';
-  } else {
-    toolBody.innerHTML = findings.map((f) => `<tr>
-      <td class="mono" data-label="Tool loop">${esc(f.file)}:${esc(f.line)}<div class="env">${esc(f.enclosing || "module")}</div></td>
-      <td data-label="Framework">${esc(f.framework)}${f.source === "manual" ? '<div class="env">manual code review</div>' : ""}</td>
-      <td data-label="Limit"><span class="pill ${f.limit_status === "bounded" || f.limit_status === "bounded-by-loop" ? "low" : "high"}">${esc(f.limit_status)}</span>${f.limit_name ? `<div class="env">${esc(f.limit_name)}${f.limit_value === null || f.limit_value === undefined ? "" : "=" + esc(f.limit_value)}</div>` : ""}</td>
-      <td data-label="Risk"><span class="pill ${riskClass(f.risk)}">${esc(f.risk)}</span></td>
-      <td data-label="Paid tools">${Array.isArray(f.paid_tools) && f.paid_tools.length ? f.paid_tools.map((name) => `<span class="chip">${esc(name)}</span>`).join(" ") : "<span class=\"env\">none resolved</span>"}</td>
-    </tr>`).join("");
-  }
+  document.getElementById("toolCards").innerHTML = findings.length
+    ? findings.map(toolCard).join("")
+    : '<div class="empty">no agent tool-loop scan recorded yet</div>';
   const body=document.getElementById("rows");
-  if(!d.rows.length){body.innerHTML='<tr class="empty-row"><td colspan="7" class="empty">No registered API types or records for this day.</td></tr>';return;}
-  body.innerHTML=d.rows.map(r=>`<tr>
-    <td class="mono" data-label="API type">${esc(r.type)}${r.tool_calls_applicable?`<div><button type="button" class="tool-link" data-tool-tab="1" title="Open the LLM tool calls risk sub-tab">tool calls <span class="mini-dot ${riskClass(r.agent_tool_risk)}"></span></button></div>`:""}${r.agent_tool_note?`<div class="env">${esc(r.agent_tool_note)}</div>`:""}</td>
-    <td data-label="Risk"><span class="pill ${riskClass(r.risk)}">${esc(r.risk)}</span>${r.risk_reason?`<div class="env risk-reason" title="${esc(r.risk_reason)}">${esc(r.risk_reason)}</div>`:""}<div class="env">${r.risk_reviewed_at?`reviewed ${esc(r.risk_reviewed_at)}`:"risk review time missing"}</div>${r.risk_stale?`<div class="env production">${esc(r.risk_stale_reason)}</div>`:""}</td>
+  if(!apiSites.length){body.innerHTML='<tr class="empty-row"><td colspan="7" class="empty">No API call sources or records for this day.</td></tr>';return;}
+  body.innerHTML=apiSites.map((r)=>{
+    const foundBy = Array.isArray(r.found_by)&&r.found_by.length ? ` · ${r.found_by.join(", ")}` : "";
+    const siteDetail = r.symbol||r.snippet
+      ? `<div class="env">${esc(r.symbol||"")}${esc(foundBy)}</div>${r.snippet?`<div class="snippet">${esc(r.snippet)}</div>`:""}`
+      : "";
+    return `<tr class="${r.focus?"focus-row":""}">
+    <td class="mono" data-label="API type / source">${esc(r.type_label||r.type||"—")}<div class="env">${esc(roleLabel(r.role))}</div>${r.focus?'<div class="env">run focus</div>':""}</td>
+    <td data-label="Risk">${riskCell(r)}</td>
     <td data-label="Key / environment">${esc(r.key||"—")}<div class="env ${envClass(r.key_environment)}">${esc(r.key_environment||"unknown")}${r.declared_at?" · "+esc(r.declared_at):""}</div></td>
-    <td class="num" data-label="Calls">${num(r.calls)}${tokenLabel(r)}</td>
+    <td class="num" data-label="Calls">${callsCell(r)}</td>
     <td class="price" data-label="Unit price">${priceLabel(r)}</td>
-    <td class="num cost" data-label="Estimated cost">${r.cost===null?"Unknown":money(r.cost,r.price_unit)}</td>
-    <td class="mono" data-label="Core call logic">${esc(r.core_logic||"—")}</td>
-  </tr>`).join("");
+    <td class="num cost" data-label="Estimated cost">${r.cost===null?(r.calls===null?"—":"Unknown"):money(r.cost,r.price_unit)}</td>
+    <td class="mono" data-label="Call site">${esc(r.site||r.file||"—")}${siteDetail}</td>
+  </tr>`;
+  }).join("");
 }
 async function load(){
   try{
@@ -1270,7 +1855,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "api-call-guardrail/2.18.1"
+    server_version = "api-call-guardrail/2.19.0"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return

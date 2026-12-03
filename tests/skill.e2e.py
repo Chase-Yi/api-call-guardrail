@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -253,6 +254,12 @@ def check_skill_contract() -> None:
         ("request_limit", "Pydantic AI request limit is named"),
         ("PRICE LIFECYCLE GATE — ASK ONCE, STORE LOCALLY, UPDATE FROM THE USER", "top price-lifecycle gate"),
         ("DUAL-CHANNEL MANDATE — ALWAYS SCAN API CALLS AND AGENT TOOL CALLING TOGETHER", "top dual-channel gate"),
+        ("DASHBOARD SOURCE MODEL GATE — SEPARATE API CALLS FROM LLM TOOL CALLS, FOCUS FIRST", "top dashboard source gate"),
+        ("Risk-point definition — count the place, once.", "tool-call risk-point definition"),
+        ("Dashboard views, sources and run focus", "dashboard source/focus section"),
+        ("Adapting the scanners and dashboard to a project", "scanner/template adaptation section"),
+        ("run_focus", "run focus is recorded in the registry"),
+        ("additional_call_sites", "registry lists every API call site"),
         ("Scan channels — always API calls and agent tool calling", "dual-channel section"),
         ("Price lifecycle — ask once, store locally, update from the user", "price lifecycle section"),
         ("price_book.py", "price book helper is named"),
@@ -290,6 +297,14 @@ def check_skill_contract() -> None:
     require("Scan both channels, always" in memory_block, "project memory block: dual-channel rule")
     require("Price lifecycle" in memory_block, "project memory block: price lifecycle rule")
     require("price_book.py" in memory_block, "project memory block: price book helper")
+    require(
+        "Dashboard sources and run focus" in memory_block,
+        "project memory block: dashboard source model rule",
+    )
+    require(
+        "one risk point per place" in text,
+        "SKILL.md: one risk point per tools place is stated",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1052,6 +1067,39 @@ def check_agent_tool_scanner() -> None:
             "    return rows\n",
             encoding="utf-8",
         )
+        # Regression for the reported false positives: one while-True agent loop
+        # with a tools= list, an inner for-over-tool_calls loop, a run_tool()
+        # dispatcher call, and unrelated dict data that must never become tools.
+        (source / "wrapped_data_agent.py").write_text(
+            "import json\n\n"
+            "from openai import OpenAI\n\n"
+            "client = OpenAI()\n"
+            "PAID_API_PRICE_PER_CALL_USD = 0.05\n"
+            "paid_api_calls = 0\n\n"
+            "def get_paid_weather(city):\n"
+            "    global paid_api_calls\n"
+            "    paid_api_calls += 1\n"
+            "    fake_weather = {'Paris': {'c': 14}, 'Tokyo': {'c': 21}}\n"
+            "    data = fake_weather.get(city, {'c': 0})\n"
+            "    return {'city': city, 'temperature_c': data['c'],\n"
+            "            'billed_usd': PAID_API_PRICE_PER_CALL_USD}\n\n"
+            "TOOLS = [\n"
+            "    {'type': 'function', 'function': {'name': 'get_paid_weather'}},\n"
+            "]\n\n"
+            "def run_tool(tool_call):\n"
+            "    return json.dumps(get_paid_weather('Paris'))\n\n"
+            "messages = [{'role': 'user', 'content': 'weather?'}]\n\n"
+            "while True:\n"
+            "    completion = client.chat.completions.create(\n"
+            "        model='m', messages=messages, tools=TOOLS)\n"
+            "    message = completion.choices[0].message\n"
+            "    if not message.tool_calls:\n"
+            "        break\n"
+            "    for tool_call in message.tool_calls:\n"
+            "        messages.append({'role': 'tool', 'tool_call_id': tool_call.id,\n"
+            "                         'content': run_tool(tool_call)})\n",
+            encoding="utf-8",
+        )
         result = subprocess.run(
             [sys.executable, str(AGENT_TOOL_SCANNER), "--root", str(project), "--json"],
             text=True, capture_output=True, check=False,
@@ -1134,6 +1182,37 @@ def check_agent_tool_scanner() -> None:
                 for site in report["sites"]
             ),
             "a paginated paid batch loop is not an agent tool loop",
+        )
+        data_agent = [
+            site for site in report["sites"]
+            if site.get("file_display", "").endswith("wrapped_data_agent.py")
+        ]
+        require(
+            len(data_agent) == 1,
+            "one tools= agent loop with an inner dispatch loop is one risk point",
+            str([(site.get("line"), site.get("end_line")) for site in data_agent]),
+        )
+        require(
+            any(
+                tool.get("name") == "get_paid_weather"
+                for tool in data_agent[0].get("paid_tools_only") or []
+            ),
+            "a handler that tracks billing is a paid API tool",
+            str(data_agent[0].get("paid_tools_only")),
+        )
+        fake_tools = {
+            tool.get("name")
+            for tool in report["tool_definitions"]
+            if tool.get("file_display", "").endswith("wrapped_data_agent.py")
+        }
+        require(
+            fake_tools == {"get_paid_weather"},
+            "plain data dict entries are never reported as tools",
+            str(sorted(fake_tools)),
+        )
+        require(
+            summary["risk_point_count"] == summary["paid_call_without_limit_count"],
+            "the summary exposes the risk-point count",
         )
         duplicates = [
             (tool.get("name"), tool.get("file_display"))
@@ -1356,10 +1435,14 @@ def check_new_channel_wiring() -> None:
     require("read_tool_usage" in dashboard, "dashboard reads tool usage")
     require("agent_tool_scan" in dashboard, "dashboard exposes the tool-loop scan")
     require("role=\"tablist\"" in dashboard, "dashboard has a unified tab list")
-    require("id=\"tab-tools\"" in dashboard, "dashboard has the LLM tool calls sub-tab")
-    require("LLM tool calls" in dashboard, "dashboard names the LLM tool calls sub-tab")
-    require("data-tool-tab" in dashboard, "dashboard links LLM API rows to the tool sub-tab")
-    require("tool_calls_applicable" in dashboard, "dashboard marks LLM rows with tool calls")
+    require("id=\"tab-tools\"" in dashboard, "dashboard has the LLM tool calls tab")
+    require("LLM tool calls" in dashboard, "dashboard names the LLM tool calls tab")
+    require("data-tool-tab" not in dashboard, "API rows do not nest the tool view")
+    require("tool_calls_applicable" not in dashboard, "API rows carry no tool-call fields")
+    require("api_sites" in dashboard, "dashboard builds per-source API rows")
+    require("run_focus" in dashboard, "dashboard reads the recorded run focus")
+    require("focus_active" in dashboard, "dashboard exposes the run-focus state")
+    require("tool_risk_points" in dashboard, "dashboard exposes the LLM tool-call risk points")
     require("Agent tool-call loop scan" not in dashboard, "tool calls are not a separate dashboard panel")
     require("exit 102" in dashboard, "dashboard states the tool-call exit code")
     require(
@@ -1417,15 +1500,167 @@ def check_manual_tool_finding_reaches_dashboard() -> None:
         spec.loader.exec_module(module)
         state = module.build_state(root, "", False, [])
         scan = state["agent_tool_scan"]
-        require(state["tool_tab_required"] is True, "manual tool loop enables the tool sub-tab")
+        require(state["tool_tab_required"] is True, "manual tool loop enables the tool view")
         require(scan["manual_findings"] == 1, "manual tool loop is counted")
         require(scan["highest_risk"] == "CRITICAL", "manual tool loop keeps its risk")
         require(scan["status"] == "manual", "manual tool loop is marked as manual")
-        row = state["rows"][0]
-        require(row["tool_calls_applicable"] is True, "LLM row links to the manual finding")
+        require(state["tool_risk_points"] >= 1, "manual tool loop is a risk point")
+        manual = [finding for finding in scan["findings"] if finding.get("source") == "manual"]
+        require(len(manual) == 1, "manual finding is listed in the tool view")
         require(
-            row["agent_tool_note"] == "tool loop without an explicit limit",
-            "LLM row states the missing tool limit",
+            manual[0]["paid_tools"] == ["fetch_order_detail"],
+            "manual finding keeps its paid tools",
+        )
+        sites = state["api_sites"]
+        require(
+            any(site["site"] == "src/agent.py:44" for site in sites),
+            "API view keeps the registered source row",
+        )
+        require(
+            all("tool_calls_applicable" not in site for site in sites),
+            "API source rows carry no tool-call fields",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 13. Counters record the optional source label
+# ---------------------------------------------------------------------------
+def check_counter_source_attribution() -> None:
+    sys.path.insert(0, str(SKILL_DIR / "scripts"))
+    with tempfile.TemporaryDirectory(prefix="acg-counter-source-") as temp_dir:
+        root = Path(temp_dir)
+        (root / ".api-guardrail").mkdir(parents=True)
+        result = subprocess.run(
+            [sys.executable, str(SKILL_DIR / "scripts" / "api_call_counter.py"),
+             "--root", str(root), "record", "--type", "llm::chat_completion",
+             "--source", "llm_chat.py:26"],
+            text=True, capture_output=True, check=False,
+        )
+        require(result.returncode == 0, "api counter records with a source", result.stderr[-800:])
+        ledger = next((root / ".api-guardrail" / "daily").glob("*.jsonl"))
+        row = json.loads(ledger.read_text(encoding="utf-8").splitlines()[0])
+        require(row.get("source") == "llm_chat.py:26", "api ledger keeps the source label")
+
+        from tool_call_counter import record_tool_call
+
+        path = record_tool_call(
+            "get_paid_weather", root=root, source="llm_tool_calling.py:130"
+        )
+        tool_row = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+        require(
+            tool_row.get("source") == "llm_tool_calling.py:130",
+            "tool ledger keeps the source label",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 14. API source rows, per-source attribution and run focus
+# ---------------------------------------------------------------------------
+def check_api_source_rows_and_focus() -> None:
+    import importlib.util
+
+    with tempfile.TemporaryDirectory(prefix="acg-sources-") as temp_dir:
+        root = Path(temp_dir)
+        (root / ".api-guardrail" / "daily").mkdir(parents=True)
+        (root / "llm_chat.py").write_text(
+            "completion = client.chat.completions.create(model='m', messages=messages)\n",
+            encoding="utf-8",
+        )
+        (root / "llm_tool_calling.py").write_text(
+            "completion = client.chat.completions.create(model='m', messages=messages, tools=TOOLS)\n",
+            encoding="utf-8",
+        )
+        now = "2026-12-03T00:00:00Z"
+        registry = {
+            "version": 1,
+            "project": "source-fixture",
+            "api_calls": [
+                {
+                    "type": "llm::chat_completion",
+                    "pricing_mode": "llm_tokens",
+                    "core_logic": "llm_tool_calling.py:108",
+                    "additional_call_sites": ["llm_chat.py:26"],
+                    "risk": "CRITICAL",
+                    "risk_reason": "unbounded tool loop in the other file",
+                    "risk_reviewed_at": now,
+                    "risk_evidence": {"files": ["llm_chat.py", "llm_tool_calling.py"]},
+                    "key": "LLM_KEY",
+                    "price": {"unit": "USD", "input_per_million": 0.1, "output_per_million": 0.5},
+                }
+            ],
+            "run_focus": {
+                "scope": "file",
+                "entrypoint": "llm_chat.py",
+                "files": ["llm_chat.py"],
+                "command": "python llm_chat.py",
+                "requested_at": now,
+            },
+            "scan": {"status": "ok", "report": ".api-guardrail/scan/latest.json"},
+        }
+        (root / ".api-guardrail" / "registry.json").write_text(
+            json.dumps(registry), encoding="utf-8"
+        )
+        today = datetime.now().date().isoformat()
+        ledger = root / ".api-guardrail" / "daily" / f"{today}.jsonl"
+        ledger.write_text(
+            json.dumps({
+                "ts": now, "type": "llm::chat_completion", "n": 1,
+                "event": "start", "attempt_id": "abc123",
+            }) + "\n" + json.dumps({
+                "ts": now, "type": "llm::chat_completion", "attempt_id": "abc123",
+                "event": "finish", "status": "ok",
+                "prompt_tokens": 27, "completion_tokens": 14, "token_source": "actual",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        spec = importlib.util.spec_from_file_location("acg_dashboard_sources", DASHBOARD)
+        module = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(module)
+        state = module.build_state(root, today, False, [])
+        require(state["focus_active"] is True, "dashboard exposes the run focus")
+        require(state["focus_label"] == "llm_chat.py", "dashboard labels the focused file")
+        sites = state["api_sites"]
+        require(len(sites) == 2, "one API row per source")
+        require(sites[0]["site"] == "llm_chat.py:26", "the focused source is listed first")
+        require(sites[0]["calls"] == 1, "an unattributed count falls back to the focus source")
+        require(
+            sites[0]["attribution"] == "focus-inferred",
+            "unattributed counts are marked focus-inferred",
+        )
+        require(sites[0]["cost"] is not None and sites[0]["cost"] > 0, "focus row carries the cost")
+        require(sites[1]["site"] == "llm_tool_calling.py:108", "other sources follow")
+        require(sites[1]["calls"] is None, "other sources show no borrowed count")
+
+        # A ledger row with an explicit source wins over the inference.
+        with ledger.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "ts": now, "type": "llm::chat_completion", "n": 1,
+                "source": "llm_tool_calling.py:108",
+            }) + "\n")
+        state = module.build_state(root, today, False, [])
+        by_site = {site["site"]: site for site in state["api_sites"]}
+        require(
+            by_site["llm_tool_calling.py:108"]["calls"] == 1
+            and by_site["llm_tool_calling.py:108"]["attribution"] == "source",
+            "ledger source labels attribute counts exactly",
+        )
+        require(
+            by_site["llm_chat.py:26"]["calls"] == 1
+            and by_site["llm_chat.py:26"]["attribution"] == "focus-inferred",
+            "the focus fallback only takes the unattributed remainder",
+        )
+
+        # Whole-project focus shows every source in risk order and no highlight.
+        registry["run_focus"] = {"scope": "project", "files": []}
+        (root / ".api-guardrail" / "registry.json").write_text(
+            json.dumps(registry), encoding="utf-8"
+        )
+        state = module.build_state(root, today, False, [])
+        require(state["focus_active"] is False, "whole-project focus has no file highlight")
+        require(
+            not any(site["focus"] for site in state["api_sites"]),
+            "no source is marked focused for a whole-project run",
         )
 
 
@@ -1446,6 +1681,8 @@ def main() -> int:
     check_price_book()
     check_new_channel_wiring()
     check_manual_tool_finding_reaches_dashboard()
+    check_counter_source_attribution()
+    check_api_source_rows_and_focus()
     print(f"\nSKILL_E2E_PASS ({checks} checks)")
     return 0
 

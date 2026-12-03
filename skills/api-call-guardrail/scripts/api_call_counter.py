@@ -212,6 +212,26 @@ def _append_row(path: Path, row: Dict[str, Any]) -> Path:
     return path
 
 
+MAX_SOURCE_LENGTH = 200
+
+
+def _valid_source(source: Optional[str]) -> Optional[str]:
+    """Normalize an optional call-site label such as ``llm_chat.py:26``.
+
+    The label is attribution metadata only (never a secret and never a price).
+    Invalid values are dropped so counting and the hard ceiling never depend on
+    it; a long label is truncated instead of losing the call row.
+    """
+    if source is None:
+        return None
+    if not isinstance(source, str):
+        return None
+    text = source.strip()
+    if not text or "\n" in text or "\r" in text:
+        return None
+    return text[:MAX_SOURCE_LENGTH]
+
+
 def _valid_token_fields(
     prompt_tokens: Optional[int],
     completion_tokens: Optional[int],
@@ -237,6 +257,7 @@ def record_api_call(
     completion_tokens: Optional[int] = None,
     token_source: Optional[str] = None,
     root: Optional[os.PathLike[str] | str] = None,
+    source: Optional[str] = None,
 ) -> Path:
     """Append one daily-ledger line and return the ledger path.
 
@@ -244,6 +265,10 @@ def record_api_call(
     a single write; every attempt still counts once. For LLM calls whose usage
     is only known after the response, use ``begin_api_call`` before the request
     and ``finish_api_call`` after it instead of this one-shot helper.
+
+    ``source`` is the optional call-site label (``llm_chat.py:26``). The
+    dashboard uses it to show which file produced the count; it never changes
+    how the call is counted or how the hard ceiling is enforced.
 
     The call is refused and the process exits with ``CALL_BUDGET_EXIT_CODE``
     when it would exceed ``MAX_CALLS_PER_EXECUTION`` (100) attempts in this
@@ -270,6 +295,9 @@ def record_api_call(
         "type": clean_type,
         "n": count,
     }
+    clean_source = _valid_source(source)
+    if clean_source:
+        row["source"] = clean_source
     if prompt is not None:
         row["prompt_tokens"] = prompt
     if completion is not None:
@@ -283,13 +311,15 @@ def begin_api_call(
     api_type: str,
     n: int = 1,
     root: Optional[os.PathLike[str] | str] = None,
+    source: Optional[str] = None,
 ) -> str:
     """Reserve and count one attempt before an outbound request.
 
     Returns an ``attempt_id`` that must be passed to ``finish_api_call`` after
     the response (or failure) so token usage can be attached to the same
     attempt without counting it twice. The 100-call execution ceiling applies
-    here, before the request is sent.
+    here, before the request is sent. ``source`` is the optional call-site
+    label (``llm_chat.py:26``) used by the dashboard for attribution.
     """
     clean_type = _valid_type(api_type)
     if clean_type is None:
@@ -308,6 +338,9 @@ def begin_api_call(
         "event": "start",
         "attempt_id": attempt_id,
     }
+    clean_source = _valid_source(source)
+    if clean_source:
+        row["source"] = clean_source
     _append_row(path, row)
     with _PENDING_LOCK:
         _PENDING_ATTEMPTS[attempt_id] = {
@@ -480,6 +513,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     record_parser.add_argument("--completion-tokens", type=int, default=None, help="LLM output tokens")
     record_parser.add_argument("--token-source", choices=sorted(TOKEN_SOURCES), default=None,
                                help="whether token counts are actual or estimated")
+    record_parser.add_argument("--source", default=None,
+                               help="optional call-site label, e.g. llm_chat.py:26")
 
     total_parser = subparsers.add_parser("total", help="print daily totals")
     total_parser.add_argument("--day", default=None, help="YYYY-MM-DD (default: local today)")
@@ -497,6 +532,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 completion_tokens=args.completion_tokens,
                 token_source=args.token_source,
                 root=args.root,
+                source=args.source,
             )
             print(path)
             return 0

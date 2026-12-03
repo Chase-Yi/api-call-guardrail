@@ -168,16 +168,31 @@ def _append_row(path: Path, row: Dict[str, Any]) -> Path:
     return path
 
 
+MAX_SOURCE_LENGTH = 200
+
+
+def _valid_source(value: Any) -> Optional[str]:
+    """Optional call-site label (``agent.py:62``); attribution only."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or "\n" in text or "\r" in text:
+        return None
+    return text[:MAX_SOURCE_LENGTH]
+
+
 def record_tool_call(
     tool_name: str,
     n: int = 1,
     root: Optional[os.PathLike[str] | str] = None,
+    source: Optional[str] = None,
 ) -> Path:
     """Append one tool-call line and return the daily tools ledger path.
 
     The call is refused and the process exits with ``TOOL_BUDGET_EXIT_CODE``
     (102) when it would exceed ``MAX_TOOL_CALLS_PER_EXECUTION`` (100) tool
     calls in this process. Call this function before executing the tool.
+    ``source`` is the optional call-site label used by the dashboard.
     """
     clean_name = _valid_tool_name(tool_name)
     if clean_name is None:
@@ -196,6 +211,9 @@ def record_tool_call(
         "tool": clean_name,
         "n": count,
     }
+    clean_source = _valid_source(source)
+    if clean_source:
+        row["source"] = clean_source
     return _append_row(tool_ledger_path(None, root), row)
 
 

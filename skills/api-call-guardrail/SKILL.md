@@ -23,7 +23,7 @@ description: >
   and explicit confirmation before every execution; force-open the local daily dashboard in a
   browser after every execution; and report actual daily call and tool-call totals.
 license: MIT
-version: 2.18.1
+version: 2.19.0
 ---
 
 # API Call Guardrail
@@ -226,6 +226,29 @@ version: 2.18.1
 > 5. In policy-only mode, state both channels as project rules only; do not install or run
 >    tools.
 >
+> **DASHBOARD SOURCE MODEL GATE — SEPARATE API CALLS FROM LLM TOOL CALLS, FOCUS FIRST.**
+>
+> 1. The dashboard has two **separate** views and they never nest. **API calls** = one row per
+>    source (`file:line`), with calls/tokens/cost when attributed. **LLM tool calls** = one
+>    card per risk point (the model call that passes `tools`, the tool names, the loop limit,
+>    risk, recommendation) with no API counts. Never put tool-call text or links under an API
+>    row.
+> 2. One risk point per place that passes a `tools` list. The inner
+>    `for call in message.tool_calls` dispatch loop and the bare `run_tool(...)` call belong to
+>    the same place; they are never separate findings.
+> 3. Before every run, record `registry.run_focus`: `scope: "file" | "files" | "project"`, the
+>    target file(s), the command, and the time. The dashboard highlights and lists the
+>    focus-file sources first and every other file after. A whole-project run uses
+>    `scope: "project"` and shows every source in risk order. Never invent a focus.
+> 4. Pass the optional `source="file:line"` label to the API and tool counters so counts land
+>    on the right row. When a ledger row has no source, the dashboard marks the count
+>    `focus-inferred` or `type total (not source-attributed)` — never silently pretend it is
+>    exact.
+> 5. The template and scanners are data-driven: adapt them generically for a project's call
+>    shapes or presentation when the scan + your own exploration show a gap, and keep the
+>    contract (separate views, run-focus ordering, daily ledgers, recorded-day filter,
+>    force-open dashboard, 100-call/100-tool-call ceilings).
+>
 > **PROJECT AGENT MEMORY MANDATE — PROJECT-SCOPED ONLY.**
 >
 > Before you inspect, estimate, test, debug, or run a Python or TypeScript/JavaScript program
@@ -334,8 +357,10 @@ version: 2.18.1
 >     explicit max steps/turns/iterations or max tool-call bound. A retry limit, a timeout,
 >     or a framework default is not enough for a tool whose handler makes a paid API call.
 >     The tool-loop scan (`agent_tool_calls` in the scan report) must show 0 paid calls
->     without a limit before a run. Wrap the instrumented copy's central tool dispatcher
->     with `tool_call_counter.py` / `.mjs`: 100 tool calls per process, exit code 102.
+>     without a limit before a run. Count one risk point per place that passes a `tools`
+>     list; the inner tool-call dispatch loop and the bare dispatcher call belong to the
+>     same place. Wrap the instrumented copy's central tool dispatcher with
+>     `tool_call_counter.py` / `.mjs`: 100 tool calls per process, exit code 102.
 > 16. **Install mode.** Record `install_mode: full` or `install_mode: policy-only` here.
 >     Policy-only writes only this block into an existing project agent markdown file and
 >     never installs scans, ledgers, the dashboard, or runtime counters.
@@ -349,6 +374,11 @@ version: 2.18.1
 >     price in `.api-guardrail/registry.json` (`price_book.py`). Never ask again before
 >     every run; update from user conversation. On the first `unknown`, record it and
 >     recommend asking the project manager/owner; never search for or invent a price.
+> 19. **Dashboard sources and run focus.** Keep the dashboard views separate: API calls are
+>     one row per source `file:line`; LLM tool calls carry only the tool-call risk points and
+>     never API counts. Before every run, record `registry.run_focus` (file/files/project) so
+>     the source the user asked to run is highlighted and listed first; other files follow.
+>     Pass `source="file:line"` to the API/tool counters; mark unattributed counts honestly.
 > <!-- api-call-guardrail:end -->
 > ```
 >
@@ -708,6 +738,38 @@ Workflow:
 8. When both channels find nothing, say so with the evidence that every channel ran. Do not
    claim the project is clean, and do not claim coverage for a channel you did not run.
 
+### Adapting the scanners and dashboard to a project
+
+The shipped scanner and template are the baseline, not a ceiling. After the automatic scan and
+your own code exploration, compare what the project actually does with what the tools can
+express. When they diverge, you are expected to adapt them — generically:
+
+| Gap you found | Allowed change |
+|---|---|
+| A framework/tool-call shape the scanner does not recognize (new SDK, generated dispatcher, custom registry, unusual kwargs) | Extend `agent_tool_scanner.py`: add the framework symbol, tool constructor, limit name, or dispatch hint to the pattern catalogs; add a structural rule if names are not enough. |
+| A call shape the API scanners miss (custom transport, wrapper naming, config-driven URL) | Extend `api_call_scanner.py` / `api_call_scanner.mjs` / `semgrep_api_rules.yml` with the smallest generic pattern; record `found_by` honestly. |
+| The dashboard cannot show what matters for this project (per-endpoint columns, extra source grouping, a different default ordering) | Extend `dashboard_template.py` presentation and `/api/state` fields, driven by registry/scan data. Never hardcode project names, API types, or paths. |
+| Extra evidence the dashboard should show (per-site token split, tool-call ledger per source, scan engine used) | Add it to the state payload and the UI; keep old keys working. |
+
+Rules for every adaptation:
+
+1. State the gap with evidence first (`file:line`, the shape the scanner missed, a screenshot of
+   the wrong row). Do not rewrite a scanner because of one odd file.
+2. Make the smallest change that generalizes: a new name in a catalog, a new structural rule, a
+   data-driven column — not a project special case.
+3. Preserve the contracts: one risk point per `tools` place, paid/unknown tools keep their
+   semantics, ledger line formats, the separate API/tool views, the run-focus ordering, the
+   100-call / 100-tool-call ceilings (exit 101 / 102). Never weaken a guard to make a scan pass.
+4. Validate: `python -m py_compile` on every changed script; extract the dashboard `<script>`
+   and run `node --check`; run the skill's own tests (`npm test`, plus any project scan) and
+   re-run the scan on the project.
+5. Record what changed and why in the copy's `INSTRUMENTATION.md` and the project agent memory
+   block. The user must be able to see that the scanner/template was adapted, not silently
+   replaced.
+
+If the adaptation would change what counts as a billable call or a risk point (for example a new
+billing model), ask the user first; that is a policy change, not a presentation change.
+
 ### Agent tool-calling loop scan and monitor
 
 Tool calling (function calling) makes the model an active loop driver: the app sends tools,
@@ -716,6 +778,22 @@ appends the results, and asks the model again. That loop is often implicit, so a
 a model that never stops can run unbounded even when the source has no obvious `while true`.
 `scripts/agent_tool_scanner.py` is the dedicated scanner channel. It runs inside
 `scan_api_calls.py`, writes to the report's `agent_tool_calls` block, and is mandatory.
+
+**Risk-point definition — count the place, once.** Anchor the scan on where the model request
+receives its tools: `tools=...`, `functions=...`, `bind_tools(...)`, `tool({...})`, a framework
+tool list. One place that passes a tool list is **one** LLM tool-call risk point when at least
+one of those tools can reach a billable API (HTTP/SDK call, a handler that tracks
+billing/charges/cost/price, or an unresolved handler that looks API-like) and the surrounding
+agent loop has no explicit max steps/turns/tool-calls bound. Everything inside that place —
+the `for call in message.tool_calls:` dispatch loop, the `run_tool(...)`/`execute_tool(...)`
+call, the tool-result append — belongs to the same risk point and must never be reported as
+separate loops. A bare dispatcher call with no model call passing tools is not a tool-call risk
+point; it is at most evidence inside an API-call risk. A bounded loop is still reported, but it
+is not a risk point.
+
+The scanner implements exactly this rule: nested loops are folded into the outer agent loop,
+standalone dispatcher calls are not emitted as sites, and a name only becomes a tool definition
+when an agent call actually passes it as `tools`/`bind_tools` (plain data dicts are never tools).
 
 Mainstream shapes the scanner recognizes:
 
@@ -760,8 +838,12 @@ Report fields (`agent_tool_calls` in `.api-guardrail/scan/latest.json`):
 - `tool_definitions[]`: `name`, `handler`, `file`, `line`, `paid_api`, `paid_evidence`;
 - `summary`: `site_count`, `bounded_count`, `default_bounded_count`, `retry_only_count`,
   `unbounded_count`, `unknown_count`, `paid_call_without_limit_count`,
+  `risk_point_count` (same value as `paid_call_without_limit_count`: one per risky place),
   `tool_definition_count`, `paid_tool_count`, `frameworks`;
 - `errors`: Python parse failures; a non-empty list makes the whole scan `partial`.
+- `paid_api` values: `true` = HTTP/SDK evidence or billing identifiers in the handler;
+  `false` = resolved handler with no paid evidence; `null` = unresolved, treated as paid
+  until inspected. A heuristic `paid_api: true` keeps `confidence: "heuristic"`.
 
 The runtime monitor (`scripts/tool_call_counter.py` / `tool_call_counter.mjs`) enforces the
 same discipline in the instrumented copy:
@@ -773,6 +855,68 @@ same discipline in the instrumented copy:
   `process.exit`, so a caught exception cannot continue the loop;
 - rows go to `.api-guardrail/daily/<day>.tools.jsonl` (or the isolated self-test ledger),
   separate from the billable API-call ledger; the dashboard shows tool calls separately.
+
+### Dashboard views, sources and run focus
+
+The dashboard answers two different questions with two **separate** views. Never mix them:
+
+- **API calls** — every billable call, one row per source (`file:line`). The model call in
+  `llm_chat.py` and the model call inside the tool loop in `llm_tool_calling.py` are two rows of
+  the same API type, each with its own source. A tool loop is never nested under an API row and
+  an API row never carries a tool-call link or tool-call text.
+- **LLM tool calls** — only the risk points defined above: the model call that passes the tool
+  list, the tool names, the loop limit, the risk and the recommendation. No API counts, no
+  cost, no ledger totals.
+
+**Record the run focus before every execution.** The user knows what they asked to run; the
+dashboard must show that source first. Write `registry.run_focus` before the estimate gate and
+keep it current until the run ends:
+
+```json
+"run_focus": {
+  "scope": "file",
+  "entrypoint": "llm_chat.py",
+  "files": ["llm_chat.py"],
+  "command": "python llm_chat.py",
+  "requested_at": "2026-12-03T10:00:00Z",
+  "note": "user asked to run the LLM chat script"
+}
+```
+
+- user names one file or target → `scope: "file"`, `files: ["<target>"]`;
+- user names several targets → `scope: "files"`, list all of them; include a wrapper module when
+  the named target calls through it, so the real call site is in the focus list;
+- user asks to run the whole project, all tests, or the full pipeline → `scope: "project"`,
+  `files: []` (then every source is shown in risk order);
+- no run target at all (dashboard opened standalone) → do not invent one; leave `run_focus`
+  absent and say the dashboard cannot prioritize without it.
+
+The dashboard highlights and lists focus-file sources first and every other file after. It does
+not guess or borrow a focus. This matters most when one API type has several sources: the file
+the user actually ran must be the first row, not whichever file the agent once called "core".
+
+**Attribute counts to their source.** The counters accept an optional `source` label:
+
+```python
+attempt_id = begin_api_call("llm::chat_completion", source="llm_chat.py:26")
+record_api_call("vendor::order_detail", source="src/vendor.py:42")
+record_tool_call("get_paid_weather", source="llm_tool_calling.py:130")
+```
+
+The dashboard uses the label to put the call on the right row and marks the attribution
+(`attributed by ledger source`). When a ledger row has no label, its counts fall back to the
+type's focus-file site and are marked `focus-inferred`, else to the core site and marked
+`type total (not source-attributed)`. Never fabricate a source label; the honest fallback is a
+marked estimate, not a precise-looking wrong row.
+
+**Keep the template data-driven.** `dashboard_template.py` reads `registry.api_calls`
+(`core_logic` + `additional_call_sites`), confirmed scan candidates, the daily ledgers, and
+`registry.run_focus`. It contains no project names, API types, or file paths. When a project
+needs a different presentation (extra columns, different grouping, a new chart), change the
+template generically — driven by registry/scan fields — and keep the data contract:
+`/api/state` keys (`rows`, `api_sites`, `run_focus`, `agent_tool_scan`, `tool_risk_points`),
+daily aggregation, recorded-day filtering, browser force-open, local-only binding, and the
+separate API/tool views. Never fork a second dashboard or a second ledger format.
 
 ### Scan tool inventory — what each engine does
 
@@ -982,6 +1126,16 @@ an explicit escape hatch for a version-checked PATH tool; it is not the default.
     immediately (`price_history`, `last_updated_at`, `source: "user"`), refresh the
     dashboard, and do not rerun just to price. On the first unknown answer, recommend the
     project manager/owner; never search for or invent a price.
+25. **Separate the dashboard views and record the run focus.** API calls are one row per
+    source (`file:line`); LLM tool calls are one card per risk point and never carry API
+    counts, tokens, or cost. Never nest a tool loop under an API row. Before every run,
+    record `registry.run_focus` (`scope: file | files | project`) with the target file(s) and
+    command; the dashboard highlights and lists focus-file sources first, other files after,
+    and a whole-project run shows every source in risk order. Never invent a focus.
+26. **One risk point per `tools` place.** Anchor on the model call that receives the tool
+    list. The inner `for call in ...tool_calls` dispatch loop and the bare `run_tool(...)`
+    call are part of the same place and must never be reported as extra loops. A bare
+    dispatcher call with no `tools` registration is not a tool-call risk point.
 
 ## 2. Phase 0 — Read the project record and project agent memory
 
@@ -1402,6 +1556,10 @@ For agent projects, show the tool-loop table as well, before the key questions:
 | `src/agent.py:13` | OpenAI Chat Completions | `unbounded` | `fetch_orders` | CRITICAL | `while True` dispatcher; no max steps/tool-call bound |
 | `src/planner.ts:40` | Vercel AI SDK | `bounded` (`stepCountIs=5`) | `lookup` | MEDIUM | explicit step limit; keep the tool-call monitor |
 
+One row per place that passes a `tools` list. Do not add a row for the inner
+`for call in ...tool_calls` dispatch loop or for a bare dispatcher call: they belong to the
+outer risk point and would inflate the count.
+
 If `summary.paid_call_without_limit_count` is greater than 0, say so plainly and do not run
 until the loop is bounded in the source or the capped copy has both the bound and the tool-call
 monitor. A tool handler that is `paid_api: null` is treated as paid until inspected.
@@ -1580,6 +1738,7 @@ existing record; do not erase previously approved entries.
       "type": "llm::chat_completion",
       "pricing_mode": "llm_tokens",
       "core_logic": "src/llm.py:18",
+      "additional_call_sites": ["src/agent.py:31"],
       "risk": "LOW",
       "risk_reason": "one call per run; no duplicate data found",
       "risk_reviewed_at": "2026-11-29T10:00:00Z",
@@ -1621,6 +1780,14 @@ existing record; do not erase previously approved entries.
       "recommendation": "Keep the bound and wrap the central tool dispatcher with tool_call_counter."
     }
   ],
+  "run_focus": {
+    "scope": "file",
+    "entrypoint": "src/main.py",
+    "files": ["src/main.py"],
+    "command": "python src/main.py",
+    "requested_at": "2026-11-29T10:05:00Z",
+    "note": "user asked to run the main entrypoint"
+  },
   "scan": {
     "last_scan_at": "2026-11-29T10:00:00Z",
     "last_full_scan_at": "2026-11-29T10:00:00Z",
@@ -1657,8 +1824,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.18.1",
-    "remote_version": "2.18.1",
+    "installed_version": "2.19.0",
+    "remote_version": "2.19.0",
     "status": "up_to_date",
     "deferred_version": null
   },
@@ -1696,6 +1863,9 @@ existing record; do not erase previously approved entries.
     "max_tool_calls_per_execution": 100,
     "tool_budget_exit_code": 102,
     "tool_budget_cannot_be_raised": true,
+    "record_run_focus_before_every_run": true,
+    "keep_api_and_tool_dashboard_views_separate": true,
+    "one_risk_point_per_tools_place": true,
     "classify_project_before_scanning": false,
     "scan_api_calls_always": true,
     "scan_agent_tool_calling_always": true,
@@ -1752,6 +1922,9 @@ existing record; do not erase previously approved entries.
       "Preflight the mock-fixture destination before the one production verification call; save the sanitized response atomically with retries and fallbacks; a save failure never authorizes another production call.",
       "Ask the install mode through the question tool after download and before initialization: full project setup or policy-only (write only the marked policy block into an existing agent markdown file; no .api-guardrail, scans, ledgers, dashboard, or runtime counters).",
       "Scan AI agent tool/function-calling loops and require an explicit max steps/turns or tool-call limit for every paid tool; retries, timeouts, and framework defaults are not sufficient.",
+      "Count one LLM tool-call risk point per place where a model call receives a tool list; inner dispatch loops and bare dispatcher calls belong to the same place and are never separate findings.",
+      "Keep the dashboard views separate: API calls are one row per source file:line, LLM tool calls carry only the tool-call risk points and never API counts.",
+      "Record registry.run_focus (file/files or project) before every execution so the dashboard lists the source the user asked to run first.",
       "Wrap the instrumented copy's central tool dispatcher with tool_call_counter.py/.mjs: 100 tool calls per process, exit 102, separate daily tool ledger; the cap cannot be raised.",
       "Scan API calls and AI-agent tool calling together on every scan (no project classification step, no channel skipped), report both channels including empty ones, and manually explore the codebase when a scanner is ambiguous, unsupported, or empty; record found_by manual evidence.",
       "Ask each API type's price once at onboarding, store it in .api-guardrail/registry.json, and never ask again before every run; read the stored price, update it only from user-supplied information.",
@@ -2072,18 +2245,20 @@ Append one JSON line per event from the **copy** to the original project ledger
 A one-shot per-call attempt:
 
 ```json
-{"ts":"2026-11-29T10:15:02.123Z","type":"vendor::order_detail","n":1}
+{"ts":"2026-11-29T10:15:02.123Z","type":"vendor::order_detail","n":1,"source":"src/vendor.py:42"}
 ```
 
 A two-phase LLM attempt:
 
 ```json
-{"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"event":"start","attempt_id":"0f5c..."}
+{"ts":"2026-11-29T10:16:02.123Z","type":"llm::chat_completion","n":1,"event":"start","attempt_id":"0f5c...","source":"src/llm.py:18"}
 {"ts":"2026-11-29T10:16:03.456Z","type":"llm::chat_completion","attempt_id":"0f5c...","event":"finish","status":"ok","prompt_tokens":1200,"completion_tokens":300,"token_source":"actual"}
 ```
 
 `n` is the number of attempts represented by the line; normally `1`. Use the exact API type
-from the registry. Only a one-shot row or a `start` event counts as a call. For `llm_tokens`
+from the registry. `source` is optional attribution metadata (`file:line` of the call in the
+copy's relative path); it never changes counting or the hard ceiling. Omit it rather than
+inventing a path — the dashboard marks unattributed counts explicitly. Only a one-shot row or a `start` event counts as a call. For `llm_tokens`
 types, write the response usage in the matching `finish` event; never count a finish event as
 another call. Token fields are **per attempt**; a batch line with `n > 1` represents
 `n × tokens`. Prefer the provider's usage fields; if unavailable, estimate from the actual input
@@ -2113,7 +2288,7 @@ Use `scripts/api_call_counter.py` in the copy. For an ordinary per-call API, imp
 `llm_tokens` API, use the two-phase form:
 
 ```python
-attempt_id = begin_api_call("llm::chat_completion")
+attempt_id = begin_api_call("llm::chat_completion", source="src/llm.py:18")
 try:
     response = client.chat.completions.create(...)
     usage = response.usage
@@ -2147,7 +2322,7 @@ dispatcher:
 from tool_call_counter import record_tool_call
 
 def dispatch_tool(name, arguments):
-    record_tool_call(name)          # before the tool executes
+    record_tool_call(name, source="src/agent.py:62")   # before the tool executes
     return TOOLS[name](**arguments)
 ```
 
@@ -2162,7 +2337,7 @@ Use `scripts/api_call_counter.mjs` in the copy. For an ordinary per-call API, im
 use the two-phase form:
 
 ```js
-const attemptId = beginApiCall("llm::chat_completion");
+const attemptId = beginApiCall("llm::chat_completion", { source: "src/llm.ts:18" });
 try {
   const response = await client.chat.completions.create({ ... });
   const usage = response.usage;
@@ -2191,7 +2366,7 @@ dispatcher:
 import { recordToolCall } from "./tool_call_counter.mjs";
 
 async function dispatchTool(name, args) {
-  recordToolCall(name);          // before the tool executes
+  recordToolCall(name, 1, undefined, "src/agent.ts:62");   // before the tool executes
   return TOOLS[name].execute(args);
 }
 ```
@@ -2221,10 +2396,11 @@ counts are not available. Do not present estimates as actuals.
 ## 8. Phase 6 — Run, force the dashboard open, then report
 
 The dashboard is a mandatory post-run gate, not an optional URL. Start it before the approved
-program only when live monitoring or the HTTP fallback is needed. The execution order is fixed:
-run the approved program once, force-open the dashboard, then report. In every case, after every
-instrumented program exits — success, failure, hard stop, or truncation — immediately run the
-force-open command from the project root:
+program only when live monitoring or the HTTP fallback is needed. Before the run, update
+`registry.run_focus` to the target the user approved (file/files/project). The execution order
+is fixed: run the approved program once, force-open the dashboard, then report. In every case,
+after every instrumented program exits — success, failure, hard stop, or truncation —
+immediately run the force-open command from the project root:
 
 ```bash
 python <skill-dir>/scripts/dashboard_template.py --root . --reuse
@@ -2258,23 +2434,33 @@ so no terminal window is created and closing the parent shell does not stop it. 
 the command returns as soon as the health check passes.
 
 The dashboard serves the EPAM dark/cyan glass UI and reads the project record and selected
-day's ledgers. It keeps tool-call information inside the same **Daily API call totals** panel:
-a **tool calls · selected day** card and a **tool calls by name** line, plus an **LLM tool calls**
-sub-tab that carries the tool-loop risk (framework, limit status, risk, and paid tools) for the
-API that also uses tool calling. An LLM API row with tool calls links straight to that sub-tab.
-The sub-tab exists only when the scan found tool call sites, the runtime monitor recorded tool
-calls, or the registry's `agent_tool_calls` holds a finding you recorded after manual
-exploration. It labels manual findings as "manual code review" and states how many came from
-the manual pass, so the user can tell scanner evidence from your own reading. There is no
-separate tool-call panel. Tool calls are never added to API-call totals. The
-**Recorded day** control lists days that contain recorded API calls or tool calls in this
-project, defaults to the latest recorded day, and shows that day's records when selected.
-It renders **one row per API type** in the wide horizontal table and **one full-width card per
-API type** when the viewport is narrow or zoomed. The table uses fixed columns and wrapped text;
-cards use stacked labels and values. Neither mode may squeeze text, overlap fields, or create
-horizontal page overflow. The coding agent may adapt the presentation for a project, but must
-keep daily aggregation, recorded-day filtering, the one-record-per-type layout, browser
-force-open behavior, and registry fields.
+day's ledgers. It has **two separate tabs** and they must stay separate:
+
+- **API calls** — one row per API **source** (`file:line`), built from registry
+  `core_logic` + `additional_call_sites`, confirmed scan candidates, and the `source` label on
+  ledger rows. Each row carries its own calls/tokens/cost when attributed, plus the type's
+  price, key/environment, and risk. A tool loop is never nested under an API row and there is
+  no cross-link carrying tool-call text into this tab.
+- **LLM tool calls** — one card per risk point: the model call with `tools`, the tool names
+  (paid / unknown marked), the loop limit, risk, and recommendation. No API counts, tokens, or
+  cost appear here; tool calls are never added to API-call totals.
+
+The **run focus** bar states what the user asked to run (from `registry.run_focus`). Sources in
+that file/target are highlighted and listed first; every other file follows. With
+`scope: "project"` the bar says the whole project and every source is shown in risk order. If
+no focus is recorded, the bar says so — the agent must not leave it empty for a targeted run.
+The tool tab exists only when the scan found a risk point/loop, the runtime monitor recorded
+tool calls, or the registry's `agent_tool_calls` holds a finding you recorded after manual
+exploration. It labels manual findings as "manual code review" so the user can tell scanner
+evidence from your own reading. The **Recorded day** control lists days that contain recorded
+API calls or tool calls in this project, defaults to the latest recorded day, and shows that
+day's records when selected. The API table renders **one row per source** on wide screens and
+**one full-width card per source** when the viewport is narrow or zoomed; the table uses fixed
+columns and wrapped text, cards use stacked labels and values. Neither mode may squeeze text,
+overlap fields, or create horizontal page overflow. The coding agent may adapt the presentation
+for a project, but must keep daily aggregation, recorded-day filtering, the per-source API
+layout, the separate tool-risk view, run-focus ordering, browser force-open behavior, and
+registry fields.
 
 Run the program once, within the confirmed scope. Do not retry a paid run after a failure
 without a new estimate and confirmation.
@@ -2338,8 +2524,9 @@ from the previous section before writing the report or updating project memory:
    command to return. It starts the server detached (or reuses one), opens the browser, and
    exits; it must not stay in the foreground.
 2. Confirm that a browser window/tab is open on the local dashboard (a connected page counts;
-   it refreshes itself every 3 seconds) and that the selected day shows the execution's API
-   types. If the user closed the page, `--reuse` opens it again.
+   it refreshes itself every 3 seconds), that the selected day shows the executed source file
+   first (the run focus), and that any LLM tool-call risk appears only in the **LLM tool calls**
+   tab. If the user closed the page, `--reuse` opens it again.
 3. If the process was launched with `--no-open` by mistake, run the force-open command again
    without it; a URL in text is not a substitute for the browser panel.
 4. If no browser can open, use the host agent's browser capability to open the printed local

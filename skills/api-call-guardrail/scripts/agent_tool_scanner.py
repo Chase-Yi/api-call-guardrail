@@ -196,6 +196,13 @@ JS_PAID_EVIDENCE_RE = re.compile(
     r"generateContent|chat\.completions|messages\.create|responses\.create)\b"
     r"|\.(?:get|post|put|patch|delete|request|send|create|invoke|execute)\s*\("
 )
+# A tool handler that tracks money is billable even when the transport is a
+# local mock (a pretend vendor, a credit counter, an invoice builder). The
+# guardrail must treat those handlers as paid API tools too.
+MONEY_MARKER_RE = re.compile(
+    r"(?i)(?:^|_)(?:paid|pay|billing|billed|charge|charged|cost|price|pricing|"
+    r"credit|invoice|usd|fee|fees)(?:_|$)"
+)
 
 
 def _dotted(node: ast.AST) -> Optional[str]:
@@ -341,6 +348,7 @@ class ToolScanVisitor(ast.NodeVisitor):
         text: str,
         paid_helpers: Optional[Dict[str, List[str]]] = None,
         model_helpers: Optional[Dict[str, List[str]]] = None,
+        registry_nodes: Optional[Dict[str, ast.AST]] = None,
     ) -> None:
         self.path = path
         self.text = text
@@ -349,6 +357,12 @@ class ToolScanVisitor(ast.NodeVisitor):
         # local helpers, so the loop body contains no framework symbol.
         self.paid_helpers = paid_helpers or {}
         self.model_helpers = model_helpers or {}
+        # Literal assignments (``TOOLS = [...]``) are only treated as tool
+        # registries when an agent call actually passes that name as ``tools=``.
+        # Registering every dict/list literal created fake tools from unrelated
+        # data (cities, config maps, error payloads).
+        self.registry_nodes = registry_nodes or {}
+        self._resolving: set = set()
         self.scope: List[str] = []
         self.function_limits: List[List[Dict[str, Any]]] = [[]]
         self.module_limits: List[Dict[str, Any]] = []
@@ -442,13 +456,24 @@ class ToolScanVisitor(ast.NodeVisitor):
                 items.append({"name": name, "handler": handler, "line": line, "source": source})
                 if name or handler:
                     self._add_tool_def(name, handler, line, source)
-        elif isinstance(node, ast.Name):
-            if node.id in self.registries:
-                return [dict(item) for item in self.registries[node.id]]
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            key = _dotted(node)
+            if key and key in self.registries:
+                return [dict(item) for item in self.registries[key]]
+            raw = self.registry_nodes.get(key) if key else None
+            if raw is not None and key not in self._resolving:
+                self._resolving.add(key)
+                try:
+                    items = self._register_tools_node(raw, line, source)
+                finally:
+                    self._resolving.discard(key)
+                if key:
+                    self.registries[key] = [dict(item) for item in items]
+                return items
             # A bare parameter/constant name is not a tool definition. Keep
             # the site marked unresolved so it never borrows another file's
             # tools, but do not create a fake tool entry.
-            return [{"name": node.id, "handler": None, "line": line, "source": source, "unresolved": True}]
+            return [{"name": key or "<unresolved>", "handler": None, "line": line, "source": source, "unresolved": True}]
         for item in items:
             if not item.get("unresolved") and (item.get("name") or item.get("handler")):
                 self._add_tool_def(item.get("name"), item.get("handler"), line, item.get("source") or source)
@@ -522,10 +547,6 @@ class ToolScanVisitor(ast.NodeVisitor):
                     self.scope_constants[-1][target.id] = value if value is not None else "<dynamic>"
                 if target.id in LIMIT_NAME_KINDS:
                     self._limit_record(target.id, value, dynamic, node.lineno, self._scope_name(), "assignment")
-                if isinstance(node.value, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
-                    items = self._register_tools_node(node.value, node.lineno, f"assignment:{target.id}")
-                    if items:
-                        self.registries[target.id] = items
             if isinstance(target, ast.Attribute):
                 dotted = _dotted(target) or ""
                 leaf = dotted.split(".")[-1]
@@ -624,6 +645,18 @@ class ToolScanVisitor(ast.NodeVisitor):
                 registrations.extend(self._register_tools_node(kwargs[key], line, f"kwarg:{key}"))
         if name in {"bind_tools", "bindTools"} and node.args:
             registrations.extend(self._register_tools_node(node.args[0], line, "bind_tools"))
+        # A local helper that performs the model/paid call often receives the
+        # tool list positionally: ``ask_model(messages, TOOLS)``. Register that
+        # list as tool definitions (no synthetic agent call: the enclosing loop
+        # stays the single risk point).
+        root_name = name.split(".")[0] if name else ""
+        if root_name and (root_name in self.paid_helpers or root_name in self.model_helpers):
+            for argument in node.args:
+                if not isinstance(argument, (ast.Name, ast.Attribute)):
+                    continue
+                key_name = _dotted(argument) or ""
+                if key_name in self.registry_nodes:
+                    self._register_tools_node(argument, line, f"positional:{root_name}")
         if name in {"create_react_agent", "create_tool_calling_agent", "initialize_agent"}:
             for argument in node.args[1:]:
                 registrations.extend(self._register_tools_node(argument, line, "positional-tools"))
@@ -670,23 +703,9 @@ class ToolScanVisitor(ast.NodeVisitor):
                 "value": choice_text,
             })
 
-        # Tool execution calls inside dispatchers.
-        if name and (
-            name.split(".")[-1] in TOOL_EXECUTION_HINTS
-            or name.startswith(("execute_tool", "call_tool", "run_tool", "invoke_tool"))
-        ):
-            self.loops.append({
-                "file": str(self.path),
-                "line": line,
-                "end_line": getattr(node, "end_lineno", line),
-                "enclosing": scope,
-                "kind": "tool-execution",
-                "test": self._line_text(node),
-                "bound": None,
-                "tool_execution": True,
-                "agent_calls": 0,
-                "confidence": "ast",
-            })
+        # A dispatcher call is evidence for its enclosing tool loop, not a
+        # risk point on its own. Emitting a site per call double-counted every
+        # agent loop (one site for the loop, one per dispatch call).
         self.generic_visit(node)
 
     def visit_While(self, node: ast.While) -> None:
@@ -879,6 +898,88 @@ def _tool_definition_from_items(
     return records
 
 
+def _looks_like_tool_registry(node: ast.AST) -> bool:
+    """True for literals shaped like OpenAI/LangChain tool registries.
+
+    Only these are candidates for lazy resolution; an arbitrary dict literal
+    (city table, config map, error payload) must never become a tool list.
+    """
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        for element in node.elts:
+            if isinstance(element, ast.Dict):
+                keys = {_string(key) for key in element.keys}
+                if keys & {"name", "tool_name", "function", "func", "handler", "type"}:
+                    return True
+            elif isinstance(element, ast.Call):
+                call_name = (_call_name(element) or "").split(".")[-1]
+                if call_name in TOOL_CONSTRUCTORS:
+                    return True
+        return False
+    if isinstance(node, ast.Dict):
+        values = [value for value in node.values if value is not None]
+        if not values:
+            return False
+        return all(
+            isinstance(value, (ast.Name, ast.Attribute, ast.Call, ast.Dict))
+            for value in values
+        )
+    return False
+
+
+def _registry_nodes(tree: ast.AST) -> Dict[str, ast.AST]:
+    """Collect literal assignments that *may* be tool registries.
+
+    Nothing is registered up front. A name only becomes a tool definition when
+    an agent call passes it through ``tools=`` / ``bind_tools`` or as a
+    positional argument to a local model/paid helper; otherwise a plain data
+    dict (city table, config map, error payload) would be reported as a tool.
+    Both ``NAME = [...]`` and ``self.name = [...]`` are collected.
+    """
+    nodes: Dict[str, ast.AST] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _looks_like_tool_registry(node.value):
+            for target in node.targets:
+                key = _dotted(target) if isinstance(target, (ast.Name, ast.Attribute)) else None
+                if key:
+                    nodes[key] = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and node.value is not None
+            and _looks_like_tool_registry(node.value)
+        ):
+            key = _dotted(node.target) if isinstance(node.target, (ast.Name, ast.Attribute)) else None
+            if key:
+                nodes[key] = node.value
+    return nodes
+
+
+def _billing_markers(node: ast.AST, handler_name: str) -> List[str]:
+    """Money/billing identifiers inside a handler body.
+
+    A local mock vendor (``paid_api_cost_usd += PRICE``) or a credit counter is
+    still a billable API from the guardrail's point of view, even though no
+    ``requests`` call appears in the handler.
+    """
+    hits: List[str] = []
+
+    def add(value: Optional[str]) -> None:
+        if not value or not isinstance(value, str):
+            return
+        leaf = value.split(".")[-1]
+        if MONEY_MARKER_RE.search(leaf) and leaf not in hits:
+            hits.append(leaf)
+
+    add(handler_name)
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            add(child.id)
+        elif isinstance(child, ast.Attribute):
+            add(child.attr)
+        elif isinstance(child, ast.keyword):
+            add(child.arg)
+    return hits[:5]
+
+
 def _local_helper_kinds(tree: ast.AST) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
     """Map local function names to the paid/model calls inside their bodies.
 
@@ -926,7 +1027,7 @@ def scan_python_file(path: Path, text: str) -> Dict[str, Any]:
         result["parse_error"] = f"{path}: syntax error at line {exc.lineno}"
         return result
     paid_helpers, model_helpers = _local_helper_kinds(tree)
-    visitor = ToolScanVisitor(path, text, paid_helpers, model_helpers)
+    visitor = ToolScanVisitor(path, text, paid_helpers, model_helpers, _registry_nodes(tree))
     visitor.visit(tree)
     result.update({
         "tool_defs": visitor.tool_defs,
@@ -1201,6 +1302,18 @@ def _resolve_paid_tools(
                         candidates = handler_index.get(f"{module}.{name}") or handler_index.get(name) or []
                     else:
                         candidates = handler_index.get(handler) or []
+            # The same function is indexed under its bare and module-qualified
+            # name; dedupe before deciding the handler is ambiguous.
+            deduped: List[Tuple[Path, str, ast.AST]] = []
+            seen_handlers = set()
+            for candidate in candidates:
+                dedupe_key = (str(candidate[0]), getattr(candidate[2], "lineno", 0))
+                if dedupe_key in seen_handlers:
+                    continue
+                seen_handlers.add(dedupe_key)
+                deduped.append(candidate)
+            candidates = deduped
+            billing: List[str] = []
             if len(candidates) == 1:
                 handler_path, handler_text, node = candidates[0]
                 handler_file = str(handler_path)
@@ -1215,8 +1328,14 @@ def _resolve_paid_tools(
                             found.append(f"{name} at {handler_path.name}:{getattr(child, 'lineno', '?')}")
                 if found:
                     evidence = found[:8]
+                else:
+                    billing = _billing_markers(node, handler)
             if evidence:
                 item["paid_api"] = True
+            elif billing:
+                item["paid_api"] = True
+                item["confidence"] = "heuristic"
+                evidence = [f"billing markers in handler: {', '.join(billing)}"]
             elif candidates:
                 item["paid_api"] = False
             else:
@@ -1257,12 +1376,13 @@ def _find_tools_for_site(
         # definition. Never borrow another file's tools: that creates false
         # paid-tool associations.
         return []
-    # No explicit list: use every tool defined in the same file, else the
-    # project-wide inventory. This is conservative and recorded as such.
+    # No explicit list: only use tools defined in the same file. Borrowing the
+    # project-wide inventory attached unrelated tools to loops and produced
+    # false paid-tool associations across files.
     same_file = [tool for tool in tool_defs if str(tool.get("file")) == site_file]
     if same_file:
         return _unique_tools(same_file)
-    return _unique_tools(tool_defs)
+    return []
 
 
 def _unique_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1418,6 +1538,10 @@ def _build_sites(
         agent_calls = result.get("agent_calls") or []
         loops = result.get("loops") or []
         for loop in loops:
+            # A bare dispatcher call is not a loop and not a risk point by
+            # itself; it is evidence inside its enclosing agent loop.
+            if str(loop.get("kind") or "") == "tool-execution":
+                continue
             start = int(loop.get("line") or 0)
             end = int(loop.get("end_line") or start)
             inside = [
@@ -1486,7 +1610,7 @@ def _build_sites(
             site["tools"] = call.get("tools") or []
             site["paid_tools"] = _find_tools_for_site(site, tool_defs)
             sites.append(site)
-    return _drop_nested_handwritten_loops(sites)
+    return _drop_contained_sites(sites)
 
 
 LOOP_SITE_KINDS = {
@@ -1495,16 +1619,19 @@ LOOP_SITE_KINDS = {
 }
 
 
-def _drop_nested_handwritten_loops(sites: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Keep the outer hand-written loop; drop its inner per-tool sub-loops.
+def _drop_contained_sites(sites: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Report one risk point per agent loop: keep the outer loop only.
 
-    A hand-written dispatcher is often ``while True:`` containing
-    ``for call in calls:``. Both match the same agent signals, so reporting
-    both would double the finding for one agent loop.
+    An agent loop usually contains an inner ``for call in message.tool_calls``
+    dispatch loop. Both match the same tool-call signals, and the guardrail
+    definition says the whole place counts once. Any loop site fully contained
+    in another loop site of the same file is therefore dropped, no matter which
+    framework (or hand-written) shape created it.
     """
+    loops = [site for site in sites if site.get("kind") in LOOP_SITE_KINDS]
     result: List[Dict[str, Any]] = []
     for site in sites:
-        if site.get("kind") not in LOOP_SITE_KINDS or not site.get("handwritten"):
+        if site.get("kind") not in LOOP_SITE_KINDS:
             result.append(site)
             continue
         start = int(site.get("line") or 0)
@@ -1512,15 +1639,13 @@ def _drop_nested_handwritten_loops(sites: List[Dict[str, Any]]) -> List[Dict[str
         nested = any(
             other is not site
             and other.get("file") == site.get("file")
-            and other.get("handwritten")
-            and other.get("kind") in LOOP_SITE_KINDS
             and int(other.get("line") or 0) <= start
             and int(other.get("end_line") or 0) >= end
             and (
                 int(other.get("end_line") or 0) - int(other.get("line") or 0)
                 > end - start
             )
-            for other in sites
+            for other in loops
         )
         if not nested:
             result.append(site)
@@ -1685,6 +1810,9 @@ def scan(root: Path, only: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
             "unknown_count": count_status("unknown"),
             "paid_call_without_limit_count": paid_unbounded,
             "paid_tool_without_limit_count": paid_unbounded,
+            # One risk point = one agent loop whose tools can reach a paid API
+            # and whose loop/tool-call limit is not explicit.
+            "risk_point_count": paid_unbounded,
             "tool_definition_count": len(tool_defs),
             "paid_tool_count": sum(1 for tool in tool_defs if tool.get("paid_api") is True),
             "unknown_tool_count": sum(1 for tool in tool_defs if tool.get("paid_api") is None),

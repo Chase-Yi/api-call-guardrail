@@ -111,7 +111,7 @@ function validCount(value) {
   return count;
 }
 
-export function recordToolCall(toolName, n = 1, root = undefined) {
+export function recordToolCall(toolName, n = 1, root = undefined, source = undefined) {
   const cleanName = validToolName(toolName);
   if (!cleanName) throw new Error("tool_name must be a non-empty, single-line string");
   const count = validCount(n);
@@ -128,6 +128,11 @@ export function recordToolCall(toolName, n = 1, root = undefined) {
     tool: cleanName,
     n: count,
   };
+  // Optional call-site label (agent.ts:62); attribution only.
+  if (typeof source === "string") {
+    const label = source.trim();
+    if (label && !/[\r\n]/.test(label)) row.source = label.slice(0, 200);
+  }
   fs.appendFileSync(file, `${JSON.stringify(row)}\n`, { encoding: "utf8" });
   return file;
 }

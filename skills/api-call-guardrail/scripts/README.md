@@ -48,6 +48,11 @@ outbound API attempts in one process**:
   `finish_api_call` attaches usage without consuming another budget slot. The
   `record` CLI is a one-shot diagnostic and does not maintain a cross-process
   budget; guarded programs must import the module functions.
+- Pass the optional call-site label so the dashboard can put the count on the
+  right source row (it never changes counting or the ceiling):
+  `begin_api_call("llm::chat_completion", source="llm_chat.py:26")`,
+  `beginApiCall("llm::chat_completion", { source: "llm_chat.ts:26" })`,
+  `record_api_call("vendor::order_detail", source="src/vendor.py:42")`.
 
 ## Mandatory 100-tool-call execution ceiling
 
@@ -58,12 +63,12 @@ retries included:
 
 ```python
 from tool_call_counter import record_tool_call
-record_tool_call("fetch_orders")
+record_tool_call("fetch_orders", source="src/agent.py:62")
 ```
 
 ```js
 import { recordToolCall } from "./tool_call_counter.mjs";
-recordToolCall("fetch_orders");
+recordToolCall("fetch_orders", 1, undefined, "src/agent.ts:62");
 ```
 
 The 101st tool call writes `API-GUARDRAIL TOOL HARD STOP` and exits with
@@ -196,6 +201,16 @@ The orchestrator runs and merges four local channels:
    `hand-written-tool-loop`. A paginated paid batch loop without tool-call
    signals is not reported as an agent loop.
 
+   **One risk point per `tools` place.** Anchor on the model call that receives
+   the tool list (`tools=`, `bind_tools(...)`, a positional list passed to a
+   local model helper). The inner `for call in ...tool_calls` dispatch loop and
+   a bare `run_tool(...)`/`execute_tool(...)` call belong to the same place and
+   are folded into the outer loop — never reported as extra sites. A name only
+   becomes a tool definition when an agent call actually passes it as a tool
+   list; plain data dicts are never tools. A handler is paid when it makes an
+   HTTP/SDK call **or** tracks billing/charges/cost/price identifiers, so a
+   local mock vendor still counts as a paid API tool.
+
 It writes `.api-guardrail/scan/latest.json` with `found_by`, `verification`,
 redacted snippets, enclosing functions, runtime paths and
 versions, and errors. The `agent_tool_calls` block reports each loop's
@@ -244,19 +259,21 @@ for automated tests and is rejected unless `--self-test` is active or
 URL with the host agent's browser and say so. A URL in text is not a substitute for the panel.
 
 The dashboard binds to `127.0.0.1`, reads `.api-guardrail/registry.json` and the selected day's
-API and tool ledgers, and keeps the EPAM dark/cyan liquid-glass presentation. Tool-call
-information lives inside the same "Daily API call totals" panel: an LLM API row with tool
-calls links to the dedicated **LLM tool calls** risk sub-tab, which shows framework, limit
-status, risk, paid tools, and tool-call totals. The sub-tab merges the scan report with the
-registry's `agent_tool_calls` array, so a loop the agent found by hand (scanner could not
-resolve a dispatcher) still opens the sub-tab; those rows are labelled "manual code review"
-and the risk line says how many findings came from the manual pass. Tool calls are never
-added to API totals; the separate tool-call KPI card remains a summary only. It displays
-**one row per API
-type** in the wide horizontal table and **one full-width card per API type** in the narrow or
-zoomed layout. The table uses fixed columns and wrapped text; cards stack labels and values.
-Test every change at multiple viewport widths and zoom levels: no horizontal page overflow,
-squeezed text, or overlapping fields is acceptable. The **Recorded day** dropdown contains only
+API and tool ledgers, and keeps the EPAM dark/cyan liquid-glass presentation. It has two
+**separate** views: **API calls** (one row per source `file:line`, with calls/tokens/cost when
+attributed) and **LLM tool calls** (one card per risk point: the model call that passes
+`tools`, the tool names with paid/unknown marks, the loop limit, risk and recommendation; no
+API counts). A tool loop is never nested under an API row. `registry.run_focus` highlights and
+lists the target the user asked to run first, and other files follow; a `scope: "project"`
+run shows every source in risk order. Ledger rows carrying `source` attribute exactly; rows
+without it are marked `focus-inferred` or `type total (not source-attributed)`. The tool view
+merges the scan report with the registry's `agent_tool_calls` array, so a loop the agent found
+by hand still appears, labelled "manual code review"; a manual entry inside a scanner-found
+loop range is folded into that finding. It displays **one row per API source** in the wide
+horizontal table and **one full-width card per source** in the narrow or zoomed layout. The
+table uses fixed columns and wrapped text; cards stack labels and values. Test every change at
+multiple viewport widths and zoom levels: no horizontal page overflow, squeezed text, or
+overlapping fields is acceptable. The **Recorded day** dropdown contains only
 dates with at least one recorded API call in this project and defaults to the latest recorded
 date. Use `--self-test` to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for
 mock/self-check runs. Price and cost fields are always visible; an unknown price is shown as

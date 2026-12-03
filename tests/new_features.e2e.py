@@ -176,6 +176,13 @@ def write_fixture(root: Path, *, bounded: bool = False) -> None:
                 "price": None,
             },
         ],
+        "run_focus": {
+            "scope": "file",
+            "entrypoint": "src/agent.py",
+            "files": ["src/agent.py"],
+            "command": "python -m src.agent",
+            "requested_at": now,
+        },
         "policy": {"require_scan_before_every_run": True},
     }
     (root / ".api-guardrail" / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
@@ -424,19 +431,26 @@ def check_dashboard(root: Path) -> None:
             state["tool_calls"]["tools"][0]["name"] == "fetch_orders",
             "dashboard groups tool calls by name",
         )
-        require(state["tool_tab_required"] is True, "dashboard enables the LLM tool-calls sub-tab")
-        llm_rows = [row for row in state["rows"] if row["type"] == "llm::chat_completion"]
-        require(len(llm_rows) == 1, "dashboard has the LLM API row")
+        require(state["tool_tab_required"] is True, "dashboard enables the LLM tool-calls tab")
+        require(state["focus_active"] is True, "dashboard exposes the run focus")
         require(
-            llm_rows[0]["tool_calls_applicable"] is True,
-            "LLM API row links to the tool-calls sub-tab",
+            state["api_sites"] and state["api_sites"][0]["file"] == "src/agent.py",
+            "the focused source file is listed first",
+            str([(site.get("file"), site.get("site")) for site in state["api_sites"]]),
         )
-        vendor_rows = [row for row in state["rows"] if row["type"] == "vendor::orders"]
-        require(len(vendor_rows) == 1, "dashboard has the vendor API row")
+        llm_sites = [site for site in state["api_sites"] if site["type"] == "llm::chat_completion"]
+        require(len(llm_sites) == 1, "dashboard has the LLM API source row")
         require(
-            vendor_rows[0]["priced"] is True and vendor_rows[0]["price_amount"] == 0.15,
+            all("tool_calls_applicable" not in site for site in state["api_sites"]),
+            "API source rows carry no tool-call fields",
+        )
+        vendor_sites = [site for site in state["api_sites"] if site["type"] == "vendor::orders"]
+        require(len(vendor_sites) == 1, "dashboard has the vendor API source row")
+        require(
+            vendor_sites[0]["priced"] is True and vendor_sites[0]["price_amount"] == 0.15,
             "dashboard reads the user-supplied price book",
         )
+        require(state["tool_risk_points"] >= 1, "dashboard counts the LLM tool-call risk points")
         require(state["agent_tool_scan"]["status"] == "ok", "dashboard shows the tool-loop status")
         require(
             state["agent_tool_scan"]["paid_without_limit"] >= 1,
@@ -448,9 +462,10 @@ def check_dashboard(root: Path) -> None:
         )
         with OPENER.open(f"http://127.0.0.1:{port}/", timeout=3) as response:
             html = response.read().decode("utf-8")
-        require('id="tab-tools"' in html, "dashboard HTML has the LLM tool-calls sub-tab")
+        require('id="tab-tools"' in html, "dashboard HTML has the LLM tool-calls tab")
         require('role="tablist"' in html, "dashboard HTML has a tab list")
-        require("data-tool-tab" in html, "dashboard HTML links an LLM row to the sub-tab")
+        require("data-tool-tab" not in html, "API rows do not nest the tool view")
+        require("tool_calls_applicable" not in html, "API rows carry no tool-call fields")
         require("Agent tool-call loop scan" not in html, "tool calls are not a separate dashboard panel")
 
         # A manual (agent-explored) tool loop lives only in the registry; the sub-tab must
@@ -494,8 +509,12 @@ def check_dashboard(root: Path) -> None:
             "dashboard lists the manual tool loop",
         )
         require(
-            all(row["tool_calls_applicable"] for row in manual_state["rows"] if row["type"] == "llm::chat_completion"),
-            "manual tool loop still links the LLM API row",
+            manual_state["tool_risk_points"] >= 1,
+            "manual tool loop is counted as a risk point",
+        )
+        require(
+            all("tool_calls_applicable" not in site for site in manual_state["api_sites"]),
+            "manual tool loop stays out of the API rows",
         )
     finally:
         process.terminate()

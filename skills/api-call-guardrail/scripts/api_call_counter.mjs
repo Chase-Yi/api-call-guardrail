@@ -182,9 +182,18 @@ function addTokens(item, row, count) {
   }
 }
 
+function cleanSource(source) {
+  // Optional call-site label (llm_chat.ts:26). Attribution only: an invalid
+  // label is dropped and never affects counting or the hard ceiling.
+  if (typeof source !== "string") return null;
+  const text = source.trim();
+  if (!text || /[\r\n]/.test(text)) return null;
+  return text.slice(0, 200);
+}
+
 export function recordApiCall(
   apiType,
-  { n = 1, promptTokens, completionTokens, tokenSource, root } = {},
+  { n = 1, promptTokens, completionTokens, tokenSource, root, source } = {},
 ) {
   const type = cleanType(apiType);
   if (!type) throw new Error("apiType must be a non-empty, single-line string");
@@ -200,13 +209,15 @@ export function recordApiCall(
   const directory = ledgerDirectory(root);
   const file = path.join(directory, `${day}.jsonl`);
   const row = { ts: new Date().toISOString(), type, n: count };
+  const cleanLabel = cleanSource(source);
+  if (cleanLabel) row.source = cleanLabel;
   if (fields.prompt !== null) row.prompt_tokens = fields.prompt;
   if (fields.completion !== null) row.completion_tokens = fields.completion;
   if (fields.tokenSource) row.token_source = fields.tokenSource;
   return appendRow(file, row);
 }
 
-export function beginApiCall(apiType, { n = 1, root } = {}) {
+export function beginApiCall(apiType, { n = 1, root, source } = {}) {
   const type = cleanType(apiType);
   if (!type) throw new Error("apiType must be a non-empty, single-line string");
   const count = cleanCount(n);
@@ -223,6 +234,8 @@ export function beginApiCall(apiType, { n = 1, root } = {}) {
     event: "start",
     attempt_id: attemptId,
   };
+  const cleanLabel = cleanSource(source);
+  if (cleanLabel) row.source = cleanLabel;
   appendRow(file, row);
   pendingAttempts.set(attemptId, { type, n: count, file });
   return attemptId;

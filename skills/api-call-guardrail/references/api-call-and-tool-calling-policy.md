@@ -19,6 +19,11 @@ approval recorded in the pull request.
 - **Tool call** — one execution of a tool/function chosen by a model.
 - **Tool loop** — the cycle: send tools → model returns `tool_calls` / `tool_use` /
   `function_call` → application executes them → results are appended → model is asked again.
+- **Tool-call risk point** — one place where a model request receives its tool list
+  (`tools=`, `bind_tools(...)`, an equivalent framework argument) in a loop without an explicit
+  max steps/turns/tool-calls bound, where at least one of those tools can reach a billable API.
+  The inner `for call in ...tool_calls` dispatch loop and the bare dispatcher call belong to the
+  same risk point; they are never counted separately.
 - **Execution** — one process run (one CLI invocation, one test run, one job).
 
 ## 2. Hard ceilings (non-negotiable)
@@ -76,6 +81,12 @@ running the program.
 
 A model-driven loop can run forever; each turn is usually a billable request, and each tool may
 hit a paid API again.
+
+Count **one risk point per place that passes a tool list**. Do not count the inner dispatch
+loop, a retry loop around one tool call, or a bare `run_tool(...)` call as extra risk points;
+they are evidence inside the same place. A tool counts as billable when its handler makes an
+HTTP/SDK call or tracks charges, cost, price, credit, or billing (a local mock vendor counts
+too); an unresolved handler that looks API-like is treated as billable until inspected.
 
 1. **Explicit loop bound.** Every agent loop has a maximum number of steps/turns, a maximum
    number of tool calls, or both. A retry limit is not a step limit.
@@ -171,6 +182,7 @@ Every pull request that touches a billable call or an agent loop must satisfy al
 - [ ] Retries are capped, counted, and use backoff; a timeout is not treated as the bound.
 - [ ] Concurrency is capped and counted as `items × attempts per item`.
 - [ ] Agent loops have an explicit max steps/turns and a max tool-call count.
+- [ ] LLM tool-call risk points are counted once per place that passes a tool list (inner\ndispatch loops are not separate).
 - [ ] The tool dispatcher enforces an allow-list, argument validation, and clamped list sizes.
 - [ ] Prompt context growth is bounded; tool results appended to the prompt are size-capped.
 - [ ] Identical calls are deduplicated or cached within an execution.

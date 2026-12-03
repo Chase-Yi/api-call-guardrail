@@ -86,7 +86,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.18.1
+## What the skill does — v2.19.0
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. After download and before any setup it asks one question: full
@@ -116,11 +116,15 @@ written only into the current project's agent memory document (`AGENTS.md` or th
 existing project instruction file), never into user-global memory. The skill then counts every
 outbound attempt in a daily ledger (and tool calls in a separate daily tool ledger) and reports
 daily totals from a local dashboard that is force-opened in a browser after every instrumented
-run. Tool-call information lives in the same "Daily API call totals" panel: an LLM API row with
-tool calls links to a dedicated "LLM tool calls" risk sub-tab. That sub-tab also carries tool
-loops the agent found by hand and recorded in the registry, labelled "manual code review",
-because a hand-written dispatcher can hide a loop from every scanner. Other languages are out of scope
-for now.
+run. The dashboard keeps two separate views: **API calls** (one row per call source, `file:line`)
+and **LLM tool calls** (one card per risk point — a model call that passes tools reaching a paid
+API inside an agent loop with no explicit max steps/turns/tool-calls bound). Inner dispatch
+loops belong to the same risk point and are never listed separately. The agent records
+`registry.run_focus` before every run, so the file the user asked to run is highlighted and
+listed first while every other source follows; a whole-project run clears the focus and shows
+every source in risk order. Tool-loop findings the agent found by hand in the registry are
+labelled "manual code review", because a hand-written dispatcher can hide a loop from every
+scanner. Other languages are out of scope for now.
 
 The skill is **one instruction file plus runnable code in `scripts/`**. Its only install step is
 the mandatory, project-local scan toolchain setup under `.api-guardrail/tools/`; discovery and
@@ -460,13 +464,15 @@ a guarded run. If the OS browser cannot open, the agent must open the printed UR
 browser tool and say so; giving the user a URL without a panel is not sufficient.
 
 It binds to `127.0.0.1`, reads the project record and the selected day's API and tool ledgers,
-and displays one **Daily API call totals** panel: the per-type daily API totals, plus a
-**LLM tool calls** sub-tab that carries the agent tool-call loop risk (framework, limit status,
-risk, paid tools) for the calls that also use tool calling. The sub-tab only exists for projects
-where the scan found tool call sites, the runtime monitor recorded tool calls, or the agent
-recorded a loop by hand in the registry after manual code review; manual findings are labelled
-so the user can tell them from scanner findings, and an LLM row
-with tool calls links straight to it. It uses only the Python standard
+and displays two **separate** views. **API calls** lists one row per call source
+(`file:line`) with its own calls/tokens/cost when the ledger carries a `source` label, plus the
+risk, key/environment, price and scan evidence; the row from the run-focus file is highlighted
+and listed first, other files follow. **LLM tool calls** lists one card per risk point: the
+model call that passes `tools`, the tool names (paid/unknown marked), the loop limit, risk and
+recommendation — never API counts, tokens or cost. The tool view only exists for projects where
+the scan found a loop, the runtime monitor recorded tool calls, or the agent recorded a loop by
+hand in the registry after manual code review; manual findings are labelled so the user can
+tell them from scanner findings. The dashboard uses only the Python standard
 library and sends nothing off the machine. Price and cost fields are always visible: an unknown price is shown as `Unknown`,
 never as zero or omitted. Add `--self-test` (or set `API_GUARDRAIL_SELF_TEST=1` for the
 counters) to read/write the isolated `.api-guardrail/temp/selfcheck/` ledger for mock and
@@ -478,13 +484,15 @@ contain at least one recorded API or tool call in this project's ledgers (or the
 ledger under `--self-test`); it defaults to the latest recorded day and never offers empty
 dates.
 
-The wide layout is a horizontal table with **one row per API type**. At narrow widths or higher
-browser zoom it becomes **one full-width card per API type**, with the same fields stacked as
-label/value pairs. The table uses fixed column widths and wrapped text; cards use `min-width:0`
-and wrapped values. At every zoom level there must be no horizontal page overflow, overlapping
-fields, or squeezed text. The EPAM dark/cyan liquid-glass template can be adapted for a
-project, but the daily aggregation, one-record-per-type layout, responsive behavior,
-local-only binding, browser force-open gate, and registry fields must remain.
+The wide layout is a horizontal table with **one row per API source**. At narrow widths or
+higher browser zoom it becomes **one full-width card per API source**, with the same fields
+stacked as label/value pairs; the LLM tool-call risk cards use the same responsive behavior.
+The table uses fixed column widths and wrapped text; cards use `min-width:0` and wrapped
+values. At every zoom level there must be no horizontal page overflow, overlapping fields, or
+squeezed text. The EPAM dark/cyan liquid-glass template can be adapted for a project (driven by
+registry/scan data, never by hardcoded project names), but the daily aggregation, per-source
+layout, separate tool-risk view, run-focus ordering, responsive behavior, local-only binding,
+browser force-open gate, and registry fields must remain.
 
 ## Core guarantees
 
@@ -545,9 +553,10 @@ local-only binding, browser force-open gate, and registry fields must remain.
 - After every instrumented program exits, the agent runs the dashboard with `--reuse` and
   ensures its page is open and refreshing (reopening it only if the user closed it). `--no-open`
   is reserved for automated tests, and a URL in text is not a substitute for the panel.
-- The dashboard shows one row per API type on wide screens and one full-width card per type
-  when narrow or zoomed; fixed columns, wrapped values, and zero horizontal page overflow keep
-  text from crowding at any zoom level.
+- The dashboard shows one row per API source (file:line) on wide screens and one full-width
+  card per source when narrow or zoomed; fixed columns, wrapped values, and zero horizontal
+  page overflow keep text from crowding at any zoom level. The LLM tool-call risk lives in its
+  own tab, one card per risk point, with no API counts.
 - The original source is never instrumented: a copy is created under `.api-guardrail/temp/`,
   run, and retained for inspection. It is ignored by git and can be deleted by the user.
 - Project writes stay inside `.api-guardrail/`; the only outside write is the single
