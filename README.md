@@ -8,7 +8,7 @@ For **AI-agent-related codebases in Python or TypeScript/JavaScript**. Other lan
 
 Requires a skills-capable coding agent — **Claude Code**, **Codex**, or **VS Code GitHub Copilot** — or any host with an interactive question tool.
 
-**Full initialization** enforces the 100-call and 100-tool-call ceilings. **Policy-only** is advisory — no scan, ledger, dashboard, or runtime counter.
+**Full initialization** enforces the 100 API-call and 100 tool-call ceilings. **Policy-only** is advisory — no scan, ledger, dashboard, or runtime counter.
 
 ## User guide
 
@@ -105,7 +105,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.19.5
+## What the skill does — v2.19.6
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. After download and before any setup it asks one question: full
@@ -115,7 +115,7 @@ mode installs a project-local scan toolchain and always runs both monitoring cha
 billable API calls and AI-agent tool calling — cross-checking call candidates with Python AST +
 regex, TypeScript/JavaScript AST + regex, and Semgrep, re-running an incremental scan before
 every execution, estimating calls from the actual invocation parameters, enforcing a fixed
-100-call hard stop in every instrumented run, and requiring an explicit call-count
+100 API-call hard stop in every instrumented run, and requiring an explicit call-count
 confirmation. It also scans
 AI-agent tool/function-calling code (OpenAI Chat
 Completions and Responses, Anthropic, LangChain/LangGraph, LlamaIndex, CrewAI, AutoGen,
@@ -291,7 +291,7 @@ candidates are never discarded just because one channel missed them.
     each parameter. For an accepted production decision the estimate is exactly one production
     call; for a test key or an explicit production override it is the user-requested count.
     Read the stored price; **never ask for a price again before a run**. Then show API type,
-    risk, key environment, estimated calls, the fixed **100-call execution ceiling**, and
+    risk, key environment, estimated calls, the fixed **100 API-call execution ceiling**, and
     optional estimated cost. Token-priced LLM calls use input/output token counts and a
     separate LLM cost function; ordinary calls use a per-call function. Wait for an explicit
     **Run**. A missing price never blocks the run, but the hard ceiling always applies.
@@ -309,7 +309,7 @@ candidates are never discarded just because one channel missed them.
     and never substitute a URL in text for the browser panel. Token-priced calls use a counted `start`
     event before the request and a matching `finish` event after the response, so provider
     token usage is attached without counting the call twice. There are no per-run call totals.
-    A run stopped by the 100-call guard is reported as truncated and partial.
+    A run stopped by the 100 API-call guard is reported as truncated and partial.
 
 ## Contents
 
@@ -347,8 +347,8 @@ skills/api-call-guardrail/
     scan_api_calls.py            scan orchestrator and cross-validator
     semgrep_api_rules.yml        local Semgrep rules for Python/TS/JS call and env shapes
     api_price.py                 separate per-call and LLM token price functions
-    api_call_counter.py          Python counter, daily totals, and fixed 100-call hard guard
-    api_call_counter.mjs         Node.js counter with the same 100-call hard guard
+    api_call_counter.py          Python counter, daily totals, and fixed 100 API-call hard guard
+    api_call_counter.mjs         Node.js counter with the same 100 API-call hard guard
     tool_call_counter.py         Python tool-call monitor: 100 calls, exit 102, tool ledger
     tool_call_counter.mjs        Node.js tool-call monitor with the same hard cap
     dashboard_template.py        EPAM-style liquid-glass daily dashboard with scan freshness
@@ -574,7 +574,7 @@ fields must remain.
 - Production keys are called out; unknown key environment is treated as production.
 - Risk and scan freshness are revalidated on every run; source changed after either shows a
   stale warning in the dashboard.
-- Every outbound attempt is counted once; retries count. The 100-call ceiling spans all API
+- Every outbound attempt is counted once; retries count. The 100 API-call ceiling spans all API
   types and includes retries and failed attempts.
 - Token-priced calls count a `start` event before the request and attach provider usage in a
   matching `finish` event after the response; the finish event never increments the count.
