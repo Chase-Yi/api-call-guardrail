@@ -137,9 +137,10 @@ proof of absence.
 
 `install_mode.py apply --mode policy-only` copies the marked block from
 `references/api-call-and-tool-calling-policy.md` — the project's development and testing
-standard for billable API calls and LLM tool calling — into one existing agent markdown file.
-`install_mode.py show --mode policy-only` prints the exact text. That reference contains no
-skill, script, scan, ledger, or dashboard instructions on purpose.
+standard for billable API calls and LLM tool calling (workflow, ceilings, bounds, tool billing,
+waste prevention, tests, secrets, prices, counting, review checklist, deviation gate) — into one
+existing agent markdown file. `install_mode.py show --mode policy-only` prints the exact text.
+That reference contains no skill, script, scan, ledger, or dashboard instructions on purpose.
 
 ## Price book — user-supplied, asked once
 

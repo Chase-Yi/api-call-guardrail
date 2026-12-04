@@ -23,7 +23,7 @@ description: >
   and explicit confirmation before every execution; force-open the local daily dashboard in a
   browser after every execution; and report actual daily call and tool-call totals.
 license: MIT
-version: 2.19.3
+version: 2.19.4
 ---
 
 # API Call Guardrail
@@ -1975,8 +1975,8 @@ existing record; do not erase previously approved entries.
   ],
   "skill_update": {
     "checked_at": "2026-11-29T10:00:00Z",
-    "installed_version": "2.19.3",
-    "remote_version": "2.19.3",
+    "installed_version": "2.19.4",
+    "remote_version": "2.19.4",
     "status": "up_to_date",
     "deferred_version": null
   },

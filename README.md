@@ -2,6 +2,25 @@
 
 <a href="https://skills.sh/Y-Chase/api-call-guardrail/api-call-guardrail"><img alt="skills.sh" src="https://img.shields.io/badge/skills.sh-api--call--guardrail-3c1f76"></a>
 
+## Scope & compatibility — read this first
+
+For **AI-agent-related codebases in Python or TypeScript/JavaScript**. Other languages are out of scope.
+
+Requires a skills-capable coding agent — **Claude Code**, **Codex**, or **VS Code GitHub Copilot** — or any host with an interactive question tool.
+
+**Full initialization** enforces the 100-call and 100-tool-call ceilings. **Policy-only** is advisory — no scan, ledger, dashboard, or runtime counter.
+
+## User guide
+
+The compact user guide (PDF, 12 pages) walks through both install modes step by step, every
+question the agent asks, the dashboard views, and troubleshooting:
+
+- **[User guide — api-call-guardrail-user-guide.pdf](user_guide/api-call-guardrail-user-guide.pdf)**
+  — Flow A (full initialization + production key) and Flow B (policy-only + test key), the 15
+  questions, the dashboard, the 100/100 ceilings, and a quick reference.
+
+The guide is also in this repository at `user_guide/api-call-guardrail-user-guide.pdf`.
+
 ## One-line install
 
 ```bash
@@ -16,7 +35,7 @@ blocking question through its question tool:
 | Choice | Result |
 |---|---|
 | **A. Full initialization** | Writes the standing procedure to project agent memory, installs the pinned scan toolchain, runs the onboarding scan, creates `.api-guardrail/registry.json`, and enforces every scan/estimate/ledger/dashboard/tool-loop gate. |
-| **B. Policy-only** | Copies the project standard from `references/api-call-and-tool-calling-policy.md` into an **existing** project agent markdown file (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules/*.mdc`). That standard is the team's development and testing rules for billable API calls and LLM tool calling — hard ceilings, loop and retry bounds, tool-loop limits, waste prevention, test/fixture rules, secrets, prices, counting, and a review checklist — with no skill, script, scan, or dashboard instructions. No `.api-guardrail/`, scan toolchain, scans, ledgers, dashboard, or runtime counters are created. The policy is advisory. |
+| **B. Policy-only** | Copies the project standard from `references/api-call-and-tool-calling-policy.md` into an **existing** project agent markdown file (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules/*.mdc`). That standard is the team's development and testing rules for billable API calls and LLM tool calling — the end-to-end development and testing workflow, hard ceilings, loop and retry bounds, tool-loop limits, waste prevention, test/fixture rules, secrets, prices, counting, a review checklist, and the documented-deviation gate — with no skill, script, scan, or dashboard instructions. No `.api-guardrail/`, scan toolchain, scans, ledgers, dashboard, or runtime counters are created. The policy is advisory. |
 
 Policy-only is applied with:
 
@@ -86,7 +105,7 @@ specific copy, and `--help` lists every flag. It finds project installs
 and global installs (`~/.agents/skills/api-call-guardrail`, `~/.claude/skills/api-call-guardrail`),
 then refreshes `skills-lock.json` so `npx skills list/check` still treats the copy as unmodified.
 
-## What the skill does — v2.19.3
+## What the skill does — v2.19.4
 
 A coding-agent skill for Python and TypeScript/JavaScript projects that makes billable API calls
 visible before they cost money. After download and before any setup it asks one question: full
@@ -302,6 +321,10 @@ package.json                   npm metadata that makes `npx github:Y-Chase/api-c
 tests/updater.e2e.mjs          offline end-to-end tests for the updater (`npm test`)
 tests/skill.e2e.py             offline skill-contract/scanner/counter tests (`npm test`)
 tests/new_features.e2e.py      dedicated install-mode + agent tool-loop E2E (`npm run test:features`)
+user_guide/
+  api-call-guardrail-user-guide.pdf
+                               compact user guide: both install modes, every question,
+                               dashboard views, troubleshooting
 
 skills/api-call-guardrail/
   SKILL.md                       the complete instructions for the coding agent
@@ -351,7 +374,7 @@ No secret values go into these files.
 ## Tests
 
 ```bash
-npm test                    # offline updater (22) + skill contract/scanner/counter (326)
+npm test                    # offline updater (22) + skill contract/scanner/counter (401)
 npm run test:features       # dedicated install-mode + tool-loop E2E (may install the toolchain)
 ```
 

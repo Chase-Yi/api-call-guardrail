@@ -47,15 +47,62 @@ approval recorded in the pull request.
 1. **Estimate from the real invocation parameters**, not from the code alone: CLI arguments,
    configuration, environment-driven sizes, and input dimensions. Show the formula, for
    example `--rows 250 × 1 request per row × 2 retries = 500 attempts`.
-2. Show a table of API types with the estimated attempts, the ceiling, and how many attempts
-   would run before the ceiling is hit.
+2. Show a table of API types with the estimated attempts, the expected model turns and tool
+   calls, the ceiling, and how many attempts would run before the ceiling is hit.
 3. **Obtain explicit approval of that estimate.** No approval, no run. Silence, an earlier
-   approval for different parameters, or "looks fine" is not approval.
+   approval for different parameters, or "looks fine" is not approval. The approval gate is
+   the call count; a missing price never blocks a run.
 4. Re-read the current code before every run: bounds, retry counts, pagination, fan-out, and
    caching. Risk recorded earlier is not valid after the code changes.
 5. If a required parameter is unknown, do not guess and do not run; ask for it.
 
-## 4. Bounds and loop discipline
+## 4. Development and testing workflow
+
+Use this order for every change, test, and demo that can reach a billable call. Each step is a
+gate; passing it once does not carry over to the next change or the next invocation.
+
+1. **Name what is billable.** List every API type (`provider::operation`) and every tool-loop
+   risk point the change can reach, with the `file:line` of each call site. An unresolved or
+   uninspected candidate is treated as billable.
+2. **Bound it in code.** Add the loop, pagination, retry, recursion, concurrency, and tool-loop
+   bounds from sections 5 and 6 at the call site, visible to a reader.
+3. **Classify every key** as test or production (section 9); an unclassified key is production.
+4. **Resolve the price once** from the project owner and record it; `Unknown` is a valid,
+   visible answer (section 10). A price is never searched, browsed, or inferred.
+5. **Answer every tool's billing question** — paid, free, or unknown — before the first
+   execution of a tool loop; unknown is treated as paid (section 6).
+6. **Estimate from the real invocation parameters and approve it** (section 3). The call count
+   is the approval gate; the price is optional and never blocks.
+7. **Execute under the ceilings** — 100 API attempts (exit code 101) and 100 tool calls (exit
+   code 102) per execution, including retries, failures, pages, and parallel branches. A capped
+   run is reported as truncated and partial, never as complete. When the runtime guard is not
+   installed, the ceilings remain project rules enforced by review.
+8. **Count and report per day and per API type**: attempts per type, tool calls by name, and
+   whether a ceiling fired (section 11).
+9. **Keep tests hermetic.** Unit tests and CI use fakes and assert the attempt count;
+   production verification is at most one call per integration, followed by sanitized replay
+   (section 8).
+10. **Leave evidence.** The pull request states the API types, their bounds, the key
+    classification, the price record (or `Unknown`), the estimate formula, and the test result.
+
+### Deviations
+
+A deviation is knowingly violating this standard for one run — for example, running an existing
+demo that still has `while True:` around a billable call. A deviation:
+
+- must be stated **before** the run, naming the rule, the `file:line`, the risk, and the scope
+  (expected calls or tool calls per run);
+- needs the project owner's explicit approval, recorded in the pull request or the run record;
+  silence, "ok", or an approval for different parameters is not an approval;
+- **is not a fix**: the original code must receive the missing bound before production, and the
+  original `file:line` risk is reported after the run;
+- is never silent and is reported as a deviation, not as compliance;
+- cannot raise, bypass, or disable the 100 API-attempt / 100 tool-call ceilings.
+
+Running the original through a temporary, bounded working copy protects that run only. It does
+not change the repository; the risk stays until the source is fixed.
+
+## 5. Bounds and loop discipline
 
 Every path that reaches a billable call must be bounded **in code**:
 
@@ -77,7 +124,7 @@ Every path that reaches a billable call must be bounded **in code**:
 Bound names must be visible at the call site: a reader must be able to see the limit without
 running the program.
 
-## 5. LLM tool calling
+## 6. LLM tool calling
 
 A model-driven loop can run forever; each turn is usually a billable request, and each tool may
 hit a paid API again.
@@ -88,8 +135,9 @@ they are evidence inside the same place. A tool counts as billable when its hand
 HTTP/SDK call or tracks charges, cost, price, credit, or billing (a local mock vendor counts
 too); an unresolved handler that looks API-like is treated as billable until inspected.
 
-1. **Explicit loop bound.** Every agent loop has a maximum number of steps/turns, a maximum
-   number of tool calls, or both. A retry limit is not a step limit.
+1. **Explicit loop bound.** Every agent loop has an explicit maximum number of steps/turns, and
+   the tool dispatcher enforces an explicit maximum number of tool calls (section 2). A retry
+   limit is not a step limit.
 2. **Allow-list of tools.** The dispatcher rejects any tool name that is not declared, and
    rejects arguments that fail schema validation.
 3. **Per-call caps.** Tool arguments supplied by the model are treated as untrusted input:
@@ -112,7 +160,7 @@ too); an unresolved handler that looks API-like is treated as billable until ins
     unanswered; a recorded `unknown` does not block, but a missing answer does. Do not infer
     billing from a handler name.
 
-## 6. Waste prevention
+## 7. Waste prevention
 
 1. **Deduplicate within an execution.** The same request (method + host + path + normalized
    parameters) must not be issued twice when the first response is reusable.
@@ -124,7 +172,7 @@ too); an unresolved handler that looks API-like is treated as billable until ins
 6. **Dry-run and health-check paths must not call paid endpoints.**
 7. **Nothing in tests, CI, or local demos calls a production endpoint.**
 
-## 7. Testing and development traffic
+## 8. Testing and development traffic
 
 1. **Default to fakes.** Every paid API type has a mock, recorded fixture, or local stub used
    by unit tests and local development.
@@ -141,7 +189,7 @@ too); an unresolved handler that looks API-like is treated as billable until ins
 6. **Mock traffic is not billable traffic**: it is recorded separately or not at all, and never
    mixed into the real daily totals.
 
-## 8. Secrets
+## 9. Secrets
 
 1. Keys and tokens are read from the environment or a secret manager at runtime. They are
    never hard-coded, committed, printed, logged, echoed in shell commands, or pasted into a
@@ -152,7 +200,7 @@ too); an unresolved handler that looks API-like is treated as billable until ins
    production.
 4. If a value is exposed anywhere, treat it as compromised: stop, report, and rotate it.
 
-## 9. Price and cost
+## 10. Price and cost
 
 1. **Prices come from the project owner** (or the owner's invoice). They are never searched
    for, browsed, guessed, or inferred from another project.
@@ -167,7 +215,7 @@ too); an unresolved handler that looks API-like is treated as billable until ins
    vendor contract.
 6. LLM cost is computed from tokens × rates. Never price a token call as a flat per-call fee.
 
-## 10. Counting and reporting
+## 11. Counting and reporting
 
 1. Every attempt is counted once, with a timestamp and the API type. No payloads, headers,
    query strings, or secrets are stored in the count record.
@@ -178,7 +226,7 @@ too); an unresolved handler that looks API-like is treated as billable until ins
 5. A report states: attempts per type, total attempts, tool calls by name, whether a ceiling was
    hit (and which exit code), and whether the run was truncated.
 
-## 11. Review checklist
+## 12. Review checklist
 
 Every pull request that touches a billable call or an agent loop must satisfy all of these:
 
@@ -201,7 +249,7 @@ Every pull request that touches a billable call or an agent loop must satisfy al
 - [ ] The guarded runner enforces 100 API attempts (exit code 101) and 100 tool calls
       (exit code 102) per execution, and the ceilings are not configurable.
 
-## 12. Prohibited patterns
+## 13. Prohibited patterns
 
 | Prohibited | Required instead |
 |---|---|

@@ -334,6 +334,8 @@ def check_policy_reference() -> None:
         ("exit code **101**", "API ceiling exit code"),
         ("exit code **102**", "tool ceiling exit code"),
         ("Before any execution", "pre-run estimate and approval rules"),
+        ("Development and testing workflow", "development and testing workflow"),
+        ("### Deviations", "deviation gate"),
         ("Bounds and loop discipline", "bound rules"),
         ("LLM tool calling", "tool-calling section"),
         ("Waste prevention", "waste rules"),
